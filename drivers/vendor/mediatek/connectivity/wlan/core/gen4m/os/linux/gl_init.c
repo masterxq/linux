@@ -4919,6 +4919,32 @@ static void wlanNvramUpdateOnTestMode(void)
 					   __func__);
 	}
 }
+/*
+ * lisbon (no wmt_cdev_wifi): NVRAM handed over from the kernel (request_firmware) instead of
+ * "WR-BUF:NVRAM" written to /dev/wmtWifi. Same effect as wlanNvramBufHandler().
+ */
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#endif
+int wlanNvramSetFromKernel(const uint8_t *buf, uint16_t length)
+{
+	if (!buf || !length || length > sizeof(g_aucNvram))
+		return -EINVAL;
+	kalMemZero(&g_aucNvram, sizeof(g_aucNvram));
+	kalMemZero(&g_aucNvram_OnlyPreCal, sizeof(g_aucNvram_OnlyPreCal));
+	kalMemCopy(g_aucNvram, buf, length);
+	g_NvramFsm = NVRAM_STATE_READY;
+	DBGLOG(INIT, INFO, "NVRAM from kernel, %u bytes, state[%d]\n", length,
+	       g_NvramFsm);
+#if CFG_MTK_ANDROID_WMT
+	if (!g_IsPlatCbsRegistered) {
+		register_plat_connsys_cbs();
+		g_IsPlatCbsRegistered = TRUE;
+	}
+#endif
+	return 0;
+}
+
 static uint8_t wlanNvramBufHandler(void *ctx,
 			const char *buf,
 			uint16_t length)

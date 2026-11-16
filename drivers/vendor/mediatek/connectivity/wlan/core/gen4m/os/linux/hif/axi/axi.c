@@ -78,9 +78,11 @@ static const struct platform_device_id mtk_axi_ids[] = {
 
 MODULE_DEVICE_TABLE(axi, mtk_axi_ids);
 
+#include "connac1_glue.h"
+
 #ifdef CONFIG_OF
 const struct of_device_id mtk_axi_of_ids[] = {
-	{.compatible = "mediatek,wifi",},
+	{.compatible = "mediatek,mt6785-wifi",},
 	{}
 };
 #endif
@@ -233,7 +235,7 @@ static bool axiCsrIoremap(struct platform_device *pdev)
 	signed int ret;
 	uint32_t idx = 0;
 
-	node = of_find_compatible_node(NULL, NULL, "mediatek,wifi");
+	node = of_node_get(pdev->dev.of_node);
 	if (!node) {
 		DBGLOG(INIT, ERROR, "WIFI-OF: get wifi device node fail\n");
 		return false;
@@ -267,7 +269,7 @@ static bool axiCsrIoremap(struct platform_device *pdev)
 		return false;
 	}
 
-	request_mem_region(g_u8CsrOffset, g_u4CsrSize, axi_name(pdev));
+	/* no request_mem_region(): the CONN bus window is shared with the consys driver */
 
 	/* map physical address to virtual address for accessing register */
 #ifdef CONFIG_OF
@@ -280,7 +282,6 @@ static bool axiCsrIoremap(struct platform_device *pdev)
 		DBGLOG(INIT, INFO,
 			"ioremap failed for device %s, region 0x%X @ 0x%lX\n",
 			axi_name(pdev), g_u4CsrSize, g_u8CsrOffset);
-		release_mem_region(g_u8CsrOffset, g_u4CsrSize);
 		return false;
 	}
 
@@ -309,7 +310,6 @@ static void axiCsrIounmap(struct platform_device *pdev,
 
 	/* Unmap CSR base address */
 	iounmap(CSRBaseAddress);
-	release_mem_region(g_u8CsrOffset, g_u4CsrSize);
 
 	CSRBaseAddress = NULL;
 	g_u8CsrOffset = 0;
@@ -422,6 +422,10 @@ static int mtk_axi_probe(struct platform_device *pdev)
 	struct mt66xx_chip_info *prChipInfo;
 	int ret = 0;
 
+	ret = connac1_glue_probe(pdev);
+	if (ret)
+		return ret;
+
 	prDriverData = (struct mt66xx_hif_driver_data *)
 			mtk_axi_ids[0].driver_data;
 	prChipInfo = prDriverData->chip_info;
@@ -451,19 +455,19 @@ exit:
 	return ret;
 }
 
-static int mtk_axi_remove(struct platform_device *pdev)
+static void mtk_axi_remove(struct platform_device *pdev)
 {
 	struct mt66xx_hif_driver_data *prDriverData =
 		platform_get_drvdata(pdev);
 	struct mt66xx_chip_info *prChipInfo = prDriverData->chip_info;
 
+	connac1_glue_remove(pdev);
 	axiCsrIounmap(pdev, prChipInfo);
 #if (CFG_MTK_ANDROID_WMT == 1)
 	halFreeHifMem(pdev, WIFI_RSV_MEM_WFDMA);
 #endif
 	emi_mem_uninit(prChipInfo, pdev);
 	platform_set_drvdata(pdev, NULL);
-	return 0;
 }
 
 static int mtk_axi_suspend(struct platform_device *pdev,
@@ -685,7 +689,7 @@ int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie)
 
 	prHifInfo->u4IrqId = AXI_WLAN_IRQ_NUMBER;
 #ifdef CONFIG_OF
-	node = of_find_compatible_node(NULL, NULL, "mediatek,wifi");
+	node = pdev ? pdev->dev.of_node : NULL;
 	if (node) {
 		prHifInfo->u4IrqId = irq_of_parse_and_map(node, 0);
 #if (CFG_SUPPORT_CONNINFRA == 1)
