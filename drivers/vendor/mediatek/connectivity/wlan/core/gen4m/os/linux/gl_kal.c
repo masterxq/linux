@@ -72,6 +72,7 @@
 #include <linux/rtc.h>
 #include <linux/sched/clock.h>
 #endif
+#include <net/gro.h> /* fullbuild: gro_flush */
 
 /* for ATF smc call */
 #if (CFG_WLAN_ATF_SUPPORT == 1)
@@ -2073,12 +2074,12 @@ uint32_t kal_is_skb_gro(struct ADAPTER *prAdapter, uint8_t ucBssIdx)
 
 static inline void napi_gro_flush_list(struct napi_struct *napi)
 {
-	napi_gro_flush(napi, false);
+	gro_flush(&napi->gro, false); /* fullbuild: 6.15+ gro_node */
 #if KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
-	if (napi->rx_count) {
-		netif_receive_skb_list(&napi->rx_list);
-		INIT_LIST_HEAD(&napi->rx_list);
-		napi->rx_count = 0;
+	if (napi->gro.rx_count) {
+		netif_receive_skb_list(&napi->gro.rx_list);
+		INIT_LIST_HEAD(&napi->gro.rx_list);
+		napi->gro.rx_count = 0;
 	}
 #endif
 }
@@ -2115,11 +2116,11 @@ void kal_gro_flush(struct ADAPTER *prAdapter)
 	if (CHECK_FOR_TIMEOUT(kalGetTimeTick(),
 		prGlueInfo->tmGROFlushTimeout,
 		prWifiVar->ucGROFlushTimeout)) {
-		napi_gro_flush(&prGlueInfo->napi, false);
+		gro_flush(&prGlueInfo->napi.gro, false); /* fullbuild */
 		DBGLOG_LIMITED(INIT, TRACE, "napi_gro_flush.\n");
 #if KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
 		prGlueInfo->u4PendingFlushNum =
-			prGlueInfo->napi.rx_count;
+			prGlueInfo->napi.gro.rx_count;
 #else
 		prGlueInfo->u4PendingFlushNum = 0;
 #endif
@@ -14940,7 +14941,7 @@ void kalSetThreadSchPolicyPriority(struct GLUE_INFO *prGlueInfo)
 }
 
 #if KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
-MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver"); /* fullbuild: seit 6.13 String */
 #endif
 
 /* For Linux kernel version wrapper */
