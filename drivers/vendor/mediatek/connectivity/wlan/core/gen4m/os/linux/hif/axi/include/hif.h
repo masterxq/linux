@@ -13,6 +13,18 @@
 #define _HIF_H
 
 #include "hif_pdma.h"
+#include <linux/version.h>
+
+/*
+ * Since Linux 6.10 a struct net_device must not be embedded (flexible priv[] at its end,
+ * init_dummy_netdev() removed): dummy devices for NAPI come from alloc_netdev_dummy().
+ */
+#if KERNEL_VERSION(6, 10, 0) <= LINUX_VERSION_CODE
+#define GL_DUMMY_NETDEV_ALLOC 1
+#define GL_DUMMY_NETDEV(d) (d)
+#else
+#define GL_DUMMY_NETDEV(d) (&(d))
+#endif
 
 #if defined(_HIF_AXI)
 #define HIF_NAME "AXI"
@@ -120,7 +132,11 @@ struct HIF_MEM_OPS {
 
 #if CFG_SUPPORT_HIF_RX_NAPI
 struct HIF_NAPI_DEVICE {
+#ifdef GL_DUMMY_NETDEV_ALLOC
+	struct net_device *dev;
+#else
 	struct net_device dev;
+#endif
 	struct napi_struct napi;
 	struct GLUE_INFO *prGlueInfo;
 	struct task_struct *napi_thread;
