@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * lisbon bring-up diagnostics, data path: debugfs file "net" next to the files of connac1_diag.c.
+ * Only software state of gen4m and the network device is read (no register access), under the
+ * glue mutex of connac1.c so that WLAN cannot be switched off meanwhile.
+ */
+
+#include <linux/debugfs.h>
+#include <linux/netdevice.h>
+#include <linux/seq_file.h>
+
+#include "precomp.h"
+#include "connac1_glue.h"
+
+#define N(x)	[x] = #x
+
+static const char * const c1_rx_names[RX_STATISTIC_COUNTER_NUM] = {
+	N(RX_MPDU_TOTAL_COUNT), N(RX_SIZE_ERR_DROP_COUNT), N(RX_DATA_INDICATION_COUNT),
+	N(RX_DATA_INDICATION_END_COUNT), N(RX_DATA_NAPI_GRO_RECEIVE_COUNT),
+	N(RX_DATA_FORWARD_COUNT), N(RX_PACKET_ALLOC_COUNT), N(RX_PACKET_FREE_COUNT),
+	N(RX_DATA_RETURNED_COUNT), N(RX_DATA_RETAINED_COUNT), N(RX_DATA_REORDER_TOTAL_COUNT),
+	N(RX_DATA_REORDER_MISS_COUNT), N(RX_DATA_REORDER_WITHIN_COUNT),
+	N(RX_DATA_REORDER_AHEAD_COUNT), N(RX_DATA_REORDER_BEHIND_COUNT),
+	N(RX_DATA_MSDU_IN_AMSDU_COUNT), N(RX_DATA_AMSDU_MISS_COUNT), N(RX_DATA_AMSDU_COUNT),
+	N(RX_DROP_TOTAL_COUNT), N(RX_NO_STA_DROP_COUNT), N(RX_INACTIVE_BSS_DROP_COUNT),
+	N(RX_HS20_DROP_COUNT), N(RX_LESS_SW_RFB_DROP_COUNT), N(RX_DUPICATE_DROP_COUNT),
+	N(RX_MIC_ERROR_DROP_COUNT), N(RX_BAR_DROP_COUNT), N(RX_NO_INTEREST_DROP_COUNT),
+	N(RX_REORDER_BEHIND_DROP_COUNT), N(RX_TYPE_ERR_DROP_COUNT), N(RX_POINTER_ERR_DROP_COUNT),
+	N(RX_CLASS_ERR_DROP_COUNT), N(RX_DST_NULL_DROP_COUNT),
+#if CFG_TCP_IP_CHKSUM_OFFLOAD || CFG_TCP_IP_CHKSUM_OFFLOAD_NDIS_60
+	N(RX_CSUM_TCP_FAILED_COUNT), N(RX_CSUM_UDP_FAILED_COUNT), N(RX_CSUM_IP_FAILED_COUNT),
+	N(RX_CSUM_TCP_SUCCESS_COUNT), N(RX_CSUM_UDP_SUCCESS_COUNT), N(RX_CSUM_IP_SUCCESS_COUNT),
+	N(RX_CSUM_UNKNOWN_L4_PKT_COUNT), N(RX_CSUM_UNKNOWN_L3_PKT_COUNT), N(RX_IP_V6_PKT_CCOUNT),
+#endif
+	N(RX_ICS_LOG_COUNT), N(RX_ICS_DROP_COUNT),
+#if CFG_SUPPORT_BAR_DELAY_INDICATION
+	N(RX_BAR_DELAY_COUNT),
+#endif
+	N(RX_FW_DROP_SSN_COUNT), N(RX_FCS_ERR_DROP_COUNT), N(RX_DAF_ERR_DROP_COUNT),
+	N(RX_ICV_ERR_DROP_COUNT), N(RX_TKIP_MIC_ERROR_DROP_COUNT), N(RX_CIPHER_MISMATCH_DROP_COUNT),
+	N(RX_FRAGMENT_BMC_DROP_COUNT), N(RX_SNIFFER_LOG_COUNT), N(RX_PDMA_RECEIVE_RFB_COUNT),
+	N(RX_PDMA_SCATTER_DATA_COUNT), N(RX_PDMA_SCATTER_INDICATION_COUNT), N(RX_INTR_COUNT),
+	N(RX_TASKLET_COUNT), N(RX_WORK_COUNT), N(RX_NAPI_SCHEDULE_COUNT),
+	N(RX_NAPI_LEGACY_SCHED_COUNT), N(RX_NAPI_WORK_COUNT), N(RX_NAPI_POLL_COUNT),
+	N(RX_NAPI_FIFO_IN_COUNT), N(RX_NAPI_FIFO_OUT_COUNT), N(RX_NAPI_FIFO_FULL_COUNT),
+	N(RX_NAPI_FIFO_ABNORMAL_COUNT), N(RX_NAPI_FIFO_ABN_FULL_COUNT), N(RX_NULL_PACKET_COUNT),
+};
+
+static const char * const c1_tx_names[TX_STATISTIC_COUNTER_NUM] = {
+	N(TX_MPDU_TOTAL_COUNT), N(TX_INACTIVE_BSS_DROP), N(TX_INACTIVE_STA_DROP),
+	N(TX_FORWARD_OVERFLOW_DROP), N(TX_AP_BORADCAST_DROP), N(TX_INVALID_MSDUINFO_COUNT),
+	N(TX_DROP_PID_COUNT), N(TX_IN_COUNT), N(TX_MSDUINFO_COUNT), N(TX_DIRECT_DEQUEUE_COUNT),
+	N(TX_DIRECT_MSDUINFO_COUNT),
+};
+
+#undef N
+
+static void c1_net_dev(struct seq_file *s, const char *tag, struct net_device *dev)
+{
+	struct rtnl_link_stats64 st;
+	netdev_features_t f;
+
+	if (!dev)
+		return;
+	dev_get_stats(dev, &st);
+	f = dev->features;
+	seq_printf(s, "%s %s mtu %u flags 0x%x carrier %d\n", tag, dev->name, dev->mtu,
+		   dev->flags, netif_carrier_ok(dev));
+	seq_printf(s, "  rx_packets %llu rx_bytes %llu rx_dropped %llu rx_errors %llu\n",
+		   st.rx_packets, st.rx_bytes, st.rx_dropped, st.rx_errors);
+	seq_printf(s, "  tx_packets %llu tx_bytes %llu tx_dropped %llu tx_errors %llu\n",
+		   st.tx_packets, st.tx_bytes, st.tx_dropped, st.tx_errors);
+	seq_printf(s, "  features ip_csum %d ipv6_csum %d hw_csum %d rxcsum %d sg %d tso %d gro %d\n",
+		   !!(f & NETIF_F_IP_CSUM), !!(f & NETIF_F_IPV6_CSUM), !!(f & NETIF_F_HW_CSUM),
+		   !!(f & NETIF_F_RXCSUM), !!(f & NETIF_F_SG), !!(f & NETIF_F_TSO),
+		   !!(f & NETIF_F_GRO));
+	seq_printf(s, "  queue stopped %d (txq 0..3: %d %d %d %d)\n",
+		   netif_queue_stopped(dev),
+		   dev->real_num_tx_queues > 0 ? netif_tx_queue_stopped(netdev_get_tx_queue(dev, 0)) : -1,
+		   dev->real_num_tx_queues > 1 ? netif_tx_queue_stopped(netdev_get_tx_queue(dev, 1)) : -1,
+		   dev->real_num_tx_queues > 2 ? netif_tx_queue_stopped(netdev_get_tx_queue(dev, 2)) : -1,
+		   dev->real_num_tx_queues > 3 ? netif_tx_queue_stopped(netdev_get_tx_queue(dev, 3)) : -1);
+}
+
+static int c1_net_show(struct seq_file *s, void *v)
+{
+	struct GLUE_INFO *glue;
+	struct ADAPTER *ad;
+	struct GL_HIF_INFO *hif;
+	int req, set, i;
+	u32 calls;
+
+	connac1_diag_ps_state(&req, &set, &calls);
+	seq_printf(s, "power_save requested %d set %d (calls %u; -1 = not yet)\n", req, set, calls);
+	seq_printf(s, "csum_offload parameter %d\n", connac1_csum_offload);
+
+	connac1_glue_mutex_lock();
+	glue = connac1_diag_get_glue();
+	if (!glue || !glue->prAdapter) {
+		seq_puts(s, "WLAN off\n");
+		goto out;
+	}
+	ad = glue->prAdapter;
+	hif = &glue->rHifInfo;
+
+	c1_net_dev(s, "netdev", glue->prDevHandler);
+	seq_printf(s, "fw csum offload %d flags 0x%x\n", ad->fgIsSupportCsumOffload,
+		   ad->u4CSUMFlags);
+	seq_printf(s, "msdu tokens %u used %u\n", hif->rTokenInfo.u4TokenNum,
+		   hif->rTokenInfo.u4UsedCnt);
+	for (i = 0; i < NUM_OF_TX_RING; i++) {
+		struct RTMP_TX_RING *r = &hif->TxRing[i];
+
+		if (!r->u4RingSize)
+			continue;
+		seq_printf(s, "tx ring[%d] hw %u size %u cpu %u dma %u used %u total %u\n", i,
+			   r->u4RingIdx, r->u4RingSize, r->TxCpuIdx, r->TxDmaIdx, r->u4UsedCnt,
+			   r->u4TotalCnt);
+	}
+	for (i = 0; i < NUM_OF_RX_RING; i++) {
+		struct RTMP_RX_RING *r = &hif->RxRing[i];
+
+		if (!r->u4RingSize)
+			continue;
+		seq_printf(s, "rx ring[%d] hw %u size %u buf %u cpu %u dma %u seg %d\n", i,
+			   r->u4RingIdx, r->u4RingSize, r->u4BufSize, r->RxCpuIdx, r->RxDmaIdx,
+			   r->fgRxSegPkt);
+	}
+	seq_puts(s, "rx counters (non-zero):\n");
+	for (i = 0; i < RX_STATISTIC_COUNTER_NUM; i++) {
+		u64 c = RX_GET_CNT(&ad->rRxCtrl, i);
+
+		if (c)
+			seq_printf(s, "  %s %llu\n", c1_rx_names[i] ? c1_rx_names[i] : "?", c);
+	}
+	seq_puts(s, "tx counters (non-zero):\n");
+	for (i = 0; i < TX_STATISTIC_COUNTER_NUM; i++) {
+		u32 c = TX_GET_CNT(&ad->rTxCtrl, i);
+
+		if (c)
+			seq_printf(s, "  %s %u\n", c1_tx_names[i] ? c1_tx_names[i] : "?", c);
+	}
+out:
+	connac1_glue_mutex_unlock();
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(c1_net);
+
+void connac1_diag_net_init(struct dentry *dir)
+{
+	debugfs_create_file("net", 0400, dir, NULL, &c1_net_fops);
+}

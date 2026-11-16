@@ -21,6 +21,9 @@
  *******************************************************************************
  */
 #include "precomp.h"
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#endif
 #include "gl_ate_agent.h"
 #include "bss.h"
 #if (CFG_SUPPORT_FW_IDX_LOG_SAVE == 1)
@@ -2592,6 +2595,11 @@ uint32_t nicCmdEventQueryNicCsumOffload(struct ADAPTER *prAdapter,
 
 	prAdapter->fgIsSupportCsumOffload =
 		prChecksumOffload->ucIsSupportCsumOffload;
+#if defined(_HIF_AXI)
+	/* lisbon: module parameter csum_offload=0 keeps checksums in software */
+	if (!connac1_csum_offload)
+		prAdapter->fgIsSupportCsumOffload = FALSE;
+#endif
 
 	DBGLOG(INIT, INFO,
 	       "nicCmdEventQueryNicCsumOffload: ucIsSupportCsumOffload = %x\n",

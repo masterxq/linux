@@ -11,11 +11,14 @@
  *             just taken), on an INIT event error or timeout, CONN_HIF_ON only after a failed
  *             wifi_on (consys still powered, ownership unknown)
  *   stats     IRQ count, reserved pool, MSDU buffers, INIT command/event counters
+ *   net       data path while WLAN is on (connac1_diag_net.c): netdev counters and features,
+ *             gen4m RX/TX counters with drop reasons, MSDU tokens, ring indices, power save
  * Module parameters (/sys/module/wlan_drv_gen4m_6785/parameters/):
  *   trace_mcr   size of the register trace in entries (read at probe; 0 = off)
  *   trace_ring  0: keep the first trace_mcr accesses after "wifi_on", 1: keep the last ones
  *   snap_print  also print snapshots to the kernel log
  *   dump_init   bytes per INIT command/event kept in initlog (0..96)
+ *   power_save  -1: as cfg80211 requests (CONFIG_CFG80211_DEFAULT_PS=y: on), 0: always off, 1: on
  * Everything is reset when wifi_on is switched on.
  */
 
@@ -43,6 +46,10 @@ MODULE_PARM_DESC(snap_print, "lisbon diag: print register snapshots to the kerne
 static int dump_init = 64;
 module_param(dump_init, int, 0644);
 MODULE_PARM_DESC(dump_init, "lisbon diag: bytes per INIT command/event kept in initlog (0..96)");
+
+static int power_save = -1;
+module_param(power_save, int, 0644);
+MODULE_PARM_DESC(power_save, "lisbon: 802.11 power save: -1 as requested by cfg80211/iw, 0 always off, 1 on");
 
 /* ------------------------------------------------------------------ register trace */
 
@@ -246,6 +253,42 @@ void connac1_diag_init_evt(void __iomem *csr, const void *buf, u32 len, u8 eid, 
 		connac1_diag_snapshot(csr, "INIT event mismatch", true);
 }
 
+/* ------------------------------------------------------------------ power save, glue */
+
+static void *c1_glue;
+static int c1_ps_req = -1, c1_ps_set = -1;
+static u32 c1_ps_calls;
+
+bool connac1_diag_power_save(u8 bss, bool requested)
+{
+	bool on = power_save < 0 ? requested : !!power_save;
+
+	c1_ps_req = requested;
+	c1_ps_set = on;
+	c1_ps_calls++;
+	pr_info("connac1: power save bss %u: requested %d, set %d (power_save=%d)\n", bss,
+		requested, on, power_save);
+	return on;
+}
+
+void connac1_diag_ps_state(int *req, int *set, u32 *calls)
+{
+	*req = c1_ps_req;
+	*set = c1_ps_set;
+	*calls = c1_ps_calls;
+}
+
+/* glBusSetIrq()/glBusFreeIrq(): the GLUE_INFO of the running WLAN, for debugfs "net" */
+void connac1_diag_set_glue(void *glue)
+{
+	WRITE_ONCE(c1_glue, glue);
+}
+
+void *connac1_diag_get_glue(void)
+{
+	return READ_ONCE(c1_glue);
+}
+
 /* ------------------------------------------------------------------ IRQ, pool */
 
 static atomic_t c1_irq_n = ATOMIC_INIT(0);
@@ -400,6 +443,11 @@ DEFINE_SHOW_ATTRIBUTE(c1_stats);
 
 static struct dentry *c1_dir;
 
+struct dentry *connac1_diag_dir(void)
+{
+	return c1_dir;
+}
+
 void connac1_diag_probe(struct platform_device *pdev)
 {
 	if (trace_mcr > 0) {
@@ -414,6 +462,7 @@ void connac1_diag_probe(struct platform_device *pdev)
 	debugfs_create_file("initlog", 0400, c1_dir, NULL, &c1_initlog_fops);
 	debugfs_create_file("snapshot", 0400, c1_dir, NULL, &c1_snapshot_fops);
 	debugfs_create_file("stats", 0400, c1_dir, NULL, &c1_stats_fops);
+	connac1_diag_net_init(c1_dir);
 }
 
 void connac1_diag_remove(void)

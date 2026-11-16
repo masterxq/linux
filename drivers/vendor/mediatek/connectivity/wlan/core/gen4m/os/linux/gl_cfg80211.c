@@ -21,6 +21,9 @@
  *******************************************************************************
  */
 #include "gl_os.h"
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#endif
 #include "debug.h"
 #include "wlan_lib.h"
 #include "gl_wext.h"
@@ -2421,6 +2424,10 @@ int mtk_cfg80211_set_power_mgmt(struct wiphy *wiphy,
 	DBGLOG(REQ, INFO, "%d: enabled=%d, timeout=%d, fgTIMPresend=%d\n",
 	       ucBssIndex, enabled, timeout,
 	       prBssInfo->fgTIMPresent);
+#if defined(_HIF_AXI)
+	/* lisbon: module parameter power_save (-1 = as requested by cfg80211) */
+	enabled = connac1_diag_power_save(ucBssIndex, enabled);
+#endif
 
 	if (enabled) {
 		if (prBssInfo->eConnectionState

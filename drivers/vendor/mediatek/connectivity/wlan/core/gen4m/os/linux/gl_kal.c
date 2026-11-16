@@ -22,6 +22,9 @@
  *******************************************************************************
  */
 #include "gl_os.h"
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#endif
 #include "gl_kal.h"
 #include "gl_wext.h"
 #include "precomp.h"
@@ -6514,6 +6517,17 @@ u_int8_t kalRetrieveNetworkAddress(struct GLUE_INFO *prGlueInfo,
 		prGlueInfo->rMacAddrOverride);
 
 	if (prGlueInfo->fgIsMacAddrOverride == FALSE) {
+#if defined(_HIF_AXI)
+		/*
+		 * lisbon: like the 4.14 vendor driver the bootloader address
+		 * (androidboot.wifimacaddr) first; without it the NVRAM one or,
+		 * if that is empty, a stable locally administered address.
+		 */
+		if (connac1_glue_get_mac(prMacAddr,
+				prGlueInfo->fgNvramAvailable ?
+				prGlueInfo->rRegInfo.aucMacAddr : NULL))
+			return TRUE;
+#endif
 
 #ifdef CFG_ENABLE_EFUSE_MAC_ADDR
 		if (prGlueInfo->prAdapter->fgIsEmbbededMacAddrValid) {
