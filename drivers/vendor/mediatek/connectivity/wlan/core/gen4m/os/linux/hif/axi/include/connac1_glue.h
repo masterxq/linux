@@ -24,5 +24,17 @@ void connac1_diag_init_evt(void __iomem *csr, const void *buf, u32 len, u8 eid, 
 			   u8 want_eid, u8 want_seq, int status);
 void connac1_diag_irq(void);
 void connac1_diag_pool(phys_addr_t pa, u64 size, u32 used, u32 msdu_ok, u32 msdu_want);
+void connac1_diag_set_glue(void *glue);
+bool connac1_diag_power_save(u8 bss, bool requested);
+struct dentry *connac1_diag_dir(void);
+void *connac1_diag_get_glue(void);
+void connac1_diag_ps_state(int *req, int *set, u32 *calls);
+void connac1_diag_net_init(struct dentry *dir);
+
+/* connac1.c: module parameters and helpers used inside gen4m */
+extern bool connac1_csum_offload;
+bool connac1_glue_get_mac(u8 *mac, const u8 *nvram_mac);
+void connac1_glue_mutex_lock(void);
+void connac1_glue_mutex_unlock(void);
 
 #endif

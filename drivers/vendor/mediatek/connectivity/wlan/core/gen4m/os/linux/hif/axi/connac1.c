@@ -10,9 +10,14 @@
  */
 
 #include <linux/device.h>
+#include <linux/etherdevice.h>
 #include <linux/printk.h>
 #include <linux/firmware.h>
+#include <linux/hex.h>
+#include <linux/jhash.h>
+#include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/soc/mediatek/mtk-connac1.h>
 
@@ -33,6 +38,83 @@ phys_addr_t gConEmiPhyBase;
 unsigned long long gConEmiSize;
 
 static DEFINE_MUTEX(connac1_glue_lock);
+
+/* lisbon: decisions that are not settled yet, as module parameters */
+bool connac1_csum_offload = true;
+module_param_named(csum_offload, connac1_csum_offload, bool, 0444);
+MODULE_PARM_DESC(csum_offload, "lisbon: TCP/UDP/IP checksum offload if the firmware offers it (read at wifi_on)");
+static int mac_src;
+module_param(mac_src, int, 0444);
+MODULE_PARM_DESC(mac_src, "lisbon: MAC source: 0 bootloader (androidboot.wifimacaddr), else NVRAM, else stable local; 1 NVRAM as gen4m; 2 stable local");
+
+void connac1_glue_mutex_lock(void)
+{
+	mutex_lock(&connac1_glue_lock);
+}
+
+void connac1_glue_mutex_unlock(void)
+{
+	mutex_unlock(&connac1_glue_lock);
+}
+
+/* value of "key" (e.g. "androidboot.serialno=") in the kernel command line the bootloader put in /chosen */
+static bool connac1_bootarg(const char *key, char *val, size_t len)
+{
+	const char *args = NULL, *p, *e;
+	size_t klen = strlen(key), n;
+
+	if (!of_chosen || of_property_read_string(of_chosen, "bootargs", &args) || !args)
+		return false;
+	for (p = args; (p = strstr(p, key)); p += klen) {
+		if (p != args && p[-1] != ' ')
+			continue;
+		p += klen;
+		e = strchrnul(p, ' ');
+		n = min_t(size_t, e - p, len - 1);
+		memcpy(val, p, n);
+		val[n] = 0;
+		return n > 0;
+	}
+	return false;
+}
+
+/*
+ * The address itself is never logged, only where it came from. Returns false to let gen4m use
+ * its own path (mac_src=1).
+ */
+bool connac1_glue_get_mac(u8 *mac, const u8 *nvram_mac)
+{
+	char buf[64];
+	u32 h1, h2;
+
+	if (mac_src == 1)
+		return false;
+	if (mac_src == 0 && connac1_bootarg("androidboot.wifimacaddr=", buf, sizeof(buf))) {
+		buf[17] = 0;		/* first of "aa:bb:..:ff,aa:bb:..:fe" */
+		if (strlen(buf) == 17 && mac_pton(buf, mac) && is_valid_ether_addr(mac)) {
+			pr_info("connac1: WLAN MAC from the bootloader (androidboot.wifimacaddr)\n");
+			return true;
+		}
+	}
+	if (mac_src == 0 && nvram_mac && is_valid_ether_addr(nvram_mac)) {
+		ether_addr_copy(mac, nvram_mac);
+		pr_info("connac1: WLAN MAC from the NVRAM\n");
+		return true;
+	}
+	if (!connac1_bootarg("androidboot.serialno=", buf, sizeof(buf)))
+		return false;
+	/* stable locally administered unicast address derived from the serial number */
+	h1 = jhash(buf, strlen(buf), 0x6c697362);
+	h2 = jhash(buf, strlen(buf), 0x6f6e3630);
+	mac[0] = 0x02;
+	mac[1] = h1 >> 24;
+	mac[2] = h1 >> 16;
+	mac[3] = h1 >> 8;
+	mac[4] = h1;
+	mac[5] = h2;
+	pr_info("connac1: WLAN MAC: stable locally administered address\n");
+	return true;
+}
 static struct consys *connac1_cs;
 static MTK_WCN_WMT_WLAN_CB_INFO connac1_wlan_cb;
 static bool connac1_wlan_cb_valid, connac1_wifi_is_on;
