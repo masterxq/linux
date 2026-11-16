@@ -211,6 +211,9 @@ uint32_t fw_log_notify_rcv(enum ENUM_FW_LOG_CTRL_TYPE type,
 	return written;
 }
 
+/* set when fw_log_wifi_inf_init() succeeded; deinit undoes only that */
+static bool fw_log_wifi_inf_ready;
+
 int fw_log_wifi_inf_init(void)
 {
 	struct fw_log_wifi_interface *prInf = &fw_log_wifi_inf;
@@ -283,6 +286,7 @@ int fw_log_wifi_inf_init(void)
 		goto class_destroy;
 	}
 
+	fw_log_wifi_inf_ready = true;
 	goto return_fn;
 
 class_destroy:
@@ -310,6 +314,9 @@ void fw_log_wifi_inf_deinit(void)
 {
 	struct fw_log_wifi_interface *prInf = &fw_log_wifi_inf;
 
+	if (!fw_log_wifi_inf_ready)
+		return;
+	fw_log_wifi_inf_ready = false;
 	device_destroy(prInf->driver_class, prInf->devno);
 	class_destroy(prInf->driver_class);
 	cdev_del(&prInf->cdev);
