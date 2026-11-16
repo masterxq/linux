@@ -687,6 +687,7 @@ int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie)
 
 	prHifInfo = &prGlueInfo->rHifInfo;
 	pdev = prHifInfo->pdev;
+	connac1_diag_set_glue(prGlueInfo);
 
 	prHifInfo->u4IrqId = AXI_WLAN_IRQ_NUMBER;
 #ifdef CONFIG_OF
@@ -775,6 +776,7 @@ void glBusFreeIrq(void *pvData, void *pvCookie)
 	prHifInfo = &prGlueInfo->rHifInfo;
 	pdev = prHifInfo->pdev;
 
+	connac1_diag_set_glue(NULL);
 	synchronize_irq(prHifInfo->u4IrqId);
 	irq_set_affinity_hint(prHifInfo->u4IrqId, NULL);
 	free_irq(prHifInfo->u4IrqId, prGlueInfo);
