@@ -19,6 +19,9 @@
  ******************************************************************************
  */
 #include "precomp.h"
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#endif
 #include "gl_kal.h"
 #include "mgmt/rsn.h"
 #include "debug.h"
@@ -11194,6 +11197,10 @@ static uint32_t wlanWaitInitEvt(struct ADAPTER *prAdapter,
 				WLAN_STATUS_SUCCESS) {
 			DBGLOG(INIT, ERROR, "nicRxWaitResponse failed\n");
 			u4Status = WLAN_STATUS_FAILURE;
+#if defined(_HIF_AXI)
+			connac1_diag_init_evt(prChipInfo->CSRBaseAddress, NULL,
+				0, 0, 0, ucEvtId, ucSeq, -ETIMEDOUT);
+#endif
 			break;
 		}
 
@@ -11223,6 +11230,15 @@ static uint32_t wlanWaitInitEvt(struct ADAPTER *prAdapter,
 			u4Status = WLAN_STATUS_FAILURE;
 		}
 
+#if defined(_HIF_AXI)
+		connac1_diag_init_evt(prChipInfo->CSRBaseAddress, pucBuf,
+			u4RxdSize + min_t(uint32_t,
+				prInitEvtHeader->u2RxByteCount,
+				CFG_RX_MAX_PKT_SIZE - u4RxdSize),
+			prInitEvtHeader->ucEID, prInitEvtHeader->ucSeqNum,
+			ucEvtId, ucSeq,
+			u4Status == WLAN_STATUS_SUCCESS ? 0 : -EIO);
+#endif
 		if (u4Status != WLAN_STATUS_SUCCESS) {
 			DBGLOG_MEM8(INIT, ERROR, pucBuf,
 				u4RxdSize +
@@ -11319,6 +11335,10 @@ uint32_t wlanSendInitSetQueryCmdImpl(struct ADAPTER *prAdapter,
 		TRUE, 0, S2D_INDEX_CMD_H2N);
 	if (u4CmdSz > 0 && pucCmdBuf != NULL)
 		kalMemCopy(pucCmdInfoBuf, pucCmdBuf, u4CmdSz);
+#if defined(_HIF_AXI)
+	connac1_diag_init_cmd(prChipInfo->CSRBaseAddress, ucCmdId, ucCmdSeq,
+		prCmdInfo->pucInfoBuffer, prCmdInfo->u2InfoBufLen);
+#endif
 
 	while (TRUE) {
 		uint32_t u4PageCnt = 0;
