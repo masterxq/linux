@@ -560,7 +560,22 @@ int halAllocHifMem(struct platform_device *pdev,
 				prChipInfo->txd_append_size,
 				&grMem.rMsduBuf[u4Idx],
 				WIFI_RSV_MEM_WFDMA))
-			DBGLOG(INIT, ERROR, "MsduBuf[%u] alloc fail\n", u4Idx);
+			break;
+	}
+	/*
+	 * lisbon: the 6.6 layout also reserves TX_RING_CMD_SIZE FWDL buffers
+	 * (1 MiB) which the 4.14 driver did not, so the vendor-sized 3 MiB
+	 * pool holds only part of the MSDU buffers. A token without a buffer
+	 * is simply not used (halInitMsduTokenInfo), so report once.
+	 */
+	if (u4Idx < u4AllocTokNum)
+		DBGLOG(INIT, WARN,
+		       "MsduBuf: %u of %u in the reserved pool (pool full)\n",
+		       u4Idx, u4AllocTokNum);
+	for (; u4Idx < u4AllocTokNum; u4Idx++) {
+		grMem.rMsduBuf[u4Idx].pa = 0;
+		grMem.rMsduBuf[u4Idx].va = NULL;
+		grMem.rMsduBuf[u4Idx].align_size = 0;
 	}
 #endif /* HIF_TX_PREALLOC_DATA_BUFFER */
 
