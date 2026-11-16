@@ -11154,6 +11154,7 @@ static uint32_t wlanWaitInitEvt(struct ADAPTER *prAdapter,
 	uint8_t *pucBuf = NULL;
 	uint32_t u4PktLen = 0;
 	uint32_t u4Status = WLAN_STATUS_SUCCESS;
+	uint32_t u4RxdSize;
 
 	if (!prAdapter) {
 		DBGLOG(INIT, ERROR, "NULL prAdapter.\n");
@@ -11162,6 +11163,14 @@ static uint32_t wlanWaitInitEvt(struct ADAPTER *prAdapter,
 	}
 
 	prChipInfo = prAdapter->chip_info;
+	/*
+	 * The RX descriptor in front of an init (ROM/patch stage) event can be
+	 * shorter than the one of normal events: CONNAC1 with WIFI_IP_SET 2 has
+	 * rxd_size 20 but init_evt_rxd_size 16 (the 4.14 driver used the
+	 * latter here; seen on lisbon: header read 4 bytes too late, eid 0).
+	 */
+	u4RxdSize = prChipInfo->init_evt_rxd_size ?
+		prChipInfo->init_evt_rxd_size : prChipInfo->rxd_size;
 
 	pucBuf = kalMemAlloc(CFG_RX_MAX_PKT_SIZE, VIR_MEM_TYPE);
 	if (!pucBuf) {
@@ -11189,7 +11198,7 @@ static uint32_t wlanWaitInitEvt(struct ADAPTER *prAdapter,
 		}
 
 		prInitEvtHeader = (struct INIT_WIFI_EVENT *)
-			(pucBuf + prChipInfo->rxd_size);
+			(pucBuf + u4RxdSize);
 		u4PktLen = prInitEvtHeader->u2RxByteCount - offsetof(
 			struct INIT_WIFI_EVENT, aucBuffer);
 
@@ -11216,8 +11225,9 @@ static uint32_t wlanWaitInitEvt(struct ADAPTER *prAdapter,
 
 		if (u4Status != WLAN_STATUS_SUCCESS) {
 			DBGLOG_MEM8(INIT, ERROR, pucBuf,
-				prChipInfo->rxd_size +
-				prInitEvtHeader->u2RxByteCount);
+				u4RxdSize +
+				min_t(uint32_t, prInitEvtHeader->u2RxByteCount,
+				      CFG_RX_MAX_PKT_SIZE - u4RxdSize));
 			break;
 		}
 
