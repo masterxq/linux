@@ -18,7 +18,11 @@
  *   trace_ring  0: keep the first trace_mcr accesses after "wifi_on", 1: keep the last ones
  *   snap_print  also print snapshots to the kernel log
  *   dump_init   bytes per INIT command/event kept in initlog (0..96)
- *   power_save  -1: as cfg80211 requests (CONFIG_CFG80211_DEFAULT_PS=y: on), 0: always off, 1: on
+ *   power_save  -1: as cfg80211 requests, 0: always off, 1: on. cfg80211 requests off when the
+ *               interface comes up: wlanCreateWirelessDevice() assigns wiphy->flags without
+ *               WIPHY_FLAG_PS_ON_BY_DEFAULT (CONFIG_CFG80211_DEFAULT_PS has no effect), the same
+ *               result as Android/4.14 ("set_power_mgmt enabled=0"); "iw ... set power_save on"
+ *               switches it on.
  * Everything is reset when wifi_on is switched on.
  */
 

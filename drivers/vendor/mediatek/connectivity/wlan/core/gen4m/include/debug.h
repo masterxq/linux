@@ -704,6 +704,40 @@ enum WAIT_TO_PERIOD {
 #define DBGDUMP_MEM32(_Module, _Class, _Title, _StartAddr, _Length)
 #define DBGDUMP_MEM128(_Module, _Class, _Title, _StartAddr, _Length)
 #else
+#if defined(_HIF_AXI) && !CFG_SUPPORT_SA_LOG
+/*
+ * lisbon: kernel log level by message class instead of KERN_INFO for everything. ERROR and WARN
+ * keep their level, all other classes go to KERN_DEBUG: they stay in the log buffer (dmesg)
+ * but never reach a console, so a high console log level (fbcon) does not stall the threads
+ * of the data path (N3c: 2-3 INFO lines per second from the RX thread, 10-20 ms each).
+ */
+#define DBG_KLVL_ERROR		KERN_ERR
+#define DBG_KLVL_WARN		KERN_WARNING
+#define DBG_KLVL_STATE		KERN_DEBUG
+#define DBG_KLVL_EVENT		KERN_DEBUG
+#define DBG_KLVL_TRACE		KERN_DEBUG
+#define DBG_KLVL_INFO		KERN_DEBUG
+#define DBG_KLVL_LOUD		KERN_DEBUG
+#define DBG_KLVL_TEMP		KERN_DEBUG
+#define DBGLOG(_Mod, _Clz, _Fmt, ...) \
+	do { \
+		if ((aucDebugModule[DBG_##_Mod##_IDX] & \
+			 DBG_CLASS_##_Clz) == 0) \
+			break; \
+		printk(DBG_KLVL_##_Clz WLAN_TAG "[%u]%s:(" #_Mod " " #_Clz ") " _Fmt, \
+			 KAL_GET_CURRENT_THREAD_ID(), \
+			 __func__, ##__VA_ARGS__); \
+	} while (0)
+#define DBGLOG_LIMITED(_Mod, _Clz, _Fmt, ...) \
+	do { \
+		if ((aucDebugModule[DBG_##_Mod##_IDX] & \
+			 DBG_CLASS_##_Clz) == 0) \
+			break; \
+		printk_ratelimited(DBG_KLVL_##_Clz WLAN_TAG "[%u]%s:(" #_Mod " " #_Clz ") " _Fmt, \
+			KAL_GET_CURRENT_THREAD_ID(), \
+			__func__, ##__VA_ARGS__); \
+	} while (0)
+#else
 #define DBGLOG(_Mod, _Clz, _Fmt, ...) \
 	do { \
 		if ((aucDebugModule[DBG_##_Mod##_IDX] & \
@@ -722,6 +756,7 @@ enum WAIT_TO_PERIOD {
 			KAL_GET_CURRENT_THREAD_ID(), \
 			__func__, ##__VA_ARGS__); \
 	} while (0)
+#endif
 #define TOOL_PRINTLOG(_Mod, _Clz, _Fmt, ...) \
 	do { \
 		if ((aucDebugModule[DBG_##_Mod##_IDX] & \

@@ -3767,7 +3767,7 @@ struct SW_RFB *qmHandleRxPackets(struct ADAPTER *prAdapter,
 				}
 
 				if (prCurrSwRfb->prStaRec == NULL) {
-					DBGLOG(RX, WARN,
+					DBGLOG_LIMITED(RX, WARN,
 						"Mark NULL the Packet for no STA_REC, wlanIdx=%d\n",
 						prCurrSwRfb->ucWlanIdx);
 					RX_INC_CNT(&prAdapter->rRxCtrl,
@@ -3815,7 +3815,8 @@ struct SW_RFB *qmHandleRxPackets(struct ADAPTER *prAdapter,
 				hs20IsUnsecuredFrame(prAdapter,
 				prBssInfo,
 				prCurrSwRfb)) {
-				DBGLOG(QM, WARN,
+				/* lisbon: data path, counted in RX_HS20_DROP_COUNT */
+				DBGLOG_LIMITED(QM, INFO,
 					"Mark NULL the Packet for Dropped Packet %u\n",
 					ucBssIndex);
 				RX_INC_CNT(&prAdapter->rRxCtrl,
@@ -4022,7 +4023,7 @@ struct SW_RFB *qmHandleRxPackets(struct ADAPTER *prAdapter,
 					RX_BAR_DROP_COUNT);
 				break;
 			default:
-				DBGLOG(RX, WARN,
+				DBGLOG_LIMITED(RX, WARN,
 					"Mark NULL the Packet for non-interesting type\n");
 				RX_INC_CNT(&prAdapter->rRxCtrl,
 					RX_NO_INTEREST_DROP_COUNT);
