@@ -219,7 +219,13 @@ static int connac1_glue_func_on(void)
 		return ret;
 	ret = connac1_wlan_cb.wlan_probe_cb();
 	if (ret) {
+		struct mt66xx_chip_info *chip = NULL;
+
 		pr_err("connac1: gen4m wlanFuncOn failed: %d\n", ret);
+		/* consys still on; ownership unknown: always-on CONN_HIF_ON part only */
+		glGetChipInfo((void **)&chip);
+		if (chip)
+			connac1_diag_snapshot(chip->CSRBaseAddress, "wifi_on failed", false);
 		connac1_wifi_off(connac1_cs);
 		return -EIO;
 	}
@@ -258,6 +264,8 @@ static ssize_t wifi_on_store(struct device *dev, struct device_attribute *attr,
 	}
 	mutex_lock(&connac1_glue_lock);
 	if (on) {
+		if (!connac1_wifi_is_on)
+			connac1_diag_wifi_on_start();
 		ret = connac1_glue_func_on();
 	} else {
 		connac1_glue_func_off();
@@ -292,6 +300,7 @@ int connac1_glue_probe(struct platform_device *pdev)
 		return ret;
 	}
 	connac1_cs = cs;
+	connac1_diag_probe(pdev);
 	dev_info(&pdev->dev, "consys EMI %pa size 0x%zx; WLAN on with: echo 1 > /sys/bus/platform/devices/%s/wifi_on\n",
 		 &base, size, dev_name(&pdev->dev));
 	return 0;
@@ -303,6 +312,7 @@ void connac1_glue_remove(struct platform_device *pdev)
 	mutex_lock(&connac1_glue_lock);
 	connac1_glue_func_off();
 	mutex_unlock(&connac1_glue_lock);
+	connac1_diag_remove();
 	connac1_put(connac1_cs);
 	connac1_cs = NULL;
 }
