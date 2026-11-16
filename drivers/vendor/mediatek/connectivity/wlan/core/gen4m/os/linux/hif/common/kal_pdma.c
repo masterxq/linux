@@ -38,6 +38,13 @@
 #endif
 
 #include "mt66xx_reg.h"
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#define C1_TRACE(op, cr, bus, val) \
+	connac1_diag_reg(op, cr, bus, val, __builtin_return_address(0))
+#else
+#define C1_TRACE(op, cr, bus, val) do { } while (0)
+#endif
 #if IS_ENABLED(CFG_MTK_WIFI_CONNV3_SUPPORT)
 #include "connv3.h"
 #endif
@@ -959,7 +966,8 @@ static u_int8_t kalDevRegReadStatic(struct GLUE_INFO *prGlueInfo,
  * \retval FALSE         operation fail
  */
 /*----------------------------------------------------------------------------*/
-static u_int8_t _kalDevRegRead(struct GLUE_INFO *prGlueInfo,
+/* always inline: the lisbon register trace records the caller of kalDevRegRead() */
+static __always_inline u_int8_t _kalDevRegRead(struct GLUE_INFO *prGlueInfo,
 	uint32_t u4Register, uint32_t *pu4Value)
 {
 	struct mt66xx_chip_info *prChipInfo = NULL;
@@ -1046,6 +1054,7 @@ static u_int8_t _kalDevRegRead(struct GLUE_INFO *prGlueInfo,
 		{
 			RTMP_IO_READ32(prChipInfo, u4BusAddr, pu4Value);
 		}
+		C1_TRACE('R', u4Register, u4BusAddr, *pu4Value);
 	} else {
 		if (kalDevRegL1Remap(&u4Register))
 			kalDevRegL1Read(prGlueInfo, prChipInfo, u4Register,
@@ -1053,6 +1062,7 @@ static u_int8_t _kalDevRegRead(struct GLUE_INFO *prGlueInfo,
 		else
 			kalDevRegL2Read(prGlueInfo, prChipInfo, u4Register,
 				pu4Value);
+		C1_TRACE('r', u4Register, 0, *pu4Value);
 	}
 
 #if CFG_SUPPORT_CONNAC1X || CFG_SUPPORT_CONNAC2X
@@ -1232,9 +1242,11 @@ u_int8_t kalDevRegWrite(struct GLUE_INFO *prGlueInfo,
 		} else
 #endif
 		{
+			C1_TRACE('W', u4Register, u4BusAddr, u4Value);
 			RTMP_IO_WRITE32(prChipInfo, u4BusAddr, u4Value);
 		}
 	} else {
+		C1_TRACE('w', u4Register, 0, u4Value);
 		if (kalDevRegL1Remap(&u4Register))
 			kalDevRegL1Write(prGlueInfo, prChipInfo, u4Register,
 				u4Value);

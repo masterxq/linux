@@ -38,6 +38,9 @@
 
 #include "mt66xx_reg.h"
 #include "gl_kal.h"
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#endif
 
 #if CFG_SUPPORT_RX_PAGE_POOL
 #if KERNEL_VERSION(6, 6, 0) > LINUX_VERSION_CODE
@@ -581,6 +584,14 @@ int halAllocHifMem(struct platform_device *pdev,
 
 	DBGLOG(INIT, INFO, "grMem.u4Offset[WIFI_RSV_MEM_WFDMA]=[0x%x]\n",
 		grMem.u4Offset[WIFI_RSV_MEM_WFDMA]);
+#if defined(_HIF_AXI) && HIF_TX_PREALLOC_DATA_BUFFER
+	for (u4Idx = 0; u4Idx < u4AllocTokNum && grMem.rMsduBuf[u4Idx].va;
+	     u4Idx++)
+		;
+	connac1_diag_pool(grMem.pucRsvMemBase[WIFI_RSV_MEM_WFDMA],
+		grMem.u4RsvMemSize[WIFI_RSV_MEM_WFDMA],
+		grMem.u4Offset[WIFI_RSV_MEM_WFDMA], u4Idx, u4AllocTokNum);
+#endif
 
 	return 0;
 }

@@ -3338,7 +3338,8 @@ HIF_OBJS :=  $(HIF_COMMON_DIR)hal_pdma.o \
              $(HIF_COMMON_DIR)sw_wfdma.o \
              $(HIF_COMMON_DIR)hif_mem.o \
              $(HIF_DIR)axi.o \
-             $(HIF_DIR)connac1.o
+             $(HIF_DIR)connac1.o \
+             $(HIF_DIR)connac1_diag.o
 else ifeq ($(CONFIG_MTK_COMBO_WIFI_HIF), usb)
 HIF_OBJS :=  $(HIF_DIR)usb.o \
              $(HIF_DIR)hal_api.o
