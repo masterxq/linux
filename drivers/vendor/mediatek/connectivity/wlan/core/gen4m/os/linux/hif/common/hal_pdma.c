@@ -2048,17 +2048,25 @@ bool halHifSwInfoInit(struct ADAPTER *prAdapter)
 	prNapiDev->prGlueInfo = prAdapter->prGlueInfo;
 	prNapiDev->ulFlag = 0;
 	prNapiDev->u4DrvOwnCnt = 0;
+#ifdef GL_DUMMY_NETDEV_ALLOC
+	prNapiDev->dev = alloc_netdev_dummy(0);
+	if (!prNapiDev->dev) {
+		DBGLOG(INIT, ERROR, "alloc_netdev_dummy failed\n");
+		return false;
+	}
+#else
 	init_dummy_netdev(&prNapiDev->dev);
+#endif
 #if (KERNEL_VERSION(6, 1, 0) <= CFG80211_VERSION_CODE)
-	netif_napi_add(&prNapiDev->dev, &prNapiDev->napi,
+	netif_napi_add(GL_DUMMY_NETDEV(prNapiDev->dev), &prNapiDev->napi,
 		       halHifNapiPoll);
 #else
-	netif_napi_add(&prNapiDev->dev, &prNapiDev->napi,
+	netif_napi_add(GL_DUMMY_NETDEV(prNapiDev->dev), &prNapiDev->napi,
 		       halHifNapiPoll, NAPI_POLL_WEIGHT);
 #endif
 
 #if KERNEL_VERSION(5, 15, 0) <= CFG80211_VERSION_CODE
-	if (dev_set_threaded(&prNapiDev->dev, TRUE)) {
+	if (dev_set_threaded(GL_DUMMY_NETDEV(prNapiDev->dev), TRUE)) {
 		prNapiDev->napi_thread = NULL;
 	} else {
 		prNapiDev->napi_thread = prNapiDev->napi.thread;
@@ -2159,9 +2167,19 @@ void halHifSwInfoUnInit(struct GLUE_INFO *prGlueInfo)
 #endif /* CFG_MTK_WIFI_SW_EMI_RING */
 
 #if CFG_SUPPORT_HIF_RX_NAPI
+#ifdef GL_DUMMY_NETDEV_ALLOC
+	if (prNapiDev->dev) {
+		napi_synchronize(&prNapiDev->napi);
+		napi_disable(&prNapiDev->napi);
+		netif_napi_del(&prNapiDev->napi);
+		free_netdev(prNapiDev->dev);
+		prNapiDev->dev = NULL;
+	}
+#else
 	napi_synchronize(&prNapiDev->napi);
 	napi_disable(&prNapiDev->napi);
 	netif_napi_del(&prNapiDev->napi);
+#endif
 	prNapiDev->napi_thread = NULL;
 #endif /* CFG_SUPPORT_HIF_RX_NAPI */
 }
