@@ -27,31 +27,39 @@
 static int adc_num;
 static int adc_val;
 
-static int ccci_get_adc_info(struct device *dev)
+/*
+ * lisbon: the vendor reads the channel once in the probe of its own
+ * "mediatek,md_auxadc" platform driver. Here the modem node carries the
+ * io-channel; lisbon_md_adc_probe() calls this once and may override the
+ * result by module parameter. Without a channel the vendor failure values
+ * (channel 0, value 0) are reported, as the 4.14 driver does on error.
+ */
+int ccci_get_adc_info_dev(struct device *dev, int *num, int *val)
 {
-	int ret, val;
+	int ret;
 	struct iio_channel *md_channel;
 
 	md_channel = iio_channel_get(dev, "md-channel");
-
-	ret = IS_ERR(md_channel);
-	if (ret) {
-		CCCI_ERROR_LOG(-1, TAG, "fail to get iio channel (%d)", ret);
-		goto Fail;
+	if (IS_ERR(md_channel)) {
+		CCCI_ERROR_LOG(-1, TAG, "fail to get iio channel (%ld)",
+			PTR_ERR(md_channel));
+		return PTR_ERR(md_channel);
 	}
-	adc_num = md_channel->channel->channel;
-	ret = iio_read_channel_processed(md_channel, &val);
+	*num = md_channel->channel->channel;
+	ret = iio_read_channel_processed(md_channel, val);
 	iio_channel_release(md_channel);
 	if (ret < 0) {
 		CCCI_ERROR_LOG(-1, TAG, "iio_read_channel_processed fail");
-		goto Fail;
+		return ret;
 	}
+	CCCI_NORMAL_LOG(0, TAG, "md_ch = %d, val = %d", *num, *val);
+	return 0;
+}
 
+void ccci_set_adc_info(int num, int val)
+{
+	adc_num = num;
 	adc_val = val;
-	CCCI_NORMAL_LOG(0, TAG, "md_ch = %d, val = %d", adc_num, adc_val);
-	return ret;
-Fail:
-	return -1;
 }
 
 int ccci_get_adc_num(void)
@@ -63,48 +71,3 @@ int ccci_get_adc_val(void)
 {
 	return adc_val;
 }
-
-int get_auxadc_probe(struct platform_device *pdev)
-{
-	int ret;
-
-	ret = ccci_get_adc_info(&pdev->dev);
-	if (ret < 0)
-		CCCI_ERROR_LOG(-1, TAG, "ccci get adc info fail");
-	return 0;
-}
-
-
-static const struct of_device_id ccci_auxadc_of_ids[] = {
-	{.compatible = "mediatek,md_auxadc"},
-	{}
-};
-
-
-static struct platform_driver ccci_auxadc_driver = {
-
-	.driver = {
-			.name = "ccci_auxadc",
-			.of_match_table = ccci_auxadc_of_ids,
-	},
-
-	.probe = get_auxadc_probe,
-};
-
-static int __init ccci_auxadc_init(void)
-{
-	int ret;
-
-	ret = platform_driver_register(&ccci_auxadc_driver);
-	if (ret) {
-		CCCI_ERROR_LOG(-1, TAG, "ccci auxadc driver init fail %d", ret);
-		return ret;
-	}
-	return 0;
-}
-
-module_init(ccci_auxadc_init);
-
-MODULE_AUTHOR("ccci");
-MODULE_DESCRIPTION("ccci auxadc driver");
-MODULE_LICENSE("GPL");

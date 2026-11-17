@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# ECCCI (MediaTek modem driver, 4.14 vendor tree) as one external module for
+# Linux 7.1 on MT6785 (Motorola Moto G60s, lisbon).
+#
+# Only the parts needed for the modem start (handshake HS1/HS2) and the
+# character ports (AT, FS, RPC) are built: CCIF HIF, port proxy, FSM, ccci_util.
+# Not built: CLDMA, DPMAIF/ccmni (data path), UDC, SWTP, SCP, C2K. The net and
+# UDC port operations are stubs in lisbon/ccci_stubs.c so that the vendor port
+# table stays unchanged.
+#
+#   make -C <kernel-src> O=<kbuild> M=$PWD modules
+
+obj-m := eccci.o
+
+V := drivers/misc/mediatek
+U := $(V)/ccci_util
+E := $(V)/eccci
+
+ccflags-y += -include $(src)/lisbon/lisbon_compat.h
+ccflags-y += -I$(src)/lisbon/include
+ccflags-y += -I$(src)/$(V)/include
+ccflags-y += -I$(src)/$(U)
+ccflags-y += -I$(src)/$(E)
+ccflags-y += -I$(src)/$(E)/inc
+ccflags-y += -I$(src)/$(E)/port
+ccflags-y += -I$(src)/$(E)/fsm
+ccflags-y += -I$(src)/$(E)/hif
+ccflags-y += -I$(src)/$(E)/mt6785
+ccflags-y += -I$(src)/lisbon
+# vendor code: keep the build quiet about vendor style, but not about errors
+ccflags-y += -Wno-unused-function -Wno-unused-variable \
+	     -Wno-unused-but-set-variable -Wno-missing-prototypes \
+	     -Wno-missing-declarations -Wno-format-security
+
+# ccci_util: lk handover (tags, check header), sysfs /sys/kernel/ccci, logs
+eccci-y += $(U)/ccci_util_lib_fo.o
+eccci-y += $(U)/ccci_util_lib_load_img.o
+eccci-y += $(U)/ccci_util_lib_sys.o
+eccci-y += $(U)/ccci_private_log.o
+eccci-y += $(U)/ccci_util_lib_time.o
+eccci-y += $(U)/ccci_util_lib_main.o
+eccci-y += $(U)/ccci_util_ld_md_errno.o
+eccci-y += $(U)/ccci_util_broadcast.o
+eccci-y += $(U)/ccci_util_pin_broadcast.o
+eccci-y += $(U)/ccci_util_md_rat.o
+# weak defaults of the vendor (sim switch, spm and clkbuf queries)
+eccci-y += $(U)/ccci_util_dummy.o
+
+# core, modem, buffer management, AUXADC
+eccci-y += $(E)/ccci_core.o
+eccci-y += $(E)/ccci_bm.o
+eccci-y += $(E)/ccci_modem.o
+eccci-y += $(E)/modem_sys1.o
+eccci-y += $(E)/ccci_auxadc.o
+
+# state machine (EE dumper v3 = MD generation 6292..6296)
+eccci-y += $(E)/fsm/ccci_fsm.o
+eccci-y += $(E)/fsm/ccci_fsm_ioctl.o
+eccci-y += $(E)/fsm/ccci_fsm_monitor.o
+eccci-y += $(E)/fsm/ccci_fsm_poller.o
+eccci-y += $(E)/fsm/ccci_fsm_ee.o
+eccci-y += $(E)/fsm/ccci_fsm_sys.o
+eccci-y += $(E)/fsm/mdee_dumper_v3.o
+
+# host interface: CCIF only
+eccci-y += $(E)/hif/ccci_hif.o
+eccci-y += $(E)/hif/ccci_hif_ccif.o
+eccci-y += $(E)/hif/ccci_ringbuf.o
+
+# ports
+eccci-y += $(E)/port/port_cfg.o
+eccci-y += $(E)/port/port_char.o
+eccci-y += $(E)/port/port_ctlmsg.o
+eccci-y += $(E)/port/port_misc.o
+eccci-y += $(E)/port/port_ipc.o
+eccci-y += $(E)/port/port_poller.o
+eccci-y += $(E)/port/port_proxy.o
+eccci-y += $(E)/port/port_rpc.o
+eccci-y += $(E)/port/port_smem.o
+eccci-y += $(E)/port/port_sysmsg.o
+
+# MT6785 platform
+eccci-y += $(E)/mt6785/ccci_platform.o
+eccci-y += $(E)/mt6785/md_sys1_platform.o
+
+# lisbon: module entry, platform layer (Linux 7.1 resources), stubs, diagnostics
+eccci-y += lisbon/lisbon_main.o
+eccci-y += lisbon/lisbon_plat.o
+eccci-y += lisbon/ccci_stubs.o

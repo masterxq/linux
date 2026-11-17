@@ -765,22 +765,21 @@ static int md3_raw_img_size;
 void __iomem *ccci_map_phy_addr(phys_addr_t phy_addr, unsigned int size)
 {
 	void __iomem *map_addr = NULL;
-	pgprot_t prot;
 
 	phy_addr &= PAGE_MASK;
-	if (!pfn_valid(__phys_to_pfn(phy_addr))) {
-		map_addr = ioremap_wc(phy_addr, size);
-		CCCI_UTIL_INF_MSG(
-			"ioremap_wc: (%lx %p %d)\n",
-			(unsigned long)phy_addr, map_addr, size);
-	} else {
-		prot = pgprot_writecombine(PAGE_KERNEL);
-		map_addr = (void __iomem *)vmap_reserved_mem(
-			phy_addr, size, prot);
-		CCCI_UTIL_INF_MSG(
-			"vmap_reserved_mem: (%lx %p %d)\n",
-			(unsigned long)phy_addr, map_addr, size);
+	/*
+	 * lisbon: only regions outside the linear map (no-map reserved memory
+	 * of lk: tag list, share memory) are mapped. A second, write-combined
+	 * alias of linear-mapped RAM (vendor: vmap_reserved_mem) is refused.
+	 */
+	if (pfn_is_map_memory(__phys_to_pfn(phy_addr))) {
+		CCCI_UTIL_ERR_MSG("refuse to map linear-mapped RAM %lx (%d)\n",
+			(unsigned long)phy_addr, size);
+		return NULL;
 	}
+	map_addr = ioremap_wc(phy_addr, size);
+	CCCI_UTIL_INF_MSG("ioremap_wc: (%lx %p %d)\n",
+		(unsigned long)phy_addr, map_addr, size);
 	return map_addr;
 }
 
@@ -1045,43 +1044,44 @@ static void dump_retrieve_info(void)
 	}
 }
 
-static int __init early_init_dt_get_chosen(unsigned long node,
-	const char *uname, int depth, void *data)
+/*
+ * lisbon: ccci_util is part of a module, the flattened DT is gone by then.
+ * Read the lk handover from the unflattened /chosen node instead.
+ */
+static int collect_lk_boot_arguments(void)
 {
-	if (depth != 1 || (strcmp(uname, "chosen") != 0
-			&& strcmp(uname, "chosen@0") != 0))
-		return 0;
-	s_g_dt_chosen_node = node;
-	return 1;
-}
-
-static int __init collect_lk_boot_arguments(void)
-{
-	/* Device tree method */
+	struct device_node *chosen;
+	const void *prop;
+	int len = 0;
 	int ret;
-	unsigned int *raw_ptr = NULL;
+	unsigned int raw[16];
 
-	/* This function will initialize s_g_dt_chosen_node */
-	ret = of_scan_flat_dt(early_init_dt_get_chosen, NULL);
-	if (ret == 0) {
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		chosen = of_find_node_by_path("/chosen@0");
+	if (!chosen) {
 		CCCI_UTIL_INF_MSG("device node no chosen node\n");
 		return -1;
 	}
 
-	raw_ptr =
-		(unsigned int *)of_get_flat_dt_prop(s_g_dt_chosen_node,
-						"ccci,modem_info_v2", NULL);
-	if (raw_ptr != NULL) {
-		if (lk_info_parsing_v2(raw_ptr) == 1) /* No md enabled in LK */
+	prop = of_get_property(chosen, "ccci,modem_info_v2", &len);
+	if (prop != NULL && len >= sizeof(struct _ccci_lk_info_v2)) {
+		memset(raw, 0, sizeof(raw));
+		memcpy(raw, prop, min_t(int, len, sizeof(raw)));
+		of_node_put(chosen);
+		ret = lk_info_parsing_v2(raw);
+		if (ret == 1) /* No md enabled in LK */
 			return 0;
 		goto _common_process;
 	}
 
 	CCCI_UTIL_INF_MSG("ccci,modem_info_v2 not found, try v1\n");
-	raw_ptr = (unsigned int *)of_get_flat_dt_prop(s_g_dt_chosen_node,
-				"ccci,modem_info", NULL);
-	if (raw_ptr != NULL) {
-		lk_info_parsing_v1(raw_ptr);
+	prop = of_get_property(chosen, "ccci,modem_info", &len);
+	of_node_put(chosen);
+	if (prop != NULL && len >= sizeof(struct _ccci_lk_info)) {
+		memset(raw, 0, sizeof(raw));
+		memcpy(raw, prop, min_t(int, len, sizeof(raw)));
+		lk_info_parsing_v1(raw);
 		goto _common_process;
 	}
 
@@ -1104,16 +1104,13 @@ _common_process:
 		/* clear memory to zero that used by tag info. */
 		memset_io(s_g_lk_inf_base, 0, s_g_tag_inf_size);
 		iounmap(s_g_lk_inf_base);
-	} else if (s_g_lk_info_tag_version >= 3) {
-		if (!pfn_valid(__phys_to_pfn(s_g_tag_phy_addr))) {
-			iounmap(s_g_lk_inf_base);
-		} else {
-			vunmap(s_g_lk_inf_base);
-			ret = free_reserved_memory(s_g_tag_phy_addr,
-				s_g_tag_phy_addr + MAX_LK_INFO_SIZE);
-			CCCI_UTIL_INF_MSG(
-				"unmap && free reserved tag result=%d\n", ret);
-		}
+	} else if (s_g_lk_info_tag_version >= 3 && s_g_lk_inf_base) {
+		/*
+		 * lisbon: the tag list stays untouched (the reserved region is
+		 * lk's, no-map), only the mapping goes away.
+		 */
+		iounmap(s_g_lk_inf_base);
+		s_g_lk_inf_base = NULL;
 	}
 
 	return 0;
@@ -1647,61 +1644,17 @@ void ccci_md_mem_reserve(void)
 	CCCI_UTIL_INF_MSG("%s phased out.\n", __func__);
 }
 
-#ifdef CONFIG_OF_RESERVED_MEM
-#define CCCI_MD1_MEM_RESERVED_KEY "mediatek,reserve-memory-ccci_md1"
-#define CCCI_MD2_MEM_RESERVED_KEY "mediatek,reserve-memory-ccci_md2"
-#define CCCI_MD3_MEM_RESERVED_KEY "mediatek,reserve-memory-ccci_md3_ccif"
-#define CCCI_MD1MD3_SMEM_RESERVED_KEY "mediatek,reserve-memory-ccci_share"
-int ccci_reserve_mem_of_init(struct reserved_mem *rmem)
-{
-	phys_addr_t rptr = 0;
-	unsigned int rsize = 0;
-	int md_id = -1;
-
-	rptr = rmem->base;
-	rsize = (unsigned int)rmem->size;
-	if (strstr(CCCI_MD1_MEM_RESERVED_KEY, rmem->name))
-		md_id = MD_SYS1;
-	else if (strstr(CCCI_MD2_MEM_RESERVED_KEY, rmem->name))
-		md_id = MD_SYS2;
-	else if (strstr(CCCI_MD3_MEM_RESERVED_KEY, rmem->name))
-		md_id = MD_SYS3;
-	else {
-		if (strstr(CCCI_MD1MD3_SMEM_RESERVED_KEY, rmem->name)) {
-			CCCI_UTIL_INF_MSG(
-			"reserve_mem_of_init, rptr=0x%pa, rsize=0x%x\n",
-			&rptr, rsize);
-			resv_smem_addr = rptr;
-			resv_smem_size = rsize;
-		} else
-			CCCI_UTIL_INF_MSG("memory reserve key %s not support\n",
-				rmem->name);
-
-		return 0;
-	}
-	CCCI_UTIL_INF_MSG("reserve_mem_of_init, rptr=0x%pa, rsize=0x%x\n",
-			&rptr, rsize);
-	md_resv_mem_list[md_id] = rptr;
-	md_resv_size_list[md_id] = rsize;
-	s_g_md_usage_case |= (1U << md_id);
-	return 0;
-}
-
-RESERVEDMEM_OF_DECLARE(ccci_reserve_mem_md1_init,
-	CCCI_MD1_MEM_RESERVED_KEY, ccci_reserve_mem_of_init);
-RESERVEDMEM_OF_DECLARE(ccci_reserve_mem_md2_init,
-	CCCI_MD2_MEM_RESERVED_KEY, ccci_reserve_mem_of_init);
-RESERVEDMEM_OF_DECLARE(ccci_reserve_mem_md3_init,
-	CCCI_MD3_MEM_RESERVED_KEY, ccci_reserve_mem_of_init);
-RESERVEDMEM_OF_DECLARE(ccci_reserve_smem_md1md3_init,
-	CCCI_MD1MD3_SMEM_RESERVED_KEY, ccci_reserve_mem_of_init);
-#endif
+/*
+ * lisbon: the RESERVEDMEM_OF_DECLARE hooks of the vendor ("reserve-memory-
+ * ccci_md*" nodes of old lk versions) only work built in; lisbon's lk hands
+ * the memory over through the tag list (ccci,modem_info_v2) instead.
+ */
 
 
 /**************************************************************/
 /* CCCI Feature option parsiong      entry                    */
 /**************************************************************/
-int __init ccci_util_fo_init(void)
+int ccci_util_fo_init(void)
 {
 	int idx;
 	struct device_node *node = NULL;

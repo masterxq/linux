@@ -130,6 +130,14 @@ static inline int fsm_broadcast_state(struct ccci_fsm_ctl *ctl,
 
 	old_state = ctl->md_state;
 	ctl->md_state = state;
+	/* lisbon: handshake progress for debugfs lisbon-modem/status */
+	lisbon_diag_event("md_state %d -> %d", old_state, state);
+	if (state == BOOT_WAITING_FOR_HS1)
+		lisbon_diag_hs(0);
+	else if (state == BOOT_WAITING_FOR_HS2)
+		lisbon_diag_hs(1);
+	else if (state == READY)
+		lisbon_diag_hs(2);
 
 	/* update to port first,
 	 * otherwise send message on HS2 may fail
@@ -209,6 +217,12 @@ static void fsm_routine_exception(struct ccci_fsm_ctl *ctl,
 	CCCI_NORMAL_LOG(ctl->md_id, FSM,
 		"exception %d, from %ps\n",
 		reason, __builtin_return_address(0));
+	/* lisbon: 1 WDT, 2 HS1 timeout, 3 HS2 timeout, 4 no response, 5 EE */
+	lisbon_diag_set_error("fsm exception reason %d (%s)", reason,
+		reason == EXCEPTION_HS1_TIMEOUT ? "HS1 timeout" :
+		reason == EXCEPTION_HS2_TIMEOUT ? "HS2 timeout" :
+		reason == EXCEPTION_WDT ? "MD watchdog" :
+		reason == EXCEPTION_EE ? "MD exception" : "other");
 	fsm_monitor_send_message(ctl->md_id,
 		CCCI_MD_MSG_EXCEPTION, 0);
 	/* 1. state sanity check */
@@ -345,7 +359,7 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	}
 	ctl->last_state = ctl->curr_state;
 	ctl->curr_state = CCCI_FSM_STARTING;
-	__pm_stay_awake(&ctl->wakelock);
+	__pm_stay_awake(ctl->wakelock);
 	/* 2. poll for critical users exit */
 	while (count < BOOT_TIMEOUT/EVENT_POLL_INTEVAL && !needforcestop) {
 		if (ccci_port_check_critical_user(ctl->md_id) == 0 ||
@@ -457,7 +471,7 @@ fail:
 	else
 		fsm_routine_exception(ctl, NULL, EXCEPTION_HS1_TIMEOUT);
 	fsm_finish_command(ctl, cmd, -1);
-	__pm_relax(&ctl->wakelock);
+	__pm_relax(ctl->wakelock);
 	return;
 
 fail_ee:
@@ -465,7 +479,7 @@ fail_ee:
 	 * let md_init have chance to start MD logger service
 	 */
 	fsm_finish_command(ctl, cmd, -1);
-	__pm_relax(&ctl->wakelock);
+	__pm_relax(ctl->wakelock);
 	return;
 
 success:
@@ -473,8 +487,8 @@ success:
 	ctl->curr_state = CCCI_FSM_READY;
 	ccci_md_post_start(ctl->md_id);
 	fsm_finish_command(ctl, cmd, 1);
-	__pm_relax(&ctl->wakelock);
-	__pm_wakeup_event(&ctl->wakelock, jiffies_to_msecs(10 * HZ));
+	__pm_relax(ctl->wakelock);
+	__pm_wakeup_event(ctl->wakelock, jiffies_to_msecs(10 * HZ));
 }
 
 static void fsm_routine_stop(struct ccci_fsm_ctl *ctl,
@@ -496,7 +510,7 @@ static void fsm_routine_stop(struct ccci_fsm_ctl *ctl,
 		fsm_routine_zombie(ctl);
 		return;
 	}
-	__pm_stay_awake(&ctl->wakelock);
+	__pm_stay_awake(ctl->wakelock);
 	ctl->last_state = ctl->curr_state;
 	ctl->curr_state = CCCI_FSM_STOPPING;
 	/* 2. pre-stop: polling MD for infinit sleep mode */
@@ -534,7 +548,7 @@ static void fsm_routine_stop(struct ccci_fsm_ctl *ctl,
 		fsm_finish_event(ctl, event);
 	}
 	spin_unlock_irqrestore(&ctl->event_lock, flags);
-	__pm_relax(&ctl->wakelock);
+	__pm_relax(ctl->wakelock);
 	/* 6. always end in stopped state */
 success:
 	needforcestop = 0;
@@ -706,7 +720,7 @@ int fsm_append_command(struct ccci_fsm_ctl *ctl,
 		return -CCCI_ERR_INVALID_PARAM;
 	}
 	cmd = kmalloc(sizeof(struct ccci_fsm_command),
-		(in_irq() || in_softirq()
+		(in_hardirq() || in_softirq()
 		|| irqs_disabled()) ? GFP_ATOMIC : GFP_KERNEL);
 	if (!cmd) {
 		CCCI_ERROR_LOG(ctl->md_id, FSM,
@@ -717,7 +731,7 @@ int fsm_append_command(struct ccci_fsm_ctl *ctl,
 	init_waitqueue_head(&cmd->complete_wq);
 	cmd->cmd_id = cmd_id;
 	cmd->complete = 0;
-	if (in_irq() || irqs_disabled())
+	if (in_hardirq() || irqs_disabled())
 		flag &= ~FSM_CMD_FLAG_WAIT_FOR_COMPLETE;
 	cmd->flag = flag;
 
@@ -886,7 +900,7 @@ int ccci_fsm_init(int md_id)
 			__func__);
 		ctl->wakelock_name[0] = 0;
 	}
-	wakeup_source_init(&ctl->wakelock, ctl->wakelock_name);
+	ctl->wakelock = wakeup_source_register(NULL, ctl->wakelock_name);
 
 	ctl->fsm_thread = kthread_run(fsm_main_thread, ctl,
 		"ccci_fsm%d", md_id + 1);
@@ -948,7 +962,7 @@ int ccci_fsm_recv_md_interrupt(int md_id, enum MD_IRQ_TYPE type)
 	if (!ctl)
 		return -CCCI_ERR_INVALID_PARAM;
 
-	__pm_wakeup_event(&ctl->wakelock, jiffies_to_msecs(10 * HZ));
+	__pm_wakeup_event(ctl->wakelock, jiffies_to_msecs(10 * HZ));
 
 	if (type == MD_IRQ_WDT) {
 		fsm_append_command(ctl, CCCI_COMMAND_WDT, 0);

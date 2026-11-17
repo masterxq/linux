@@ -113,6 +113,7 @@ struct md_ccif_ctrl {
 
 	unsigned short heart_beat_counter;
 	struct ccci_hif_ops *ops;
+	unsigned int lisbon_empty_irq; /* lisbon: irq storm guard */
 };
 
 static inline void ccif_set_busy_queue(struct md_ccif_ctrl *md_ctrl,
@@ -250,7 +251,8 @@ static inline int ccci_ccif_hif_set_wakeup_src(unsigned char hif_id, int value)
 		if (ccif_rx_ch & AP_MD_CCB_WAKEUP)
 			mtk_ccci_ccb_info_peek();
 #endif
-		return atomic_set(&md_ctrl->wakeup_src, value);
+		atomic_set(&md_ctrl->wakeup_src, value);
+		return 0;
 	} else
 		return -1;
 }

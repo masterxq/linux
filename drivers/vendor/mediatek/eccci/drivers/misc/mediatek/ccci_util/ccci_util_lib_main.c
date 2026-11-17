@@ -36,19 +36,20 @@
 
 #include "ccci_util_lib_main.h"
 
-static int __init ccci_util_init(void)
+/*
+ * lisbon: called from the module entry (lisbon/lisbon_main.c) instead of a
+ * subsys_initcall; ccci_util and eccci are one module.
+ */
+int ccci_util_init(void)
 {
 	ccci_log_init();
 	ccci_util_fo_init();
 	ccci_common_sysfs_init();
 	ccci_timer_for_md_init();
 	ccci_util_broadcast_init();
-	ccci_sib_init();
+	/* lisbon: no SIB region on lisbon (lk tag md1_sib_info absent), not built */
 	ccci_util_pin_broadcast_init();
 
 	return 0;
 }
 
-subsys_initcall(ccci_util_init);
-MODULE_DESCRIPTION("MTK CCCI UTIL Driver");
-MODULE_LICENSE("GPL");

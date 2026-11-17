@@ -1,0 +1,90 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * lisbon (Motorola Moto G60s, MT6785): platform layer of the ECCCI port.
+ *
+ * Replaces the mt-plat services of the 4.14 vendor kernel (pmic_api, clkbuf,
+ * spm, clk-mt6785-pg, of_iomap of fixed nodes) with Linux 7.1 resources taken
+ * from the modem DT node (mediatek,mt6785-ccci): CCF gates, regulators, the
+ * infracfg/scpsys syscons, the PMIC wrapper regmap and a reset line.
+ * All register values and sequences are taken from the vendor tree, the
+ * source is named at each function in lisbon_plat.c.
+ */
+#ifndef __LISBON_PLAT_H__
+#define __LISBON_PLAT_H__
+
+#include <linux/types.h>
+
+struct platform_device;
+struct device_node;
+
+/* clock indices in the order of the vendor clk_table (md_sys1_platform.c) */
+enum lisbon_md_clk {
+	LISBON_CLK_CCIF_AP,
+	LISBON_CLK_CCIF_MD,
+	LISBON_CLK_CCIF1_AP,
+	LISBON_CLK_CCIF1_MD,
+	LISBON_CLK_CCIF2_AP,
+	LISBON_CLK_CCIF2_MD,
+	LISBON_CLK_CCIF4_MD,
+	LISBON_CLK_NUM
+};
+
+int lisbon_plat_probe(struct platform_device *pdev);
+struct device *lisbon_plat_dev(void);
+
+/* register windows of the modem node (reg-names) */
+void __iomem *lisbon_plat_ap_ccif(void);
+void __iomem *lisbon_plat_md_ccif(void);
+void __iomem *lisbon_plat_md_ccif4(void);
+
+/* CCIF gates (vendor ccci_set_clk_cg), returns the number enabled */
+int lisbon_clk_enable(enum lisbon_md_clk idx);
+void lisbon_clk_disable(enum lisbon_md_clk idx);
+bool lisbon_clk_present(enum lisbon_md_clk idx);
+
+/* INFRA_AO (infracfg syscon) */
+u32 lisbon_infra_read(u32 offset);
+void lisbon_infra_write(u32 offset, u32 val);
+void lisbon_infra_update(u32 offset, u32 mask, u32 val);
+int lisbon_ccif0_reset(void);
+
+/* MD1 MTCMOS (vendor clk-mt6785-pg.c spm_mtcmos_ctrl_md1) */
+bool lisbon_md_powered(void);
+int lisbon_md_mtcmos_on(void);
+int lisbon_md_mtcmos_off(void);
+
+/* PMIC: VMODEM/VSRAM_MD (vendor vmd1_pmic_setting_on), DCXO BBLPM select */
+int lisbon_pmic_md_setting_on(void);
+void lisbon_clkbuf_set_flightmode(bool flightmode_on);
+bool crystal_exist_status(void);
+
+/* BROM pass flags in security_ao (vendor md_start_platform) */
+int lisbon_brom_flags(u32 flags[4]);
+
+/* MD boot status (MD1_CFG, vendor md_cd_get_md_bootup_status) */
+int lisbon_md_boot_status(u32 *stat0, u32 *stat1);
+
+/* MD side boot slave enable (vendor md_cd_let_md_go) */
+int lisbon_md_boot_slave_go(void);
+
+/* RPC helpers: DT data that lk applies to the nodes at runtime */
+struct device_node *lisbon_md_gpio_usage_node(void);
+struct device_node *lisbon_md_eint_node(const char *name);
+struct device_node *lisbon_md_attr_node(void);
+int lisbon_md_gpio_value(unsigned int pin);
+
+/* AUXADC value the modem asks for over RPC (vendor ccci_auxadc.c) */
+int lisbon_md_adc_probe(void);
+
+/* diagnostics (lisbon_diag in lisbon_plat.c, debugfs lisbon-modem/) */
+void lisbon_diag_event(const char *fmt, ...) __printf(1, 2);
+void lisbon_diag_set_error(const char *fmt, ...) __printf(1, 2);
+void lisbon_diag_count_ccif_irq(u32 rchnum);
+void lisbon_diag_count_rpc(u32 op);
+void lisbon_diag_hs(int stage);
+int lisbon_diag_init(void);
+
+/* module parameters shared with the vendor code */
+extern int lisbon_md_tail_both;
+
+#endif /* __LISBON_PLAT_H__ */
