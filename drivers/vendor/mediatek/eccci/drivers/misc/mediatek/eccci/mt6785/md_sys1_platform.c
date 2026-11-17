@@ -26,6 +26,7 @@
 
 #include "md_sys1_platform.h"
 #include "ccci_fsm.h"
+#include "ccci_hif.h"
 #include "modem_reg_base.h"
 /* lisbon: no secure (SMC) register access, modem_secure_base.h not used */
 
@@ -494,29 +495,75 @@ int ccci_modem_resume(struct platform_device *dev)
 	return 0;
 }
 
-int ccci_modem_pm_suspend(struct device *device)
+/*
+ * lisbon: a running modem may stay up across a system suspend (s2idle), as on
+ * the vendor kernel: the MD sleeps on its own, CCIF and DPMAIF stay clocked
+ * and their interrupts are wakeup sources, so every message of the MD wakes
+ * the AP. Around the suspend the DPMAIF interrupt mask is saved and the
+ * queues are restored if the block lost its state (vendor
+ * ccci_modem_syssuspend() and ccci_modem_restore_reg(), done there from
+ * syscore ops). With eccci.md_suspend=0 (default) the system suspend is
+ * refused while the modem runs; hibernation always refuses it.
+ */
+static bool md_suspend;
+module_param(md_suspend, bool, 0644);
+MODULE_PARM_DESC(md_suspend, "keep a running modem up across system suspend");
+
+static bool md_hif_suspended;
+
+static int ccci_modem_check_stopped(struct device *device, bool allow_ready)
 {
 	struct ccci_modem *md = (struct ccci_modem *)device->platform_data;
 	enum MD_STATE state;
 
 	if (!md)
 		return 0;
-	/*
-	 * lisbon: the vendor sleep path (SPM wake sources, MD sleep handshake,
-	 * DPMAIF/CCIF register save) is not ported. Refuse the system suspend
-	 * while the modem runs; stop it first (lisbon-modem off).
-	 */
 	state = ccci_fsm_get_md_state(md->index);
-	if (state != INVALID && state != GATED) {
-		dev_warn(device, "modem is running (state %d), stop it before suspend\n",
-			 state);
-		return -EBUSY;
-	}
-	return 0;
+	if (state == INVALID || state == GATED)
+		return 0;
+	if (allow_ready && state == READY)
+		return 0;
+	dev_warn(device, "modem is running (state %d), stop it before suspend\n",
+		 state);
+	return -EBUSY;
+}
+
+/* freeze and poweroff (hibernation) */
+int ccci_modem_pm_suspend(struct device *device)
+{
+	return ccci_modem_check_stopped(device, false);
 }
 
 int ccci_modem_pm_resume(struct device *device)
 {
+	return 0;
+}
+
+/* system suspend */
+int ccci_modem_pm_sleep(struct device *device)
+{
+	return ccci_modem_check_stopped(device, READ_ONCE(md_suspend));
+}
+
+int ccci_modem_pm_suspend_noirq(struct device *device)
+{
+	struct ccci_modem *md = (struct ccci_modem *)device->platform_data;
+
+	if (!md || ccci_fsm_get_md_state(md->index) != READY)
+		return 0;
+	ccci_hif_suspend(md->index, md->hif_flag);
+	md_hif_suspended = true;
+	return 0;
+}
+
+int ccci_modem_pm_resume_noirq(struct device *device)
+{
+	struct ccci_modem *md = (struct ccci_modem *)device->platform_data;
+
+	if (!md || !md_hif_suspended)
+		return 0;
+	md_hif_suspended = false;
+	ccci_hif_resume(md->index, md->hif_flag);
 	return 0;
 }
 
