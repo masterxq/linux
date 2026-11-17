@@ -5493,6 +5493,17 @@ struct wireless_dev *wlanNetCreate(void *pvData,
 	 * Without set_wiphy_dev(prWdev->wiphy, prDev), those API will crash.
 	 */
 	set_wiphy_dev(prWdev->wiphy, prDev);
+	/*
+	 * lisbon: the wiphy was registered at module load without a parent
+	 * and gets the platform device as parent only now. The platform
+	 * device has meanwhile moved behind it in the PM list (device link to
+	 * the consys at probe), so system resume would wait for the parent
+	 * before the wiphy forever. A stateless device link moves the wiphy
+	 * and its children (rfkill) behind the platform device.
+	 */
+	if (prDev && !device_link_add(&prWdev->wiphy->dev, prDev,
+				      DL_FLAG_STATELESS))
+		DBGLOG(INIT, WARN, "no PM order link for the wiphy\n");
 
 	/* 4 <2> Create Glue structure */
 	WIPHY_PRIV(prWdev->wiphy, prGlueInfo);
@@ -5752,6 +5763,9 @@ void wlanNetDestroy(struct wireless_dev *prWdev)
 	 * But that is after wiphy_register, and will cause exception in
 	 * wiphy_unregister(), if do not set_wiphy_dev(wiphy, NULL).
 	 */
+	if (wiphy_dev(prWdev->wiphy))
+		device_link_remove(&prWdev->wiphy->dev,
+				   wiphy_dev(prWdev->wiphy));
 	set_wiphy_dev(prWdev->wiphy, NULL);
 
 	/* destroy kal OS timer */
