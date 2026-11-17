@@ -31,6 +31,7 @@ enum lisbon_md_clk {
 
 int lisbon_plat_probe(struct platform_device *pdev);
 struct device *lisbon_plat_dev(void);
+void lisbon_ccmni_note_pdn(int net_if);
 
 /* register windows of the modem node (reg-names) */
 void __iomem *lisbon_plat_ap_ccif(void);

@@ -47,6 +47,7 @@
 #include "ccci_bm.h"
 #include "ccci_modem.h"
 #include "port_rpc.h"
+#include "lisbon_plat.h"
 #define MAX_QUEUE_LENGTH 16
 
 static struct gpio_item gpio_mapping_table[] = {
@@ -571,6 +572,8 @@ static int ccci_rpc_remap_queue(int md_id, struct ccci_rpc_queue_mapping *remap)
 		return -1;
 	}
 
+	/* lisbon: tell user space which ccmni the new PDN uses */
+	lisbon_ccmni_note_pdn(remap->net_if);
 	if (remap->lhif_q == LHIF_HWQ_AP_UL_Q0) {
 		/*normal queue*/
 		port->txq_index = 0;
