@@ -67,7 +67,7 @@ struct cldma_hw_info {
 	unsigned long cldma_irq_flags;
 };
 
-int ccci_modem_remove(struct platform_device *dev);
+void ccci_modem_remove(struct platform_device *dev);
 void ccci_modem_shutdown(struct platform_device *dev);
 int ccci_modem_suspend(struct platform_device *dev, pm_message_t state);
 int ccci_modem_resume(struct platform_device *dev);
@@ -103,7 +103,6 @@ void ccci_modem_sysresume(void);
 void ccci_set_clk_by_id(int id, unsigned int on);
 void ccci_notify_set_scpmem(void);
 
-extern unsigned long infra_ao_base;
 extern unsigned int devapc_check_flag;
 extern void ccci_mem_dump(int md_id, void *start_addr, int len);
 extern void dump_emi_outstanding(void);

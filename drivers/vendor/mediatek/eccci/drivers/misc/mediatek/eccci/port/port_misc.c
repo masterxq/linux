@@ -29,7 +29,7 @@
 #include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/of_irq.h>
-#include <linux/of_gpio.h>
+/* lisbon: <linux/of_gpio.h> is gone in Linux 7.1 */
 #include <linux/of_address.h>
 #include "ccci_config.h"
 

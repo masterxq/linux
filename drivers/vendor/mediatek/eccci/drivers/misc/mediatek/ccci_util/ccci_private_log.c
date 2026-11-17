@@ -265,11 +265,11 @@ static int ccci_log_close(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static const struct file_operations ccci_log_fops = {
-	.read = ccci_log_read,
-	.open = ccci_log_open,
-	.release = ccci_log_close,
-	.poll = ccci_log_poll,
+static const struct proc_ops ccci_log_fops = {
+	.proc_read = ccci_log_read,
+	.proc_open = ccci_log_open,
+	.proc_release = ccci_log_close,
+	.proc_poll = ccci_log_poll,
 };
 
 
@@ -857,12 +857,12 @@ static int ccci_dump_fops_close(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static const struct file_operations ccci_dump_fops = {
-	.read = ccci_dump_fops_read,
-	.write = ccci_dump_fops_write,
-	.open = ccci_dump_fops_open,
-	.release = ccci_dump_fops_close,
-	.poll = ccci_dump_fops_poll,
+static const struct proc_ops ccci_dump_fops = {
+	.proc_read = ccci_dump_fops_read,
+	.proc_write = ccci_dump_fops_write,
+	.proc_open = ccci_dump_fops_open,
+	.proc_release = ccci_dump_fops_close,
+	.proc_poll = ccci_dump_fops_poll,
 };
 
 static void ccci_dump_buffer_init(void)

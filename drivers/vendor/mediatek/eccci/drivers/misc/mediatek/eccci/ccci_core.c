@@ -110,11 +110,12 @@ static const struct sysfs_ops ccci_md_sysfs_ops = {
 static struct attribute *ccci_md_default_attrs[] = {
 	NULL
 };
+ATTRIBUTE_GROUPS(ccci_md_default);
 
 static struct kobj_type ccci_md_ktype = {
 	.release = ccci_md_obj_release,
 	.sysfs_ops = &ccci_md_sysfs_ops,
-	.default_attrs = ccci_md_default_attrs
+	.default_groups = ccci_md_default_groups
 };
 
 void ccci_sysfs_add_md(int md_id, void *kobj)
@@ -151,10 +152,11 @@ static struct notifier_block apsync_notifier = {
 };
 #endif
 
-static int __init ccci_init(void)
+/* lisbon: called from the module entry (lisbon/lisbon_main.c) */
+int ccci_init(void)
 {
 	CCCI_INIT_LOG(-1, CORE, "ccci core init\n");
-	dev_class = class_create(THIS_MODULE, "ccci_node");
+	dev_class = class_create("ccci_node");
 	ccci_subsys_bm_init();
 #ifdef FEATURE_SCP_CCCI_SUPPORT
 	scp_A_register_notify(&apsync_notifier);
@@ -364,7 +366,6 @@ int ccci_register_dev_node(const char *name, int major_id, int minor)
 	return ret;
 }
 
-subsys_initcall(ccci_init);
 
 MODULE_AUTHOR("Xiao Wang <xiao.wang@mediatek.com>");
 MODULE_DESCRIPTION("Evolved CCCI driver");

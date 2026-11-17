@@ -485,8 +485,13 @@ long ccci_fsm_ioctl(int md_id, unsigned int cmd, unsigned long arg)
 		break;
 	case CCCI_IOC_DO_START_MD:
 		/* add check whether the user call md start ioctl is valid */
+		/*
+		 * lisbon: the free starter is called lisbon-mdinit; the vendor
+		 * name stays accepted (debugging only, see docs/modem.md).
+		 */
 		if (strncmp(current->comm,
-			VALID_USER, strlen(VALID_USER)) == 0) {
+			VALID_USER, strlen(VALID_USER)) == 0 ||
+			strcmp(current->comm, "lisbon-mdinit") == 0) {
 			CCCI_NORMAL_LOG(md_id, FSM,
 				"MD start ioctl called by %s\n", current->comm);
 			ret = fsm_append_command(ctl, CCCI_COMMAND_START, 0);
@@ -524,7 +529,7 @@ long ccci_fsm_ioctl(int md_id, unsigned int cmd, unsigned long arg)
 	case CCCI_IOC_LEAVE_DEEP_FLIGHT:
 		CCCI_NORMAL_LOG(md_id, FSM,
 		"MD leave flight mode ioctl called by %s\n", current->comm);
-		__pm_wakeup_event(&ctl->wakelock, jiffies_to_msecs(10 * HZ));
+		__pm_wakeup_event(ctl->wakelock, jiffies_to_msecs(10 * HZ));
 		ret = fsm_monitor_send_message(ctl->md_id,
 				CCCI_MD_MSG_FLIGHT_START_REQUEST, 0);
 		inject_md_status_event(md_id, MD_STA_EV_LEAVE_FLIGHT_REQUEST,
@@ -545,7 +550,7 @@ long ccci_fsm_ioctl(int md_id, unsigned int cmd, unsigned long arg)
 		CCCI_NORMAL_LOG(md_id, FSM,
 		"MD leave flight mode enhanced ioctl called by %s\n",
 		current->comm);
-		__pm_wakeup_event(&ctl->wakelock, jiffies_to_msecs(10 * HZ));
+		__pm_wakeup_event(ctl->wakelock, jiffies_to_msecs(10 * HZ));
 		ret = fsm_monitor_send_message(ctl->md_id,
 				CCCI_MD_MSG_FLIGHT_START_REQUEST, 0);
 		fsm_monitor_send_message(GET_OTHER_MD_ID(ctl->md_id),
@@ -558,7 +563,7 @@ long ccci_fsm_ioctl(int md_id, unsigned int cmd, unsigned long arg)
 		if (ctl->boot_count == boot_ready_count || ctl->md_state != READY)
 			break;
 		CCCI_NORMAL_LOG(md_id, FSM,
-				"MD power off called by %s, boot_count %d ,ready_count %lu\n",
+				"MD power off called by %s, boot_count %lu ,ready_count %lu\n",
 				current->comm, ctl->boot_count, boot_ready_count);
 		inject_md_status_event(md_id, MD_STA_EV_RILD_POWEROFF_START,
 				current->comm);

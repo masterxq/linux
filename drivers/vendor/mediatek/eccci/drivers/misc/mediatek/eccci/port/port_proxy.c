@@ -42,7 +42,7 @@
 #include "ccci_hif.h"
 #include "ccci_port.h"
 #include "port_proxy.h"
-#include "port_udc.h"
+/* lisbon: UDC (uplink data compression) is not built, see Kbuild */
 #define TAG PORT
 #define CCCI_DEV_NAME "ccci"
 
@@ -689,7 +689,7 @@ int port_dev_mmap(struct file *fp, struct vm_area_struct *vma)
 	pfn = wifi_smem->base_ap_view_phy;
 	pfn >>= PAGE_SHIFT;
 	/* ensure that memory does not get swapped to disk */
-	vma->vm_flags |= VM_IO;
+	vm_flags_set(vma, VM_IO);
 	/* ensure non-cacheable */
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 	ret = remap_pfn_range(vma, vma->vm_start, pfn,
@@ -732,7 +732,7 @@ static inline void port_struct_init(struct port_t *port,
 	port->port_proxy = port_p;
 	port->md_id = port_p->md_id;
 
-	wakeup_source_init(&port->rx_wakelock, port->name);
+	port->rx_wakelock = wakeup_source_register(NULL, port->name);
 }
 
 static void port_dump_net(struct port_t *port, int dir,
@@ -989,7 +989,7 @@ int port_recv_skb(struct port_t *port, struct sk_buff *skb)
 
 		port->rx_pkg_cnt++;
 		spin_unlock_irqrestore(&port->rx_skb_list.lock, flags);
-		__pm_wakeup_event(&port->rx_wakelock, jiffies_to_msecs(HZ/2));
+		__pm_wakeup_event(port->rx_wakelock, jiffies_to_msecs(HZ/2));
 		spin_lock_irqsave(&port->rx_wq.lock, flags);
 		wake_up_all_locked(&port->rx_wq);
 		spin_unlock_irqrestore(&port->rx_wq.lock, flags);
@@ -1862,10 +1862,10 @@ static int ccci_lp_mem_close(struct inode *inode, struct file *file)
 	return 0;
 }
 
-const struct file_operations ccci_dbm_ops = {
-	.open = ccci_lp_mem_open,
-	.read = ccci_lp_mem_read,
-	.release = ccci_lp_mem_close,
+static const struct proc_ops ccci_dbm_ops = {
+	.proc_open = ccci_lp_mem_open,
+	.proc_read = ccci_lp_mem_read,
+	.proc_release = ccci_lp_mem_close,
 };
 
 static void ccci_proc_init(void)
