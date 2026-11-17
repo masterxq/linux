@@ -245,7 +245,7 @@ static int features_show(struct seq_file *m, void *v)
 			   mask_name(feat[i].md), feat[i].md >> 4,
 			   mask_name(feat[i].ap), feat[i].ap >> 4);
 		if (feat[i].answered)
-			seq_printf(m, "%-9s/%u %3u %08x %08x %08x %08x\n",
+			seq_printf(m, "%-9s/%u %3u 0x%08x 0x%08x 0x%08x 0x%08x\n",
 				   mask_name(feat[i].ans), feat[i].ans >> 4,
 				   feat[i].data_len, feat[i].data[0],
 				   feat[i].data[1], feat[i].data[2],

@@ -1773,7 +1773,7 @@ static void lisbon_rb_print(struct seq_file *m, int q,
 		seq_printf(m, "  q%-2d -\n", q);
 		return;
 	}
-	seq_printf(m, "  q%-2d hdr %08x %08x rx r %6u w %6u len %6u  tx r %6u w %6u len %6u  ftr %08x %08x%s\n",
+	seq_printf(m, "  q%-2d hdr 0x%08x 0x%08x rx r 0x%05x w 0x%05x len 0x%05x  tx r 0x%05x w 0x%05x len 0x%05x  ftr 0x%08x 0x%08x%s\n",
 		q, o->hdr[0], o->hdr[1], o->rx[0], o->rx[1], o->rx[2],
 		o->tx[0], o->tx[1], o->tx[2], o->ftr[0], o->ftr[1],
 		(o->hdr[0] != 0xEE0000EE || o->hdr[1] != 0xEE0000EE ||
