@@ -46,6 +46,26 @@ module_param(ccmni_count, int, 0444);
 MODULE_PARM_DESC(ccmni_count,
 	"number of network devices ccmni0..N-1 (vendor table: up to 21, default 8)");
 
+/*
+ * The modem tells which interface a newly activated PDN uses with an RPC
+ * (queue mapping, port_rpc.c); it moves on with every activation (ccmni0,
+ * ccmni1, ...). The AT side of this modem gives no interface id, so user
+ * space reads the last one here: pdn_netif (ccmni index, -1 = none yet) and
+ * pdn_seq (counts the reports, to tell a new one from an old one).
+ */
+static int pdn_netif = -1;
+module_param(pdn_netif, int, 0444);
+MODULE_PARM_DESC(pdn_netif, "ccmni index of the last PDN the modem reported (-1: none)");
+static unsigned int pdn_seq;
+module_param(pdn_seq, uint, 0444);
+MODULE_PARM_DESC(pdn_seq, "number of PDN interface reports of the modem");
+
+void lisbon_ccmni_note_pdn(int net_if)
+{
+	WRITE_ONCE(pdn_netif, net_if);
+	WRITE_ONCE(pdn_seq, pdn_seq + 1);
+}
+
 struct lisbon_ccmni {
 	struct net_device *dev;
 	int md_id;
