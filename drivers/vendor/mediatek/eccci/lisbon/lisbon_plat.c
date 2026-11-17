@@ -8,10 +8,11 @@
  * the function only reads and reports.
  *
  * Resources (DT node "mediatek,mt6785-ccci"):
- *   reg ap-ccif, md-ccif, md-ccif4, sec-ao, md-cfg, md-boot
+ *   reg ap-ccif, md-ccif, md-ccif4, sec-ao, md-boot
  *   clocks ccif-ap ... ccif4-md (vendor clock-names infra-ccif*)
  *   resets ccif0 (INFRA_RST3 bit 8)
- *   mediatek,infracfg / mediatek,scpsys (syscon), mediatek,pwrap
+ *   mediatek,infracfg / mediatek,infracfg-nao / mediatek,scpsys (syscon),
+ *   mediatek,pwrap
  *   vmodem-supply, vsram-md-supply
  *
  * The MD1 power domain is switched here with the vendor sequence instead of
@@ -78,7 +79,10 @@
 #define INFRA_RST3_CLR			0x154
 #define INFRA_RST3_CCIF0		BIT(8)
 
-/* MD1_CFG (eccci/mt6785/modem_reg_base.h): 0x1020e300 / 0x1020e700 */
+/*
+ * MD1_CFG (eccci/mt6785/modem_reg_base.h): 0x1020e300 / 0x1020e700, inside
+ * INFRACFG_NAO (0x1020e000, syscon infracfg_nao in mt6785.dtsi)
+ */
 #define MD1_CFG_BOOT_STATS		0x300
 #define MD1_BOOT_STATS_SELECT		0x700
 
@@ -121,11 +125,11 @@ struct lisbon_plat {
 	void __iomem *md_ccif;
 	void __iomem *md_ccif4;
 	void __iomem *sec_ao;
-	void __iomem *md_cfg;
 	void __iomem *md_boot;
 	struct clk *clks[LISBON_CLK_NUM];
 	int clk_on[LISBON_CLK_NUM];
 	struct regmap *infracfg;
+	struct regmap *infracfg_nao;
 	struct regmap *scpsys;
 	struct regmap *pwrap;
 	struct reset_control *ccif0_rst;
@@ -483,9 +487,6 @@ int lisbon_plat_probe(struct platform_device *pdev)
 	lp.sec_ao = devm_platform_ioremap_resource_byname(pdev, "sec-ao");
 	if (IS_ERR(lp.sec_ao))
 		return dev_err_probe(dev, PTR_ERR(lp.sec_ao), "sec-ao\n");
-	lp.md_cfg = devm_platform_ioremap_resource_byname(pdev, "md-cfg");
-	if (IS_ERR(lp.md_cfg))
-		return dev_err_probe(dev, PTR_ERR(lp.md_cfg), "md-cfg\n");
 	lp.md_boot = devm_platform_ioremap_resource_byname(pdev, "md-boot");
 	if (IS_ERR(lp.md_boot))
 		return dev_err_probe(dev, PTR_ERR(lp.md_boot), "md-boot\n");
@@ -500,6 +501,11 @@ int lisbon_plat_probe(struct platform_device *pdev)
 	lp.infracfg = syscon_regmap_lookup_by_phandle(np, "mediatek,infracfg");
 	if (IS_ERR(lp.infracfg))
 		return dev_err_probe(dev, PTR_ERR(lp.infracfg), "infracfg\n");
+	lp.infracfg_nao = syscon_regmap_lookup_by_phandle(np,
+							  "mediatek,infracfg-nao");
+	if (IS_ERR(lp.infracfg_nao))
+		return dev_err_probe(dev, PTR_ERR(lp.infracfg_nao),
+				     "infracfg-nao\n");
 	lp.scpsys = syscon_regmap_lookup_by_phandle(np, "mediatek,scpsys");
 	if (IS_ERR(lp.scpsys))
 		return dev_err_probe(dev, PTR_ERR(lp.scpsys), "scpsys\n");
@@ -799,16 +805,19 @@ int lisbon_brom_flags(u32 flags[4])
  */
 int lisbon_md_boot_status(u32 *stat0, u32 *stat1)
 {
-	if (!lp.md_cfg || !lisbon_md_powered())
+	struct regmap *map = lp.infracfg_nao;
+	u32 dummy;
+
+	if (!map || !lisbon_md_powered())
 		return -ENODEV;
-	writel(0, lp.md_cfg + MD1_BOOT_STATS_SELECT);
-	readl(lp.md_cfg + MD1_CFG_BOOT_STATS);
-	readl(lp.md_cfg + MD1_CFG_BOOT_STATS);
-	*stat0 = readl(lp.md_cfg + MD1_CFG_BOOT_STATS);
-	writel(1, lp.md_cfg + MD1_BOOT_STATS_SELECT);
-	readl(lp.md_cfg + MD1_CFG_BOOT_STATS);
-	readl(lp.md_cfg + MD1_CFG_BOOT_STATS);
-	*stat1 = readl(lp.md_cfg + MD1_CFG_BOOT_STATS);
+	regmap_write(map, MD1_BOOT_STATS_SELECT, 0);
+	regmap_read(map, MD1_CFG_BOOT_STATS, &dummy);
+	regmap_read(map, MD1_CFG_BOOT_STATS, &dummy);
+	regmap_read(map, MD1_CFG_BOOT_STATS, stat0);
+	regmap_write(map, MD1_BOOT_STATS_SELECT, 1);
+	regmap_read(map, MD1_CFG_BOOT_STATS, &dummy);
+	regmap_read(map, MD1_CFG_BOOT_STATS, &dummy);
+	regmap_read(map, MD1_CFG_BOOT_STATS, stat1);
 	lp.boot_stat[0] = *stat0;
 	lp.boot_stat[1] = *stat1;
 	lp.boot_stat_read = true;
