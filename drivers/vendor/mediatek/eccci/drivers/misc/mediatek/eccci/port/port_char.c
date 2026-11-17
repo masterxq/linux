@@ -27,6 +27,7 @@
 #include "port_smem.h"
 #include "ccci_fsm.h"
 #include "ccci_ipc_task_ID.h"
+#include "lisbon_plat.h"
 
 #define MAX_QUEUE_LENGTH 32
 
@@ -179,6 +180,9 @@ static int port_char_recv_skb(struct port_t *port, struct sk_buff *skb)
 {
 	int md_id = port->md_id;
 
+	/* lisbon: the AT channel may be owned by the WWAN port (lisbon_wwan.c) */
+	if (lisbon_wwan_recv(port, skb))
+		return 0;
 	if (!atomic_read(&port->usage_cnt) &&
 		(port->rx_ch != CCCI_UART2_RX &&
 		port->rx_ch != CCCI_C2K_AT &&

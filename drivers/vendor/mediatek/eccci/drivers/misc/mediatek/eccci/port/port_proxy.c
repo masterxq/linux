@@ -42,6 +42,7 @@
 #include "ccci_hif.h"
 #include "ccci_port.h"
 #include "port_proxy.h"
+#include "lisbon_plat.h"
 /* lisbon: UDC (uplink data compression) is not built, see Kbuild */
 #define TAG PORT
 #define CCCI_DEV_NAME "ccci"
@@ -1535,6 +1536,7 @@ static inline void proxy_dispatch_md_status(struct port_proxy *proxy_p,
 	int i;
 	struct port_t *port = NULL;
 
+	lisbon_wwan_md_state(state);	/* lisbon: WWAN AT port only while READY */
 	for (i = 0; i < proxy_p->port_number; i++) {
 		port = proxy_p->ports + i;
 		if ((state == GATED) && (port->flags &
