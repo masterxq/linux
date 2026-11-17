@@ -2,9 +2,8 @@
 /*
  * lisbon: stand-ins for vendor parts that this build leaves out.
  *
- * The port table (port_cfg.c) stays as in the vendor tree; the network ports
- * (ccmni, DPMAIF, stage M5) and the UDC port get operations that register
- * nothing and drop what arrives. M5 replaces net_port_ops with port_net.c.
+ * The port table (port_cfg.c) stays as in the vendor tree; the UDC port gets
+ * operations that register nothing and drop what arrives.
  */
 
 #include <linux/kernel.h>
@@ -33,35 +32,11 @@ static int lisbon_port_drop_skb(struct port_t *port, struct sk_buff *skb)
 	return 0;
 }
 
-/*
- * port_net.c (ccmni0..20, ccmni-lan): M5. The table gives the net ports the
- * same minor numbers as the char ports (ccmni4 and ccci_fs are both 4);
- * port_net_init() moves them up by CCCI_NET_MINOR_BASE, and the stub must
- * do the same, otherwise port_get_by_node() hands the first match, the
- * net port, to whoever opens /dev/ccci_fs, ttyC0, ccci_rpc or ccci_ioctl0.
- */
-static int lisbon_port_net_init(struct port_t *port)
-{
-	port->minor += CCCI_NET_MINOR_BASE;
-	return 0;
-}
-
-struct port_ops net_port_ops = {
-	.init = &lisbon_port_net_init,
-	.recv_skb = &lisbon_port_drop_skb,
-};
-
 /* port_udc.c (uplink data compression): not used on lisbon */
 struct port_ops ccci_udc_port_ops = {
 	.init = &lisbon_port_dummy_init,
 	.recv_skb = &lisbon_port_drop_skb,
 };
-
-/* port_net.c: no CLDMA net data without the data path */
-int ccci_get_ccmni_channel(int md_id, int ccmni_idx, struct ccmni_ch *channel)
-{
-	return -1;
-}
 
 /*
  * base/power/mdpm_v1: the MD power meter is not used on MT6785
@@ -94,9 +69,8 @@ signed int battery_get_bat_voltage(void)
 
 /*
  * HIF entry points of CLDMA (not used on MT6785: mdhif_type 6 = CCIF +
- * DPMAIF) and DPMAIF (data path, M5). The vendor calls them only when the
- * matching bit is set in md->hif_flag; this build sets CCIF only, see
- * lisbon_hif_flag() in modem_sys1.c.
+ * DPMAIF). The vendor calls them only when the CLDMA bit is set in
+ * md->hif_flag, which this build never sets (see ccci_modem_init()).
  */
 int ccci_cldma_hif_init(unsigned char hif_id, unsigned char md_id)
 {
@@ -136,25 +110,7 @@ void md_cd_ccif_allQreset_work(unsigned char hif_id)
 {
 }
 
-int ccci_dpmaif_hif_init(unsigned char hif_id, unsigned char md_id)
-{
-	return -ENODEV;
-}
-
-int dpmaif_start(unsigned char hif_id)
-{
-	return 0;
-}
-
-int dpmaif_stop(unsigned char hif_id)
-{
-	return 0;
-}
-
-void dpmaif_stop_hw(void)
-{
-}
-
+/* hif/net_speed_monitor.c (MT6297 speed log, sysfs md_net_speed): not built */
 int mtk_ccci_toggle_net_speed_log(void)
 {
 	return 0;

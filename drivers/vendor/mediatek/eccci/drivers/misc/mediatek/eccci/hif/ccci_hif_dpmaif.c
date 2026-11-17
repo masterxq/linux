@@ -34,6 +34,7 @@
 #include <linux/of_irq.h>
 #include <linux/of_address.h>
 #include <linux/syscore_ops.h>
+#include <linux/seq_file.h>
 #if defined(CONFIG_MTK_AEE_FEATURE)
 #include <mt-plat/aee.h>
 #endif
@@ -469,7 +470,8 @@ static void dump_drb_queue_data(unsigned int qno)
 	i = 0;
 	while (i < count) {
 		DPMA_DRB_DATA_INFO("%08X(%04d): %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX\n",
-			(u32)data_64ptr, (i * 8),
+			/* lisbon: offset, not the kernel address */
+			(u32)((u8 *)data_64ptr - (u8 *)txq->drb_base), (i * 8),
 			*data_64ptr, *(data_64ptr + 1),
 			*(data_64ptr + 2), *(data_64ptr + 3),
 			*(data_64ptr + 4), *(data_64ptr + 5),
@@ -482,7 +484,8 @@ static void dump_drb_queue_data(unsigned int qno)
 	if (mod64 > 0) {
 		data_8ptr = (u8 *)data_64ptr;
 
-		DPMA_DRB_DATA_INFO("%08X(%04d):", (u32)data_8ptr, count * 8);
+		DPMA_DRB_DATA_INFO("%08X(%04d):", (u32)(data_8ptr - (u8 *)txq->drb_base),
+			count * 8);
 
 		for (i = 0; i < mod64; i++) {
 			if ((i % 8) == 0)
@@ -517,7 +520,13 @@ static int dpmaif_dump_status(unsigned char hif_id,
 		dpmaif_dump_rxq_remain(hif_ctrl, DPMAIF_RXQ_NUM, 1);
 	}
 
-	if (flag & DUMP_FLAG_REG)
+	/*
+	 * lisbon: the PD registers are only readable with the DPMAIF gate
+	 * on, i.e. between dpmaif_start() and dpmaif_stop(); the sysfs dump
+	 * request (modem_sys1.c) can come at any time.
+	 */
+	if ((flag & DUMP_FLAG_REG) &&
+	    hif_ctrl->dpmaif_state == HIFDPMAIF_STATE_PWRON)
 		dpmaif_dump_register(hif_ctrl, CCCI_DUMP_REGISTER);
 
 	if (flag & DUMP_FLAG_IRQ_STATUS) {
@@ -572,15 +581,18 @@ static void dpmaif_clear_traffic_data(unsigned char hif_id)
 #endif
 
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
-static void dpmaif_traffic_monitor_func(unsigned long data)
+static void dpmaif_traffic_monitor_func(struct timer_list *t)
 {
-	struct hif_dpmaif_ctrl *hif_ctrl = (struct hif_dpmaif_ctrl *)data;
+	/* lisbon: timer_list API of Linux 7.1 */
+	struct hif_dpmaif_ctrl *hif_ctrl =
+		timer_container_of(hif_ctrl, t, traffic_monitor);
 	struct ccci_hif_traffic *tinfo = &hif_ctrl->traffic_info;
 	unsigned long q_rx_rem_nsec[DPMAIF_RXQ_NUM] = {0};
 	unsigned long isr_rem_nsec;
 	int i, q_state = 0;
 
-	CCCI_ERROR_LOG(-1, TAG,
+	/* lisbon: every 10 s, into the repeat log instead of the kernel log */
+	CCCI_REPEAT_LOG(-1, TAG,
 		"[%s] g_dp_uid_mask_count = %u\n",
 		__func__, g_dp_uid_mask_count);
 
@@ -3848,10 +3860,11 @@ int dpmaif_late_init(unsigned char hif_id)
 	}
 
 	/* wakeup source init */
-	reg_val = ccci_read32(infra_ao_base, INFRA_DPMAIF_CTRL_REG);
+	/* lisbon: INFRA_AO through the infracfg syscon */
+	reg_val = lisbon_infra_read(INFRA_DPMAIF_CTRL_REG);
 	reg_val |= DPMAIF_IP_BUSY_MASK;
 	reg_val &= ~(1 << 13); /* MD to AP wakeup event */
-	ccci_write32(infra_ao_base, INFRA_DPMAIF_CTRL_REG, reg_val);
+	lisbon_infra_write(INFRA_DPMAIF_CTRL_REG, reg_val);
 
 #ifdef DPMAIF_DEBUG_LOG
 	CCCI_HISTORY_TAG_LOG(-1, TAG, "dpmaif:%s end\n", __func__);
@@ -4298,78 +4311,12 @@ int dpmaif_stop_tx_sw(unsigned char hif_id)
 
 void dpmaif_hw_reset(unsigned char md_id)
 {
-	unsigned int reg_value;
-#ifndef MT6297
-	int count = 0;
-#endif
-
-	/* pre- DPMAIF HW reset: bus-protect */
-#ifdef MT6297
-	reg_value = ccci_read32(infra_ao_mem_base, 0);
-	reg_value &= ~INFRA_PROT_DPMAIF_BIT;
-	ccci_write32(infra_ao_mem_base, 0, reg_value);
-	CCCI_REPEAT_LOG(md_id, TAG, "%s:set prot:0x%x\n", __func__, reg_value);
-#else
-	ccci_write32(infra_ao_base, INFRA_TOPAXI_PROTECTEN_1_SET,
-		DPMAIF_SLEEP_PROTECT_CTRL);
-
-	while ((ccci_read32(infra_ao_base,
-		INFRA_TOPAXI_PROTECT_READY_STA1_1)&(1<<4)) != (1 << 4)) {
-		udelay(1);
-		if (++count >= 1000) {
-			CCCI_ERROR_LOG(0, TAG, "DPMAIF pre-reset timeout\n");
-			break;
-		}
-	}
-	reg_value = ccci_read32(infra_ao_base, INFRA_TOPAXI_PROTECTEN_1);
-	CCCI_NORMAL_LOG(md_id, TAG,
-		"infra_topaxi_protecten_1: 0x%x\n", reg_value);
-#endif
-	/* DPMAIF HW reset */
-	CCCI_DEBUG_LOG(md_id, TAG, "%s:rst dpmaif\n", __func__);
-	/* reset dpmaif hw: AO Domain */
-#ifdef MT6297
-	reg_value = DPMAIF_AO_RST_MASK;/* so only this bit effective */
-#else
-	reg_value = ccci_read32(infra_ao_base, INFRA_RST0_REG_AO);
-	reg_value &= ~(DPMAIF_AO_RST_MASK); /* the bits in reg is WO, */
-	reg_value |= (DPMAIF_AO_RST_MASK);/* so only this bit effective */
-#endif
-	ccci_write32(infra_ao_base, INFRA_RST0_REG_AO, reg_value);
-	CCCI_BOOTUP_LOG(md_id, TAG, "%s:clear reset\n", __func__);
-	/* reset dpmaif clr */
-#ifndef MT6297
-	reg_value = ccci_read32(infra_ao_base, INFRA_RST1_REG_AO);
-	reg_value &= ~(DPMAIF_AO_RST_MASK);/* read no use, maybe a time delay */
-	reg_value |= (DPMAIF_AO_RST_MASK);
-#endif
-	ccci_write32(infra_ao_base, INFRA_RST1_REG_AO, reg_value);
-	CCCI_BOOTUP_LOG(md_id, TAG, "%s:done\n", __func__);
-
-	/* reset dpmaif hw: PD Domain */
-#ifdef MT6297
-	reg_value = DPMAIF_PD_RST_MASK;
-#else
-	reg_value = ccci_read32(infra_ao_base, INFRA_RST0_REG_PD);
-	reg_value &= ~(DPMAIF_PD_RST_MASK);
-	reg_value |= (DPMAIF_PD_RST_MASK);
-#endif
-	ccci_write32(infra_ao_base, INFRA_RST0_REG_PD, reg_value);
-	CCCI_BOOTUP_LOG(md_id, TAG, "%s:clear reset\n", __func__);
-	/* reset dpmaif clr */
-#ifndef MT6297
-	reg_value = ccci_read32(infra_ao_base, INFRA_RST1_REG_PD);
-	reg_value &= ~(DPMAIF_PD_RST_MASK);
-	reg_value |= (DPMAIF_PD_RST_MASK);
-#endif
-	ccci_write32(infra_ao_base, INFRA_RST1_REG_PD, reg_value);
-	CCCI_DEBUG_LOG(md_id, TAG, "%s:done\n", __func__);
-
-#ifndef MT6297
-	/* post- DPMAIF HW reset: bus-protect */
-	ccci_write32(infra_ao_base, INFRA_TOPAXI_PROTECTEN_1_CLR,
-		DPMAIF_SLEEP_PROTECT_CTRL);
-#endif
+	/*
+	 * lisbon: bus protection through the infracfg syscon, the AO and PD
+	 * resets (INFRA_RST 0x140/0x144 bit 6, 0x150/0x154 bit 2) through the
+	 * reset controller; same order as the vendor, see lisbon_plat.c.
+	 */
+	lisbon_dpmaif_hw_reset();
 }
 
 int dpmaif_stop(unsigned char hif_id)
@@ -4537,9 +4484,44 @@ static struct ccci_hif_ops ccci_hif_dpmaif_ops = {
  * ========================================================
  */
 
+/* lisbon: software state for debugfs lisbon-modem/status */
+void lisbon_dpmaif_show(struct seq_file *m)
+{
+	struct hif_dpmaif_ctrl *hif_ctrl = dpmaif_ctrl;
+	struct dpmaif_rx_queue *rxq;
+	struct dpmaif_tx_queue *txq;
+	int i;
+
+	if (!hif_ctrl) {
+		seq_puts(m, "  hif not initialised\n");
+		return;
+	}
+	seq_printf(m, "  state %d (0 min, 1 off, 2 on), irq enabled %d\n",
+		   hif_ctrl->dpmaif_state,
+		   atomic_read(&hif_ctrl->dpmaif_irq_enabled));
+	for (i = 0; i < DPMAIF_RXQ_NUM; i++) {
+		rxq = &hif_ctrl->rxq[i];
+		seq_printf(m, "  rxq%d started %d pit w/r/rel %u/%u/%u bat w/r/rel %u/%u/%u packets %u\n",
+			   i, rxq->que_started, rxq->pit_wr_idx,
+			   rxq->pit_rd_idx, rxq->pit_rel_rd_idx,
+			   rxq->bat_req.bat_wr_idx, rxq->bat_req.bat_rd_idx,
+			   rxq->bat_req.bat_rel_rd_idx,
+			   hif_ctrl->rx_traffic_monitor[i]);
+	}
+	for (i = 0; i < DPMAIF_TXQ_NUM; i++) {
+		txq = &hif_ctrl->txq[i];
+		seq_printf(m, "  txq%d started %d drb w/r/rel %u/%u/%u budget %d packets %u/%u\n",
+			   i, txq->que_started, txq->drb_wr_idx,
+			   txq->drb_rd_idx, txq->drb_rel_rd_idx,
+			   atomic_read(&txq->tx_budget),
+			   hif_ctrl->tx_pre_traffic_monitor[i],
+			   hif_ctrl->tx_traffic_monitor[i]);
+	}
+}
+
 int ccci_dpmaif_hif_init(unsigned char hif_id, unsigned char md_id)
 {
-	struct device_node *node = NULL;
+	struct lisbon_dpmaif_res res;
 	struct hif_dpmaif_ctrl *hif_ctrl;
 	int ret = 0;
 
@@ -4552,86 +4534,33 @@ int ccci_dpmaif_hif_init(unsigned char hif_id, unsigned char md_id)
 		goto DPMAIF_INIT_FAIL;
 	}
 
-	/* get Hif hw information: register etc. */
-	node = of_find_compatible_node(NULL, NULL, "mediatek,dpmaif");
-	if (node == NULL) {
+	/*
+	 * lisbon: the vendor maps the windows of the node "mediatek,dpmaif"
+	 * by index; here they come from the modem node (reg-names dpmaif-*),
+	 * see lisbon_plat.c.
+	 */
+	ret = lisbon_dpmaif_res(&res);
+	if (ret) {
 		CCCI_ERROR_LOG(-1, TAG, "No dpmaif driver in dtsi\n");
-		ret = -2;
 		goto DPMAIF_INIT_FAIL;
 	}
-	memset(hif_ctrl, 0, sizeof(struct hif_dpmaif_ctrl));
-
 	hif_ctrl->md_id = md_id;
 	hif_ctrl->hif_id = hif_id;
 	dpmaif_ctrl = hif_ctrl;
 
-#ifndef MT6297
-	/* HW: register, interrupt id,  */
-	hif_ctrl->dpmaif_ao_ul_base = of_iomap(node, 0);
-	hif_ctrl->dpmaif_ao_dl_base = of_iomap(node, 1);
-	hif_ctrl->dpmaif_pd_ul_base = of_iomap(node, 2);
-	hif_ctrl->dpmaif_pd_dl_base = of_iomap(node, 3);
-	hif_ctrl->dpmaif_pd_misc_base = of_iomap(node, 4);
-	hif_ctrl->dpmaif_pd_md_misc_base = of_iomap(node, 5);
-	hif_ctrl->dpmaif_pd_sram_base = of_iomap(node, 6);
-
-	if (hif_ctrl->dpmaif_ao_ul_base == 0 ||
-		hif_ctrl->dpmaif_pd_ul_base == 0) {
-		CCCI_ERROR_LOG(md_id, TAG,
-			"ap_dpmaif error: ao_base=0x%p, pdn_base=0x%p\n",
-			(void *)hif_ctrl->dpmaif_ao_ul_base,
-			(void *)hif_ctrl->dpmaif_pd_ul_base);
-		ret = -1;
-		goto DPMAIF_INIT_FAIL;
-	}
-#else /* For 97 */
-	hif_ctrl->dpmaif_ao_ul_base = of_iomap(node, 0);
-	if (hif_ctrl->dpmaif_ao_ul_base == 0) {
-		CCCI_ERROR_LOG(md_id, TAG,
-			"ap_dpmaif error: ao_base=0x%p, iomap fail\n",
-			(void *)hif_ctrl->dpmaif_ao_ul_base);
-		ret = -1;
-		goto DPMAIF_INIT_FAIL;
-	}
-	hif_ctrl->dpmaif_ao_dl_base = hif_ctrl->dpmaif_ao_ul_base + 0x400;
-	hif_ctrl->dpmaif_ao_md_dl_base = hif_ctrl->dpmaif_ao_ul_base + 0x800;
-
-	hif_ctrl->dpmaif_pd_ul_base = of_iomap(node, 1);
-	if (hif_ctrl->dpmaif_pd_ul_base == 0) {
-		CCCI_ERROR_LOG(md_id, TAG,
-			"ap_dpmaif error: pd_base=0x%p, iomap fail\n",
-			(void *)hif_ctrl->dpmaif_pd_ul_base);
-		ret = -1;
-		goto DPMAIF_INIT_FAIL;
-	}
-	hif_ctrl->dpmaif_pd_dl_base = hif_ctrl->dpmaif_pd_ul_base + 0x100;
-	hif_ctrl->dpmaif_pd_rdma_base = hif_ctrl->dpmaif_pd_ul_base + 0x200;
-	hif_ctrl->dpmaif_pd_wdma_base = hif_ctrl->dpmaif_pd_ul_base + 0x300;
-	hif_ctrl->dpmaif_pd_misc_base = hif_ctrl->dpmaif_pd_ul_base + 0x400;
-
-	hif_ctrl->dpmaif_pd_md_misc_base = of_iomap(node, 2);
-	if (hif_ctrl->dpmaif_pd_md_misc_base == 0) {
-		CCCI_ERROR_LOG(md_id, TAG,
-			"ap_dpmaif error: md_misc_base=0x%p, iomap fail\n",
-			(void *)hif_ctrl->dpmaif_pd_md_misc_base);
-		ret = -1;
-		goto DPMAIF_INIT_FAIL;
-	}
-	hif_ctrl->dpmaif_pd_sram_base = of_iomap(node, 3);
-	if (hif_ctrl->dpmaif_pd_sram_base == 0) {
-		CCCI_ERROR_LOG(md_id, TAG,
-			"ap_dpmaif error: md_sram_base=0x%p, iomap fail\n",
-			(void *)hif_ctrl->dpmaif_pd_sram_base);
-		ret = -1;
-		goto DPMAIF_INIT_FAIL;
-	}
-#endif
+	hif_ctrl->dpmaif_ao_ul_base = res.ao_ul;
+	hif_ctrl->dpmaif_ao_dl_base = res.ao_dl;
+	hif_ctrl->dpmaif_pd_ul_base = res.pd_ul;
+	hif_ctrl->dpmaif_pd_dl_base = res.pd_dl;
+	hif_ctrl->dpmaif_pd_misc_base = res.pd_misc;
+	hif_ctrl->dpmaif_pd_md_misc_base = res.pd_md_misc;
+	hif_ctrl->dpmaif_pd_sram_base = res.sram;
 	CCCI_DEBUG_LOG(md_id, TAG,
 		     "ap_dpmaif register: ao_base=0x%p, pdn_base=0x%p\n",
 		(void *)hif_ctrl->dpmaif_ao_ul_base,
 		(void *)hif_ctrl->dpmaif_pd_ul_base);
-	hif_ctrl->dpmaif_irq_id = irq_of_parse_and_map(node, 0);
-	if (hif_ctrl->dpmaif_irq_id == 0) {
+	hif_ctrl->dpmaif_irq_id = res.irq;
+	if (hif_ctrl->dpmaif_irq_id <= 0) {
 		CCCI_ERROR_LOG(md_id, TAG, "dpmaif_irq_id error:%d\n",
 			hif_ctrl->dpmaif_irq_id);
 		ret = -1;
@@ -4645,9 +4574,8 @@ int ccci_dpmaif_hif_init(unsigned char hif_id, unsigned char md_id)
 
 	/* set debug related */
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
-	init_timer(&hif_ctrl->traffic_monitor);
-	hif_ctrl->traffic_monitor.function = dpmaif_traffic_monitor_func;
-	hif_ctrl->traffic_monitor.data = (unsigned long)hif_ctrl;
+	timer_setup(&hif_ctrl->traffic_monitor, dpmaif_traffic_monitor_func,
+		0);
 #endif
 	ccci_hif[hif_id] = (void *)hif_ctrl;
 #ifdef MT6297

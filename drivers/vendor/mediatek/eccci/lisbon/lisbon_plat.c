@@ -11,6 +11,8 @@
  *   reg ap-ccif, md-ccif, md-ccif4, sec-ao, md-boot
  *   clocks ccif-ap ... ccif4-md (vendor clock-names infra-ccif*)
  *   resets ccif0 (INFRA_RST3 bit 8)
+ *   optional, data path (DPMAIF): reg dpmaif-ao-ul ... dpmaif-sram,
+ *   interrupt dpmaif, clock dpmaif, resets dpmaif-ao, dpmaif-pd
  *   mediatek,infracfg / mediatek,infracfg-nao / mediatek,scpsys (syscon),
  *   mediatek,pwrap
  *   vmodem-supply, vsram-md-supply
@@ -75,6 +77,12 @@
 #define MD1_PROT_STEP2_0_MASK		(BIT(3) | BIT(4))
 #define MD1_PROT_STEP2_1_MASK		BIT(6)
 
+/*
+ * DPMAIF bus protection (eccci/hif/dpmaif_reg.h, dpmaif_hw_reset()):
+ * INFRA_TOPAXI_PROTECTEN_1 bit 4, ready in INFRA_TOPAXI_PROTECT_READY_STA1_1
+ */
+#define DPMAIF_SLEEP_PROTECT_CTRL	BIT(4)
+
 /* INFRA_RST3 set/clear (eccci/mt6785/ccci_platform.c ccci_reset_ccif_hw) */
 #define INFRA_RST3_SET			0x150
 #define INFRA_RST3_CLR			0x154
@@ -90,7 +98,9 @@
 /* MT6359 (pmic/mt6359/v1/pmic.c, clkbuf_v1/mt6785, mfd/mt6358-misc.c) */
 #define MT6359_DCXO_CW12		0x7a8
 #define XO_BB_LPM_EN_SEL		BIT(0)
+#ifndef MT6359_RTC_SPAR0
 #define MT6359_RTC_SPAR0		(0x580 + 0x38)
+#endif
 #define RTC_SPAR0_32K_LESS		BIT(6)
 #define VSRAM_MD_UV			993750	/* vsram_md_vosel 0x4F */
 
@@ -103,6 +113,10 @@ module_param_named(md_tail_both, lisbon_md_tail_both, int, 0644);
 MODULE_PARM_DESC(md_tail_both, "write the CCIF SRAM smem tail to the MD view too (test, default 0)");
 
 /* AUXADC override for the RPC answer, see lisbon_md_adc_probe() */
+static bool dpmaif = true;
+module_param(dpmaif, bool, 0444);
+MODULE_PARM_DESC(dpmaif, "use the DPMAIF data path when the DT describes it (default on)");
+
 static int adc_channel = -1;
 module_param(adc_channel, int, 0444);
 MODULE_PARM_DESC(adc_channel, "AUXADC channel reported to the modem (default: from DT io-channels)");
@@ -134,6 +148,13 @@ struct lisbon_plat {
 	struct regmap *scpsys;
 	struct regmap *pwrap;
 	struct reset_control *ccif0_rst;
+	/* DPMAIF, only with dpmaif=1 and the DT resources */
+	bool dpmaif;
+	struct lisbon_dpmaif_res dp;
+	struct clk *dpmaif_clk;
+	int dpmaif_clk_on;
+	struct reset_control *dpmaif_ao_rst;
+	struct reset_control *dpmaif_pd_rst;
 	struct regulator *vmodem;
 	struct regulator *vsram_md;
 	int vmodem_uv;
@@ -365,6 +386,13 @@ static int status_show(struct seq_file *m, void *v)
 		seq_printf(m, "  %-9s %s %d\n", lisbon_clk_names[i],
 			   lp.clks[i] ? "ok" : "missing", lp.clk_on[i]);
 
+	if (lp.dpmaif) {
+		seq_printf(m, "dpmaif: irq %d, gate %d, INFRA DPMAIF_CTRL 0x%08x\n",
+			   lp.dp.irq, lp.dpmaif_clk_on, rd(lp.infracfg, 0xc00));
+		lisbon_dpmaif_show(m);
+	} else {
+		seq_puts(m, "dpmaif: off (no DT resources or dpmaif=0)\n");
+	}
 	seq_printf(m, "ccif: irq %d, empty irq %d, last RCHNUM 0x%08x\n",
 		   atomic_read(&diag.ccif_irq), atomic_read(&diag.ccif_empty),
 		   READ_ONCE(diag.last_rchnum));
@@ -484,6 +512,125 @@ static struct regmap *pwrap_regmap(struct device_node *np)
 	return map ? map : ERR_PTR(-EPROBE_DEFER);
 }
 
+/*
+ * DPMAIF register windows as in the vendor node "mediatek,dpmaif"
+ * (mt6785.dts): AO_UL, AO_DL, PD_UL, PD_DL, PD_MISC, PD_MD_MISC, SRAM. The
+ * vendor maps 0x1000 from each start, which overlaps; the lisbon node gives
+ * each window only the size the register map uses (dpmaif_reg.h).
+ */
+static const char * const lisbon_dpmaif_reg_names[] = {
+	"dpmaif-ao-ul", "dpmaif-ao-dl", "dpmaif-pd-ul", "dpmaif-pd-dl",
+	"dpmaif-pd-misc", "dpmaif-pd-md-misc", "dpmaif-sram",
+};
+
+static int lisbon_plat_probe_dpmaif(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	void __iomem **base[] = {
+		&lp.dp.ao_ul, &lp.dp.ao_dl, &lp.dp.pd_ul, &lp.dp.pd_dl,
+		&lp.dp.pd_misc, &lp.dp.pd_md_misc, &lp.dp.sram,
+	};
+	int i;
+
+	if (!dpmaif) {
+		dev_info(dev, "DPMAIF off (module parameter dpmaif=0)\n");
+		return 0;
+	}
+	if (!platform_get_resource_byname(pdev, IORESOURCE_MEM,
+					  lisbon_dpmaif_reg_names[0])) {
+		dev_info(dev, "no DPMAIF in the DT, control path only\n");
+		return 0;
+	}
+
+	BUILD_BUG_ON(ARRAY_SIZE(base) != ARRAY_SIZE(lisbon_dpmaif_reg_names));
+	for (i = 0; i < ARRAY_SIZE(base); i++) {
+		*base[i] = devm_platform_ioremap_resource_byname(pdev,
+						lisbon_dpmaif_reg_names[i]);
+		if (IS_ERR(*base[i]))
+			return dev_err_probe(dev, PTR_ERR(*base[i]), "%s\n",
+					     lisbon_dpmaif_reg_names[i]);
+	}
+	lp.dp.irq = platform_get_irq_byname(pdev, "dpmaif");
+	if (lp.dp.irq < 0)
+		return dev_err_probe(dev, lp.dp.irq, "dpmaif interrupt\n");
+	lp.dpmaif_clk = devm_clk_get(dev, "dpmaif");
+	if (IS_ERR(lp.dpmaif_clk))
+		return dev_err_probe(dev, PTR_ERR(lp.dpmaif_clk),
+				     "dpmaif clock\n");
+	lp.dpmaif_ao_rst = devm_reset_control_get_exclusive(dev, "dpmaif-ao");
+	if (IS_ERR(lp.dpmaif_ao_rst))
+		return dev_err_probe(dev, PTR_ERR(lp.dpmaif_ao_rst),
+				     "dpmaif-ao reset\n");
+	lp.dpmaif_pd_rst = devm_reset_control_get_exclusive(dev, "dpmaif-pd");
+	if (IS_ERR(lp.dpmaif_pd_rst))
+		return dev_err_probe(dev, PTR_ERR(lp.dpmaif_pd_rst),
+				     "dpmaif-pd reset\n");
+	lp.dpmaif = true;
+	dev_info(dev, "DPMAIF data path, irq %d\n", lp.dp.irq);
+	return 0;
+}
+
+bool lisbon_dpmaif_present(void)
+{
+	return lp.dpmaif;
+}
+
+int lisbon_dpmaif_res(struct lisbon_dpmaif_res *res)
+{
+	if (!lp.dpmaif)
+		return -ENODEV;
+	*res = lp.dp;
+	return 0;
+}
+
+/* vendor clk_table index 1 "infra-dpmaif-clk" (ccci_set_clk_by_id) */
+int lisbon_dpmaif_clk(bool on)
+{
+	int ret = 0;
+
+	if (!lp.dpmaif)
+		return -ENODEV;
+	if (on) {
+		ret = clk_prepare_enable(lp.dpmaif_clk);
+		if (!ret)
+			lp.dpmaif_clk_on++;
+	} else if (lp.dpmaif_clk_on > 0) {
+		clk_disable_unprepare(lp.dpmaif_clk);
+		lp.dpmaif_clk_on--;
+	}
+	return ret;
+}
+
+/*
+ * eccci/hif/ccci_hif_dpmaif.c dpmaif_hw_reset() (MT6785 branch): bus
+ * protection on, AO domain reset (INFRA_RST2 0x140/0x144 bit 6), PD domain
+ * reset (INFRA_RST3 0x150/0x154 bit 2), bus protection off. The vendor
+ * polls the ready bit 1000 x 1 us and goes on after a timeout.
+ */
+void lisbon_dpmaif_hw_reset(void)
+{
+	u32 sta = 0;
+	int ret;
+
+	if (!lp.dpmaif)
+		return;
+	regmap_write(lp.infracfg, INFRA_TOPAXI_PROTECTEN_1_SET,
+		     DPMAIF_SLEEP_PROTECT_CTRL);
+	ret = regmap_read_poll_timeout(lp.infracfg,
+				       INFRA_TOPAXI_PROTECTEN_STA1_1, sta,
+				       sta & DPMAIF_SLEEP_PROTECT_CTRL, 1, 1000);
+	if (ret)
+		lisbon_diag_event("dpmaif reset: bus protect no ack (0x%x)", sta);
+
+	reset_control_assert(lp.dpmaif_ao_rst);
+	reset_control_deassert(lp.dpmaif_ao_rst);
+	reset_control_assert(lp.dpmaif_pd_rst);
+	reset_control_deassert(lp.dpmaif_pd_rst);
+
+	regmap_write(lp.infracfg, INFRA_TOPAXI_PROTECTEN_1_CLR,
+		     DPMAIF_SLEEP_PROTECT_CTRL);
+}
+
 /* a failed probe frees the devm resources: forget them for debugfs/status */
 static void lisbon_plat_release(void *data)
 {
@@ -554,6 +701,10 @@ int lisbon_plat_probe(struct platform_device *pdev)
 	lp.ccif0_rst = devm_reset_control_get_exclusive(dev, "ccif0");
 	if (IS_ERR(lp.ccif0_rst))
 		return dev_err_probe(dev, PTR_ERR(lp.ccif0_rst), "ccif0 reset\n");
+
+	ret = lisbon_plat_probe_dpmaif(pdev);
+	if (ret)
+		return ret;
 
 	lp.vmodem = devm_regulator_get(dev, "vmodem");
 	if (IS_ERR(lp.vmodem))

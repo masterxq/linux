@@ -1484,11 +1484,13 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 	atomic_set(&md->wdt_enabled, 1);
 
 	/*
-	 * lisbon: vendor DT mediatek,mdhif_type = <6> (CCIF + DPMAIF). This
-	 * build has the CCIF HIF only (control path, AT/FS/RPC ports); DPMAIF
-	 * (data path) comes with stage M5.
+	 * lisbon: vendor DT mediatek,mdhif_type = <6> (CCIF + DPMAIF). DPMAIF
+	 * (data path, ccmni) only when the DT describes it and the module
+	 * parameter dpmaif is on; otherwise control path only (AT/FS/RPC).
 	 */
 	md->hif_flag = 1 << CCIF_HIF_ID;
+	if (lisbon_dpmaif_present())
+		md->hif_flag |= 1 << DPMAIF_HIF_ID;
 	ret = ccci_hif_init(md->index, md->hif_flag);
 	if (ret != 0) {
 		CCCI_ERROR_LOG(-1, TAG,
