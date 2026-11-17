@@ -88,3 +88,4 @@ eccci-y += $(E)/mt6785/md_sys1_platform.o
 eccci-y += lisbon/lisbon_main.o
 eccci-y += lisbon/lisbon_plat.o
 eccci-y += lisbon/ccci_stubs.o
+eccci-y += lisbon/lisbon_trace.o

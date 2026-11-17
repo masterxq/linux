@@ -84,6 +84,20 @@ void lisbon_diag_count_rpc(u32 op);
 void lisbon_diag_hs(int stage);
 int lisbon_diag_init(void);
 
+/* lisbon_trace.c: packet trace, queues, runtime features, smem table */
+#define LISBON_DIAG_QUEUES	17	/* 16 CCIF queues + "other" */
+struct seq_file;
+struct dentry;
+void lisbon_diag_pkt(int tx, int qno, const void *hdr, int len, int ret);
+void lisbon_diag_pkt_reset(void);
+void lisbon_diag_feature_query(int id, const void *md_fs, const void *ap_fs);
+void lisbon_diag_feature_answer(const void *rt_feature, const void *data);
+void lisbon_trace_init(struct dentry *dir);
+/* ccci_hif_ccif.c: ring control words, 0 = at HS2 timeout, 1 = before EE ring */
+void lisbon_ccif_rings_snapshot(int which);
+void lisbon_ccif_rings_snapshot_clear(void);
+void lisbon_ccif_rings_show(struct seq_file *m);
+
 /* module parameters shared with the vendor code */
 extern int lisbon_md_tail_both;
 

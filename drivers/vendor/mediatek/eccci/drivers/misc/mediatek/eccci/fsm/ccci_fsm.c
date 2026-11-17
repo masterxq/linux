@@ -247,6 +247,7 @@ static void fsm_routine_exception(struct ccci_fsm_ctl *ctl,
 		fsm_md_bootup_timeout_handler(&ctl->ee_ctl);
 		break;
 	case EXCEPTION_HS2_TIMEOUT:
+		lisbon_ccif_rings_snapshot(0);
 		CCCI_ERROR_LOG(ctl->md_id, FSM,
 			"MD_BOOT_HS2_FAIL!\n");
 		fsm_md_bootup_timeout_handler(&ctl->ee_ctl);

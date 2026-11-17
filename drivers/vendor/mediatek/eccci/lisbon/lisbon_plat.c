@@ -253,6 +253,8 @@ void lisbon_diag_hs(int stage)
 	if (stage == 0) {
 		diag.hs_ns[1] = 0;
 		diag.hs_ns[2] = 0;
+		lisbon_diag_pkt_reset();
+		lisbon_ccif_rings_snapshot_clear();
 	}
 	diag.hs_ns[stage] = ktime_get_boottime_ns();
 	lisbon_diag_event("handshake stage %d (%s)", stage,
@@ -422,6 +424,7 @@ int lisbon_diag_init(void)
 	diag.dir = debugfs_create_dir("lisbon-modem", NULL);
 	debugfs_create_file("status", 0444, diag.dir, NULL, &status_fops);
 	debugfs_create_file("events", 0444, diag.dir, NULL, &events_fops);
+	lisbon_trace_init(diag.dir);
 	return 0;
 }
 
