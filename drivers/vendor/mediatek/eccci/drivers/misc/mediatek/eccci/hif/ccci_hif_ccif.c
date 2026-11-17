@@ -34,6 +34,8 @@
 #include <linux/of_fdt.h>
 #include <linux/of_irq.h>
 #include <linux/of_address.h>
+#include <linux/seq_file.h>
+#include <linux/timekeeping.h>
 
 #include "ccci_config.h"
 #include "ccci_core.h"
@@ -611,6 +613,7 @@ static int ccif_rx_collect(struct md_ccif_queue *queue, int budget,
 		skb = ccci_alloc_skb(pkg_size, from_pool, blocking);
 
 		if (skb == NULL) {
+			lisbon_diag_pkt(0, qno, NULL, pkg_size, -ENOMEM);
 			CCCI_ERROR_LOG(md_ctrl->md_id, TAG,
 				       "Q%d Rx:ccci_alloc_skb pkg_size=%d failed,count=%d\n",
 				       queue->index, pkg_size, count);
@@ -672,6 +675,7 @@ static int ccif_rx_collect(struct md_ccif_queue *queue, int budget,
 
 		ret = ccci_port_recv_skb(md_ctrl->md_id,
 			queue->hif_id, skb, NORMAL_DATA);
+		lisbon_diag_pkt(0, qno, &ccci_hdr, pkg_size, ret);
 
 		if (ret >= 0 || ret == -CCCI_ERR_DROP_PACKET) {
 			count++;
@@ -932,6 +936,8 @@ void md_ccif_switch_ringbuf(unsigned char hif_id, enum ringbuf_id rb_id)
 	unsigned long flags;
 
 	CCCI_NORMAL_LOG(md_ctrl->md_id, TAG, "%s\n", __func__);
+	if (rb_id == RB_EXP)
+		lisbon_ccif_rings_snapshot(1);
 	for (i = 0; i < QUEUE_NUM; ++i) {
 		spin_lock_irqsave(&md_ctrl->rxq[i].rx_lock, flags);
 		md_ctrl->rxq[i].ringbuf = md_ctrl->rxq[i].ringbuf_bak[rb_id];
@@ -1224,6 +1230,8 @@ static int md_ccif_op_send_skb(unsigned char hif_id, int qno,
 		/* copy skb to ringbuf */
 		ret = ccci_ringbuf_write(md_ctrl->md_id,
 				queue->ringbuf, skb->data, skb->len);
+		lisbon_diag_pkt(1, queue->index, ccci_h, skb->len,
+			ret == skb->len ? 0 : (ret < 0 ? ret : -EIO));
 		if (ret != skb->len)
 			CCCI_ERROR_LOG(md_ctrl->md_id, TAG,
 				"TX:ERR rbf write: ret(%d)!=req(%d)\n",
@@ -1712,4 +1720,136 @@ void *ccif_hif_fill_rt_header(unsigned char hif_id, int packet_size,
 		(int)txqno, &ccci_h_bk, 0);
 
 	return (void *)&md_ctrl->ccif_sram_layout->ap_rt_data;
+}
+
+/*
+ * lisbon: ring buffer control words of both sides for debugfs
+ * lisbon-modem/queues. Layout (ccci_create_ringbuf): 2 header words
+ * 0xEE0000EE, rx_control {read, write, length}, tx_control {read, write,
+ * length}, rx data, tx data, 2 footer words 0xFF0000FF. rx is MD->AP: the MD
+ * moves rx.write and tx.read, the AP rx.read and tx.write.
+ */
+struct lisbon_rb_snap {
+	u32 hdr[2];
+	u32 rx[3];
+	u32 tx[3];
+	u32 ftr[2];
+	u8 valid;
+};
+
+static struct lisbon_rb_snap lisbon_snap[2][QUEUE_NUM];
+static u64 lisbon_snap_ns[2];
+
+static void lisbon_rb_read(struct ccci_ringbuf *rb, int rx_size, int tx_size,
+	struct lisbon_rb_snap *o)
+{
+	u32 __iomem *p;
+	unsigned char *base;
+	int buflen = CCCI_RINGBUF_CTL_LEN + rx_size + tx_size;
+
+	memset(o, 0, sizeof(*o));
+	if (!rb)
+		return;
+	base = (unsigned char *)rb - 2 * sizeof(u32);
+	p = (u32 __iomem *)base;
+	o->hdr[0] = readl(p);
+	o->hdr[1] = readl(p + 1);
+	o->rx[0] = readl(&rb->rx_control.read);
+	o->rx[1] = readl(&rb->rx_control.write);
+	o->rx[2] = readl(&rb->rx_control.length);
+	o->tx[0] = readl(&rb->tx_control.read);
+	o->tx[1] = readl(&rb->tx_control.write);
+	o->tx[2] = readl(&rb->tx_control.length);
+	p = (u32 __iomem *)(base + buflen - 2 * sizeof(u32));
+	o->ftr[0] = readl(p);
+	o->ftr[1] = readl(p + 1);
+	o->valid = 1;
+}
+
+static void lisbon_rb_print(struct seq_file *m, int q,
+	const struct lisbon_rb_snap *o)
+{
+	if (!o->valid) {
+		seq_printf(m, "  q%-2d -\n", q);
+		return;
+	}
+	seq_printf(m, "  q%-2d hdr %08x %08x rx r %6u w %6u len %6u  tx r %6u w %6u len %6u  ftr %08x %08x%s\n",
+		q, o->hdr[0], o->hdr[1], o->rx[0], o->rx[1], o->rx[2],
+		o->tx[0], o->tx[1], o->tx[2], o->ftr[0], o->ftr[1],
+		(o->hdr[0] != 0xEE0000EE || o->hdr[1] != 0xEE0000EE ||
+		 o->ftr[0] != 0xFF0000FF || o->ftr[1] != 0xFF0000FF) ?
+		"  GUARD BAD" : "");
+}
+
+void lisbon_ccif_rings_snapshot(int which)
+{
+	struct md_ccif_ctrl *md_ctrl =
+		(struct md_ccif_ctrl *)ccci_hif_get_by_id(CCIF_HIF_ID);
+	int i;
+
+	if (!md_ctrl || which < 0 || which > 1)
+		return;
+	for (i = 0; i < QUEUE_NUM; i++)
+		lisbon_rb_read(md_ctrl->rxq[i].ringbuf_bak[RB_NORMAL],
+			rx_queue_buffer_size[i], tx_queue_buffer_size[i],
+			&lisbon_snap[which][i]);
+	lisbon_snap_ns[which] = ktime_get_boottime_ns();
+}
+
+void lisbon_ccif_rings_show(struct seq_file *m)
+{
+	struct md_ccif_ctrl *md_ctrl =
+		(struct md_ccif_ctrl *)ccci_hif_get_by_id(CCIF_HIF_ID);
+	struct lisbon_rb_snap o;
+	int i, w;
+	static const char * const what[2] = {
+		"snapshot at HS2 timeout", "snapshot before exception ring"
+	};
+
+	if (!md_ctrl) {
+		seq_puts(m, "ccif hif not initialised\n");
+		return;
+	}
+	seq_printf(m, "normal ring (CCISM_MCU), active ring %s:\n",
+		md_ctrl->rxq[0].ringbuf == md_ctrl->rxq[0].ringbuf_bak[RB_NORMAL] ?
+		"normal" : "exception");
+	for (i = 0; i < QUEUE_NUM; i++) {
+		lisbon_rb_read(md_ctrl->rxq[i].ringbuf_bak[RB_NORMAL],
+			rx_queue_buffer_size[i], tx_queue_buffer_size[i], &o);
+		lisbon_rb_print(m, i, &o);
+	}
+#if (MD_GENERATION >= 6293)
+	seq_puts(m, "exception ring (CCISM_MCU_EXP):\n");
+	for (i = 0; i < QUEUE_NUM; i++) {
+		if (!rx_exp_buffer_size[i] && !tx_exp_buffer_size[i])
+			continue;
+		lisbon_rb_read(md_ctrl->rxq[i].ringbuf_bak[RB_EXP],
+			rx_exp_buffer_size[i], tx_exp_buffer_size[i], &o);
+		lisbon_rb_print(m, i, &o);
+	}
+#endif
+	for (w = 0; w < 2; w++) {
+		if (!lisbon_snap_ns[w]) {
+			seq_printf(m, "%s: none\n", what[w]);
+			continue;
+		}
+		seq_printf(m, "%s [%llu.%03llu]:\n", what[w],
+			lisbon_snap_ns[w] / NSEC_PER_SEC,
+			(lisbon_snap_ns[w] % NSEC_PER_SEC) / NSEC_PER_MSEC);
+		for (i = 0; i < QUEUE_NUM; i++)
+			lisbon_rb_print(m, i, &lisbon_snap[w][i]);
+	}
+	if (md_ctrl->flow_ctrl)
+		seq_printf(m, "flow control: ap_busy 0x%08x md_busy 0x%08x\n",
+			md_ctrl->flow_ctrl->ap_busy_queue,
+			md_ctrl->flow_ctrl->md_busy_queue);
+	seq_printf(m, "pending channel bits 0x%08lx, ap data irq enabled %d\n",
+		md_ctrl->channel_id,
+		atomic_read(&md_ctrl->ccif_ap_data_enabled));
+}
+
+void lisbon_ccif_rings_snapshot_clear(void)
+{
+	memset(lisbon_snap, 0, sizeof(lisbon_snap));
+	memset(lisbon_snap_ns, 0, sizeof(lisbon_snap_ns));
 }

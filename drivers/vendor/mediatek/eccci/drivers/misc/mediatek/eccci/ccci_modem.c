@@ -1617,6 +1617,7 @@ static void append_runtime_feature(char **p_rt_data,
 		"append rt_data %p, feature %u len %u\n",
 		*p_rt_data, rt_feature->feature_id,
 		rt_feature->data_len);
+	lisbon_diag_feature_answer(rt_feature, data);
 	memcpy_toio(*p_rt_data, rt_feature,
 		sizeof(struct ccci_runtime_feature));
 	*p_rt_data += sizeof(struct ccci_runtime_feature);
@@ -2110,6 +2111,8 @@ int ccci_md_prepare_runtime_data(unsigned char md_id, unsigned char *data,
 		memset(&rt_shm, 0, sizeof(struct ccci_runtime_share_memory));
 		memset(&rt_f_element, 0, sizeof(struct ccci_misc_info_element));
 		rt_feature.feature_id = i;
+		lisbon_diag_feature_query(i, &md_feature->feature_set[i],
+			&md_feature_ap.feature_set[i]);
 		if (md_feature->feature_set[i].support_mask ==
 			CCCI_FEATURE_MUST_SUPPORT &&
 		    md_feature_ap.feature_set[i].support_mask <
