@@ -25,6 +25,7 @@ static int __init lisbon_eccci_init(void)
 	int ret;
 
 	lisbon_diag_init();
+	lisbon_wwan_init();
 	lisbon_diag_event("module load");
 	ret = ccci_util_init();
 	if (ret)

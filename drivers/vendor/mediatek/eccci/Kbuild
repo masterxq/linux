@@ -97,3 +97,4 @@ eccci-y += lisbon/lisbon_ccmni.o
 eccci-y += lisbon/ccci_stubs.o
 eccci-y += lisbon/lisbon_trace.o
 eccci-y += lisbon/lisbon_swtp.o
+eccci-y += lisbon/lisbon_wwan.o

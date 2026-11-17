@@ -116,6 +116,13 @@ void lisbon_diag_feature_answer(const void *rt_feature, const void *data);
 void lisbon_trace_init(struct dentry *dir);
 /* lisbon_swtp.c: SWTP state for the modem (debugfs swtp) */
 void lisbon_swtp_debugfs(struct dentry *dir);
+/* lisbon_wwan.c: AT channel as WWAN port (module parameter wwan_at) */
+struct port_t;
+struct sk_buff;
+bool lisbon_wwan_recv(struct port_t *port, struct sk_buff *skb);
+void lisbon_wwan_md_state(unsigned int state);
+void lisbon_wwan_init(void);
+void lisbon_wwan_show(struct seq_file *m);
 /* ccci_hif_ccif.c: ring control words, 0 = at HS2 timeout, 1 = before EE ring */
 void lisbon_ccif_rings_snapshot(int which);
 void lisbon_ccif_rings_snapshot_clear(void);
