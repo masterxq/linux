@@ -466,6 +466,12 @@ static struct regmap *pwrap_regmap(struct device_node *np)
 	return map ? map : ERR_PTR(-EPROBE_DEFER);
 }
 
+/* a failed probe frees the devm resources: forget them for debugfs/status */
+static void lisbon_plat_release(void *data)
+{
+	memset(&lp, 0, sizeof(lp));
+}
+
 int lisbon_plat_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -474,6 +480,9 @@ int lisbon_plat_probe(struct platform_device *pdev)
 
 	if (lp.dev)
 		return 0;
+	ret = devm_add_action(dev, lisbon_plat_release, NULL);
+	if (ret)
+		return ret;
 
 	lp.ap_ccif = devm_platform_ioremap_resource_byname(pdev, "ap-ccif");
 	if (IS_ERR(lp.ap_ccif))
