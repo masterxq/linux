@@ -439,6 +439,7 @@ int lisbon_diag_init(void)
 	debugfs_create_file("status", 0444, diag.dir, NULL, &status_fops);
 	debugfs_create_file("events", 0444, diag.dir, NULL, &events_fops);
 	lisbon_trace_init(diag.dir);
+	lisbon_swtp_debugfs(diag.dir);
 	return 0;
 }
 

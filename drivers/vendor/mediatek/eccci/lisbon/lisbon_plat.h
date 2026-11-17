@@ -93,6 +93,8 @@ void lisbon_diag_pkt_reset(void);
 void lisbon_diag_feature_query(int id, const void *md_fs, const void *ap_fs);
 void lisbon_diag_feature_answer(const void *rt_feature, const void *data);
 void lisbon_trace_init(struct dentry *dir);
+/* lisbon_swtp.c: SWTP state for the modem (debugfs swtp) */
+void lisbon_swtp_debugfs(struct dentry *dir);
 /* ccci_hif_ccif.c: ring control words, 0 = at HS2 timeout, 1 = before EE ring */
 void lisbon_ccif_rings_snapshot(int which);
 void lisbon_ccif_rings_snapshot_clear(void);
