@@ -35,6 +35,7 @@
 #include "ccci_bm.h"
 #include "port_net.h"
 #include "ccmni.h"
+#include "lisbon_plat.h"
 
 #define LISBON_CCMNI_MAX	32
 /* retry interval when the DPMAIF tx ring is full and no TX_IRQ follows */
@@ -210,6 +211,13 @@ static int lisbon_ccmni_add(int md_id, int idx)
 		return 0;
 	}
 
+	/*
+	 * Parent the interface to the modem platform device, as the AT port
+	 * (wwan0at0) is. ModemManager groups the ports of one modem by that
+	 * physical device and ignores network devices without one (virtual).
+	 */
+	if (lisbon_plat_dev())
+		SET_NETDEV_DEV(dev, lisbon_plat_dev());
 	netif_carrier_off(dev);
 	ret = register_netdev(dev);
 	if (ret) {
