@@ -178,14 +178,3 @@ int mrdump_mini_add_misc(unsigned long addr, unsigned long size,
 {
 	return 0;
 }
-
-/*
- * ccci_swtp.c (SAR: transmit power by GPIO13 of the SAR sensor) is not built
- * in M1/M2; the modem stays in flight mode. Needed before M3, see the
- * report.
- */
-int swtp_init(int md_id)
-{
-	lisbon_diag_event("swtp (SAR) not built: no tx power reduction state sent");
-	return 0;
-}

@@ -5,9 +5,10 @@
 #
 # Only the parts needed for the modem start (handshake HS1/HS2) and the
 # character ports (AT, FS, RPC) are built: CCIF HIF, port proxy, FSM, ccci_util.
-# Not built: CLDMA, DPMAIF/ccmni (data path), UDC, SWTP, SCP, C2K. The net and
+# Not built: CLDMA, DPMAIF/ccmni (data path), UDC, SCP, C2K. The net and
 # UDC port operations are stubs in lisbon/ccci_stubs.c so that the vendor port
-# table stays unchanged.
+# table stays unchanged. SWTP (transmit power state for the modem) is
+# lisbon/lisbon_swtp.c instead of the vendor port/ccci_swtp.c.
 #
 #   make -C <kernel-src> O=<kbuild> M=$PWD modules
 
@@ -89,3 +90,4 @@ eccci-y += lisbon/lisbon_main.o
 eccci-y += lisbon/lisbon_plat.o
 eccci-y += lisbon/ccci_stubs.o
 eccci-y += lisbon/lisbon_trace.o
+eccci-y += lisbon/lisbon_swtp.o
