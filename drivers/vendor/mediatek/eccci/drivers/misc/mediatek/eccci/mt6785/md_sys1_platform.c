@@ -37,7 +37,7 @@
  *
  * Vendor clk_table (DT clock-names of the mddriver node):
  *   0 scp-sys-md1-main  MTCMOS MD1     -> lisbon_md_mtcmos_on/off()
- *   1 infra-dpmaif-clk  DPMAIF         -> not used without DPMAIF (M5)
+ *   1 infra-dpmaif-clk  DPMAIF         -> lisbon_dpmaif_clk()
  *   2..8 infra-ccif*                   -> lisbon_clk_enable/disable()
  */
 
@@ -195,7 +195,20 @@ void ccci_set_clk_cg(struct ccci_modem *md, unsigned int on)
 
 void ccci_set_clk_by_id(int idx, unsigned int on)
 {
-	/* lisbon: only used by the DPMAIF HIF (clock 1 and 2), not built */
+	/* lisbon: only used by the DPMAIF HIF, vendor clk_table index 1 and 2 */
+	int ret = 0;
+
+	if (idx == 1) {
+		ret = lisbon_dpmaif_clk(on);
+	} else if (idx == 2) {
+		if (on)
+			ret = lisbon_clk_enable(LISBON_CLK_CCIF_AP);
+		else
+			lisbon_clk_disable(LISBON_CLK_CCIF_AP);
+	}
+	if (ret)
+		CCCI_ERROR_LOG(-1, TAG, "%s: idx = %d, on=%d,ret=%d\n",
+			__func__, idx, on, ret);
 }
 
 int md_cd_io_remap_md_side_register(struct ccci_modem *md)

@@ -42,6 +42,27 @@ int lisbon_clk_enable(enum lisbon_md_clk idx);
 void lisbon_clk_disable(enum lisbon_md_clk idx);
 bool lisbon_clk_present(enum lisbon_md_clk idx);
 
+struct seq_file;
+
+/* DPMAIF (data path): register windows, interrupt, gate, resets */
+struct lisbon_dpmaif_res {
+	void __iomem *ao_ul;
+	void __iomem *ao_dl;
+	void __iomem *pd_ul;
+	void __iomem *pd_dl;
+	void __iomem *pd_misc;
+	void __iomem *pd_md_misc;
+	void __iomem *sram;
+	int irq;
+};
+
+bool lisbon_dpmaif_present(void);
+int lisbon_dpmaif_res(struct lisbon_dpmaif_res *res);
+int lisbon_dpmaif_clk(bool on);
+void lisbon_dpmaif_hw_reset(void);
+/* ccci_hif_dpmaif.c: software state of the queues (debugfs status) */
+void lisbon_dpmaif_show(struct seq_file *m);
+
 /* INFRA_AO (infracfg syscon) */
 u32 lisbon_infra_read(u32 offset);
 void lisbon_infra_write(u32 offset, u32 val);
