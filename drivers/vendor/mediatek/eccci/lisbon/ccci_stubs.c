@@ -33,9 +33,21 @@ static int lisbon_port_drop_skb(struct port_t *port, struct sk_buff *skb)
 	return 0;
 }
 
-/* port_net.c (ccmni0..20, ccmni-lan): M5 */
+/*
+ * port_net.c (ccmni0..20, ccmni-lan): M5. The table gives the net ports the
+ * same minor numbers as the char ports (ccmni4 and ccci_fs are both 4);
+ * port_net_init() moves them up by CCCI_NET_MINOR_BASE, and the stub must
+ * do the same, otherwise port_get_by_node() hands the first match, the
+ * net port, to whoever opens /dev/ccci_fs, ttyC0, ccci_rpc or ccci_ioctl0.
+ */
+static int lisbon_port_net_init(struct port_t *port)
+{
+	port->minor += CCCI_NET_MINOR_BASE;
+	return 0;
+}
+
 struct port_ops net_port_ops = {
-	.init = &lisbon_port_dummy_init,
+	.init = &lisbon_port_net_init,
 	.recv_skb = &lisbon_port_drop_skb,
 };
 
