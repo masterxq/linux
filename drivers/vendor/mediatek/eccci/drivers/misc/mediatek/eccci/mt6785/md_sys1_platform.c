@@ -15,57 +15,30 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/of.h>
-#include <linux/of_fdt.h>
 #include <linux/of_irq.h>
 #include <linux/of_address.h>
+#include <linux/delay.h>
 #include "ccci_config.h"
-#include <linux/clk.h>
 #include <mach/mtk_pbm.h>
-#include <linux/arm-smccc.h>
-#include <linux/soc/mediatek/mtk_sip_svc.h>
-#ifdef FEATURE_CLK_BUF
-#include <mtk_clkbuf_ctl.h>
-#endif
-#ifdef CONFIG_MTK_EMI_BWL
-#include <emi_mbw.h>
-#endif
 
-#ifdef FEATURE_INFORM_NFC_VSIM_CHANGE
-#include <mach/mt6605.h>
-#endif
-
-#include "include/pmic_api_buck.h"
-#include <mt-plat/upmu_common.h>
-#include <mtk_spm_sleep.h>
-
-#ifdef CONFIG_MTK_QOS_SUPPORT
-#include <linux/pm_qos.h>
-#include <helio-dvfsrc-opp.h>
-#endif
-#include <clk-mt6785-pg.h>
 #include "ccci_core.h"
 #include "ccci_platform.h"
 
 #include "md_sys1_platform.h"
 #include "modem_reg_base.h"
-#ifdef CCCI_PLATFORM_MT6781
-#include "ap_md_reg_dump_6781.h"
-#else
-#include "ap_md_reg_dump.h"
-#endif
-#include "modem_secure_base.h"
+/* lisbon: no secure (SMC) register access, modem_secure_base.h not used */
 
-static struct ccci_clk_node clk_table[] = {
-	{ NULL, "scp-sys-md1-main"},
-	{ NULL, "infra-dpmaif-clk"},
-	{ NULL, "infra-ccif-ap"},
-	{ NULL, "infra-ccif-md"},
-	{ NULL, "infra-ccif1-ap"},
-	{ NULL, "infra-ccif1-md"},
-	{ NULL, "infra-ccif2-ap"},
-	{ NULL, "infra-ccif2-md"},
-	{ NULL, "infra-ccif4-md"},
-};
+/*
+ * lisbon: the mt-plat services of the 4.14 tree (clk-mt6785-pg, pmic_api,
+ * clkbuf, spm, pg callbacks) are replaced by the platform layer in
+ * lisbon/lisbon_plat.c. The functions below keep the vendor call order and
+ * values; what changed is noted at each function.
+ *
+ * Vendor clk_table (DT clock-names of the mddriver node):
+ *   0 scp-sys-md1-main  MTCMOS MD1     -> lisbon_md_mtcmos_on/off()
+ *   1 infra-dpmaif-clk  DPMAIF         -> not used without DPMAIF (M5)
+ *   2..8 infra-ccif*                   -> lisbon_clk_enable/disable()
+ */
 
 unsigned int devapc_check_flag;
 #define TAG "mcd"
@@ -78,43 +51,21 @@ void md_cldma_hw_reset(unsigned char md_id)
 {
 }
 
-void md1_subsys_debug_dump(enum subsys_id sys)
-{
-	struct ccci_modem *md;
-
-	if (sys != SYS_MD1)
-		return;
-		/* add debug dump */
-
-	CCCI_NORMAL_LOG(0, TAG, "%s\n", __func__);
-	md = ccci_md_get_modem_by_id(0);
-	if (md != NULL) {
-		CCCI_NORMAL_LOG(0, TAG, "%s dump start\n", __func__);
-		md->ops->dump_info(md, DUMP_FLAG_CCIF_REG | DUMP_FLAG_CCIF |
-			DUMP_FLAG_REG | DUMP_FLAG_QUEUE_0_1 |
-			DUMP_MD_BOOTUP_STATUS, NULL, 0);
-		mdelay(1000);
-		md->ops->dump_info(md, DUMP_FLAG_REG, NULL, 0);
-	}
-	CCCI_NORMAL_LOG(0, TAG, "%s exit\n", __func__);
-}
-
-
-struct pg_callbacks md1_subsys_handle = {
-	.debug_dump = md1_subsys_debug_dump,
-};
-
 void ccci_dump(void)
 {
-	md1_subsys_debug_dump(SYS_MD1);
+	struct ccci_modem *md = ccci_md_get_modem_by_id(0);
+
+	if (md == NULL)
+		return;
+	md->ops->dump_info(md, DUMP_FLAG_CCIF_REG | DUMP_FLAG_CCIF |
+		DUMP_FLAG_REG | DUMP_FLAG_QUEUE_0_1 |
+		DUMP_MD_BOOTUP_STATUS, NULL, 0);
 }
-EXPORT_SYMBOL(ccci_dump);
 
 int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 	struct ccci_dev_cfg *dev_cfg, struct md_hw_info *hw_info)
 {
-	struct device_node *node = NULL;
-	int idx = 0;
+	int ret;
 
 	if (dev_ptr->dev.of_node == NULL) {
 		CCCI_ERROR_LOG(0, TAG, "modem OF node NULL\n");
@@ -122,75 +73,50 @@ int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 	}
 
 	memset(dev_cfg, 0, sizeof(struct ccci_dev_cfg));
-	of_property_read_u32(dev_ptr->dev.of_node,
-		"mediatek,md_id", &dev_cfg->index);
-	CCCI_DEBUG_LOG(dev_cfg->index, TAG,
-		"modem hw info get idx:%d\n", dev_cfg->index);
+	/* lisbon: one modem (MD1), md_id 0 */
+	dev_cfg->index = MD_SYS1;
 	if (!get_modem_is_enabled(dev_cfg->index)) {
 		CCCI_ERROR_LOG(dev_cfg->index, TAG,
 			"modem %d not enable, exit\n", dev_cfg->index + 1);
+		lisbon_diag_set_error("lk handover: modem not enabled (see /sys/kernel/ccci/lk_md)");
 		return -1;
 	}
 
-	switch (dev_cfg->index) {
-	case 0:		/* MD_SYS1 */
-		dev_cfg->major = 0;
-		dev_cfg->minor_base = 0;
-		of_property_read_u32(dev_ptr->dev.of_node,
-			"mediatek,cldma_capability", &dev_cfg->capability);
+	/* lisbon: resources from the modem DT node, see lisbon_plat.c */
+	ret = lisbon_plat_probe(dev_ptr);
+	if (ret)
+		return ret;
+	/* vendor ccci_auxadc.c probe: AUXADC channel for the RPC answer */
+	lisbon_md_adc_probe();
 
-		hw_info->ap_ccif_base =
-		 (unsigned long)of_iomap(dev_ptr->dev.of_node, 0);
-		hw_info->md_ccif_base =
-		 (unsigned long)of_iomap(dev_ptr->dev.of_node, 1);
+	dev_cfg->major = 0;
+	dev_cfg->minor_base = 0;
+	/* vendor DT: mediatek,cldma_capability = <6> */
+	dev_cfg->capability = 6;
 
-		hw_info->md_wdt_irq_id =
-		 irq_of_parse_and_map(dev_ptr->dev.of_node, 0);
-		hw_info->ap_ccif_irq0_id =
-		 irq_of_parse_and_map(dev_ptr->dev.of_node, 1);
-		hw_info->ap_ccif_irq1_id =
-		 irq_of_parse_and_map(dev_ptr->dev.of_node, 2);
+	hw_info->ap_ccif_base = (unsigned long)lisbon_plat_ap_ccif();
+	hw_info->md_ccif_base = (unsigned long)lisbon_plat_md_ccif();
+	/* interrupts in the vendor order: MDWDT, CCIF0 data, CCIF0 exception */
+	hw_info->md_wdt_irq_id = platform_get_irq(dev_ptr, 0);
+	hw_info->ap_ccif_irq0_id = platform_get_irq(dev_ptr, 1);
+	hw_info->ap_ccif_irq1_id = platform_get_irq(dev_ptr, 2);
+	/*
+	 * lisbon: MD_PCORE_PCCIF_BASE (MD side, 0x20510000) is only written by
+	 * md_cd_pccif_send() under the SPM clock request, which is not
+	 * available here; it is not mapped.
+	 */
+	hw_info->md_pcore_pccif_base = NULL;
 
-		hw_info->md_pcore_pccif_base =
-		 ioremap_nocache(MD_PCORE_PCCIF_BASE, 0x20);
-		CCCI_BOOTUP_LOG(dev_cfg->index, TAG,
-		 "pccif:%x\n", MD_PCORE_PCCIF_BASE);
+	/* Device tree using none flag to register irq,
+	 * sensitivity has set at "irq_of_parse_and_map"
+	 */
+	hw_info->ap_ccif_irq0_flags = IRQF_TRIGGER_NONE;
+	hw_info->ap_ccif_irq1_flags = IRQF_TRIGGER_NONE;
+	hw_info->md_wdt_irq_flags = IRQF_TRIGGER_NONE;
 
-		/* Device tree using none flag to register irq,
-		 * sensitivity has set at "irq_of_parse_and_map"
-		 */
-		hw_info->ap_ccif_irq0_flags = IRQF_TRIGGER_NONE;
-		hw_info->ap_ccif_irq1_flags = IRQF_TRIGGER_NONE;
-		hw_info->md_wdt_irq_flags = IRQF_TRIGGER_NONE;
-
-		hw_info->sram_size = CCIF_SRAM_SIZE;
-		hw_info->md_boot_slave_En = MD_BOOT_VECTOR_EN;
-		for (idx = 0; idx < ARRAY_SIZE(clk_table); idx++) {
-			clk_table[idx].clk_ref = devm_clk_get(&dev_ptr->dev,
-				clk_table[idx].clk_name);
-			if (IS_ERR(clk_table[idx].clk_ref)) {
-				CCCI_ERROR_LOG(dev_cfg->index, TAG,
-					 "md%d get %s failed\n",
-						dev_cfg->index + 1,
-						clk_table[idx].clk_name);
-				clk_table[idx].clk_ref = NULL;
-			}
-		}
-		node = of_find_compatible_node(NULL, NULL,
-			"mediatek,md_ccif4");
-		if (node) {
-			hw_info->md_ccif4_base = of_iomap(node, 0);
-			if (!hw_info->md_ccif4_base) {
-				CCCI_ERROR_LOG(dev_cfg->index, TAG,
-				"ccif4_base fail: 0x%p!\n",
-				(void *)hw_info->md_ccif4_base);
-				return -1;
-			}
-		}
-		break;
-	default:
-		return -1;
-	}
+	hw_info->sram_size = CCIF_SRAM_SIZE;
+	hw_info->md_boot_slave_En = MD_BOOT_VECTOR_EN;
+	hw_info->md_ccif4_base = lisbon_plat_md_ccif4();
 
 	if (hw_info->ap_ccif_base == 0 ||
 		hw_info->md_ccif_base == 0) {
@@ -200,47 +126,20 @@ int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 			(void *)hw_info->md_ccif_base);
 		return -1;
 	}
-	if (hw_info->ap_ccif_irq0_id == 0 ||
-		hw_info->ap_ccif_irq1_id == 0 ||
-		hw_info->md_wdt_irq_id == 0) {
+	if ((int)hw_info->ap_ccif_irq0_id <= 0 ||
+		(int)hw_info->ap_ccif_irq1_id <= 0 ||
+		(int)hw_info->md_wdt_irq_id <= 0) {
 		CCCI_ERROR_LOG(dev_cfg->index, TAG,
 			"ccif_irq0:%d,ccif_irq0:%d,md_wdt_irq:%d\n",
 			hw_info->ap_ccif_irq0_id, hw_info->ap_ccif_irq1_id,
 			hw_info->md_wdt_irq_id);
+		lisbon_diag_set_error("modem node: interrupts missing");
 		return -1;
 	}
-#ifdef CCCI_PLATFORM_MT6781
-	/* Get spm sleep base */
-	node = of_find_compatible_node(NULL, NULL, "mediatek,sleep");
-	if (!node) {
-		CCCI_ERROR_LOG(dev_cfg->index, TAG,
-			"%s: can't find node:mediatek,sleep\n",
-			__func__);
-		return -1;
-	}
-	hw_info->spm_sleep_base = (unsigned long)of_iomap(node, 0);
-	if (!hw_info->spm_sleep_base) {
-		CCCI_ERROR_LOG(dev_cfg->index, TAG,
-			"%s: spm_sleep_base of_iomap failed\n",
-			__func__);
-		return -1;
-	}
-	CCCI_NORMAL_LOG(dev_cfg->index, TAG, "spm_sleep_base:0x%lx\n",
-		(unsigned long)hw_info->spm_sleep_base);
-#endif
-	CCCI_DEBUG_LOG(dev_cfg->index, TAG,
-		"dev_major:%d,minor_base:%d,capability:%d\n",
-		dev_cfg->major, dev_cfg->minor_base, dev_cfg->capability);
-
-	CCCI_DEBUG_LOG(dev_cfg->index, TAG,
-		"ap_ccif_base:0x%p, md_ccif_base:0x%p\n",
-					(void *)hw_info->ap_ccif_base,
-					(void *)hw_info->md_ccif_base);
 	CCCI_DEBUG_LOG(dev_cfg->index, TAG,
 		"ccif_irq0:%d,ccif_irq1:%d,md_wdt_irq:%d\n",
 		hw_info->ap_ccif_irq0_id, hw_info->ap_ccif_irq1_id,
 		hw_info->md_wdt_irq_id);
-	register_pg_callback(&md1_subsys_handle);
 	return 0;
 }
 
@@ -255,25 +154,23 @@ void ccci_set_clk_cg(struct ccci_modem *md, unsigned int on)
 
 	/* Clean MD_PCCIF4_SW_READY and MD_PCCIF4_PWR_ON */
 	if (!on)
-		ccif_write32(infra_ao_base, 0x22C, 0x0);
+		lisbon_infra_write(0x22C, 0x0);
 
-	for (idx = 2; idx < ARRAY_SIZE(clk_table); idx++) {
-		if (clk_table[idx].clk_ref == NULL)
+	for (idx = 0; idx < LISBON_CLK_NUM; idx++) {
+		if (!lisbon_clk_present(idx))
 			continue;
 		if (on) {
-			ret = clk_prepare_enable(clk_table[idx].clk_ref);
+			ret = lisbon_clk_enable(idx);
 			if (ret)
 				CCCI_ERROR_LOG(md->index, TAG,
 					"%s: on=%d,ret=%d\n",
 					__func__, on, ret);
 			devapc_check_flag = 1;
-			if (strcmp(clk_table[idx].clk_name, "infra-ccif-ap")
-				== 0) {
+			if (idx == LISBON_CLK_CCIF_AP)
 				ccif_set_irq_on_poweron(CCIF_HIF_ID);
-			}
 		} else {
-			if (strcmp(clk_table[idx].clk_name, "infra-ccif4-md")
-				== 0) {
+			if (idx == LISBON_CLK_CCIF4_MD &&
+			    hw_info->md_ccif4_base) {
 				udelay(1000);
 				CCCI_NORMAL_LOG(md->index, TAG,
 					"ccif4 %s: after 1ms, set 0x%p + 0x14 = 0xFF\n",
@@ -281,39 +178,23 @@ void ccci_set_clk_cg(struct ccci_modem *md, unsigned int on)
 				ccci_write32(hw_info->md_ccif4_base, 0x14,
 					0xFF); /* special use ccci_write32 */
 			}
-			if (strcmp(clk_table[idx].clk_name, "infra-ccif-ap")
-				== 0) {
+			if (idx == LISBON_CLK_CCIF_AP)
 				ccif_set_irq_on_poweroff(CCIF_HIF_ID);
-			}
 			devapc_check_flag = 0;
-			clk_disable_unprepare(clk_table[idx].clk_ref);
+			lisbon_clk_disable(idx);
 		}
 	}
 	/* Set MD_PCCIF4_PWR_ON */
 	if (on) {
 		CCCI_NORMAL_LOG(md->index, TAG,
-			"ccif4 %s:  set 0x%p + 0x22C = 0x1\n",
-			__func__, (void *)infra_ao_base);
-		ccif_write32(infra_ao_base, 0x22C, 0x1);
+			"ccif4 %s:  set infra_ao + 0x22C = 0x1\n", __func__);
+		lisbon_infra_write(0x22C, 0x1);
 	}
 }
 
 void ccci_set_clk_by_id(int idx, unsigned int on)
 {
-	int ret = 0;
-
-	if (idx >= ARRAY_SIZE(clk_table) || idx < 0)
-		return;
-	else if (clk_table[idx].clk_ref == NULL)
-		return;
-	else if (on) {
-		ret = clk_prepare_enable(clk_table[idx].clk_ref);
-		if (ret)
-			CCCI_ERROR_LOG(-1, TAG,
-				"%s: idx = %d, on=%d,ret=%d\n",
-				__func__, idx, on, ret);
-	} else
-		clk_disable_unprepare(clk_table[idx].clk_ref);
+	/* lisbon: only used by the DPMAIF HIF (clock 1 and 2), not built */
 }
 
 int md_cd_io_remap_md_side_register(struct ccci_modem *md)
@@ -321,8 +202,8 @@ int md_cd_io_remap_md_side_register(struct ccci_modem *md)
 	struct md_pll_reg *md_reg;
 	struct md_sys1_info *md_info = (struct md_sys1_info *)md->private_data;
 
-	md_info->md_boot_slave_En =
-		ioremap_nocache(md->hw_info->md_boot_slave_En, 0x4);
+	/* lisbon: boot slave and boot status go through lisbon_plat.c */
+	md_info->md_boot_slave_En = NULL;
 
 	md_reg = kzalloc(sizeof(struct md_pll_reg), GFP_KERNEL);
 	if (md_reg == NULL) {
@@ -330,19 +211,7 @@ int md_cd_io_remap_md_side_register(struct ccci_modem *md)
 		 "md_sw_init:alloc md reg map mem fail\n");
 		return -1;
 	}
-
-	md_reg->md_boot_stats_select =
-		ioremap_nocache(MD1_BOOT_STATS_SELECT, 4);
-	md_reg->md_boot_stats = ioremap_nocache(MD1_CFG_BOOT_STATS, 4);
-	/*just for dump end*/
-#ifdef CCCI_PLATFORM_MT6781
-	md_reg->md_l2sram_base = ioremap_nocache(MD_L2SRAM_BASE, MD_L2SRAM_SIZE);
-#endif
 	md_info->md_pll_base = md_reg;
-
-#ifdef MD_PEER_WAKEUP
-	md_info->md_peer_wakeup = ioremap_nocache(MD_PEER_WAKEUP, 0x4);
-#endif
 	return 0;
 }
 
@@ -353,135 +222,41 @@ void md_cd_lock_cldma_clock_src(int locked)
 
 void md_cd_lock_modem_clock_src(int locked)
 {
-#ifdef CCCI_PLATFORM_MT6781
-	struct arm_smccc_res res = {0};
-	int settle;
-
-	/* spm_ap_mdsrc_req(locked); */
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_CLOCK_REQUEST,
-		MD_REG_AP_MDSRC_REQ, locked, 0, 0, 0, 0, &res);
-
-	if (locked) {
-		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_CLOCK_REQUEST,
-			MD_REG_AP_MDSRC_SETTLE, 0, 0, 0, 0, 0, &res);
-
-		if (res.a0 != 0 && res.a0 < 10)
-			settle = res.a0;
-		else
-			settle = 3;
-
-		mdelay(settle);
-
-		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_CLOCK_REQUEST,
-			MD_REG_AP_MDSRC_ACK, 0, 0, 0, 0, 0, &res);
-	}
-#else
-	spm_ap_mdsrc_req(locked);
-#endif
+	/*
+	 * lisbon: the vendor calls spm_ap_mdsrc_req() (an SPM SMC). There is
+	 * no SPM driver; every caller that needs the lock (MD side register
+	 * dumps, PCCIF send) is disabled instead, see md_cd_pccif_send().
+	 */
 }
 
 void md_cd_dump_md_bootup_status(struct ccci_modem *md)
 {
-	struct md_sys1_info *md_info = (struct md_sys1_info *)md->private_data;
-	struct md_pll_reg *md_reg = md_info->md_pll_base;
+	u32 stat0 = 0, stat1 = 0;
 
-	/*To avoid AP/MD interface delay,
-	 * dump 3 times, and buy-in the 3rd dump value.
-	 */
-
-	ccci_write32(md_reg->md_boot_stats_select, 0, 0);
-	ccci_read32(md_reg->md_boot_stats, 0);	/* dummy read */
-	ccci_read32(md_reg->md_boot_stats, 0);	/* dummy read */
-	CCCI_NOTICE_LOG(md->index, TAG,
-		"md_boot_stats0:0x%X\n",
-		ccci_read32(md_reg->md_boot_stats, 0));
-
-	ccci_write32(md_reg->md_boot_stats_select, 0, 1);
-	ccci_read32(md_reg->md_boot_stats, 0);	/* dummy read */
-	ccci_read32(md_reg->md_boot_stats, 0);	/* dummy read */
-	CCCI_NOTICE_LOG(md->index, TAG,
-		"md_boot_stats1:0x%X\n",
-		ccci_read32(md_reg->md_boot_stats, 0));
+	if (lisbon_md_boot_status(&stat0, &stat1)) {
+		CCCI_NOTICE_LOG(md->index, TAG,
+			"md_boot_stats: MD powered off, not read\n");
+		return;
+	}
+	CCCI_NOTICE_LOG(md->index, TAG, "md_boot_stats0:0x%X\n", stat0);
+	CCCI_NOTICE_LOG(md->index, TAG, "md_boot_stats1:0x%X\n", stat1);
 }
 
 void md_cd_get_md_bootup_status(
 	struct ccci_modem *md, unsigned int *buff, int length)
 {
-	struct md_sys1_info *md_info = (struct md_sys1_info *)md->private_data;
-	struct md_pll_reg *md_reg = md_info->md_pll_base;
-
 	CCCI_NOTICE_LOG(md->index, TAG, "md_boot_stats len %d\n", length);
 
-	if (md_info == NULL || md_reg == NULL) {
-		CCCI_NOTICE_LOG(md->index, TAG,
-		 "md_info or md_reg not init skip get md boot status\n");
-		return;
-	}
 	if (length < 2 || buff == NULL) {
 		md_cd_dump_md_bootup_status(md);
 		return;
 	}
-
-	ccci_write32(md_reg->md_boot_stats_select, 0, 0);
-	ccci_read32(md_reg->md_boot_stats, 0);	/* dummy read */
-	ccci_read32(md_reg->md_boot_stats, 0);	/* dummy read */
-	buff[0] = ccci_read32(md_reg->md_boot_stats, 0);
-
-	ccci_write32(md_reg->md_boot_stats_select, 0, 1);
-	ccci_read32(md_reg->md_boot_stats, 0);	/* dummy read */
-	ccci_read32(md_reg->md_boot_stats, 0);	/* dummy read */
-	buff[1] = ccci_read32(md_reg->md_boot_stats, 0);
+	if (lisbon_md_boot_status(&buff[0], &buff[1])) {
+		buff[0] = 0;
+		buff[1] = 0;
+	}
 	CCCI_NOTICE_LOG(md->index, TAG,
 		"md_boot_stats0 / 1:0x%X / 0x%X\n", buff[0], buff[1]);
-
-}
-
-static int dump_emi_last_bm(struct ccci_modem *md)
-{
-	u32 buf_len = 1024;
-	u32 i, j;
-	char temp_char;
-	char *buf = NULL;
-	char *temp_buf = NULL;
-
-	buf = kzalloc(buf_len, GFP_ATOMIC);
-	if (!buf) {
-		CCCI_MEM_LOG_TAG(md->index, TAG,
-			"alloc memory failed for emi last bm\n");
-		return -1;
-	}
-#ifdef CONFIG_MTK_EMI_BWL
-	dump_last_bm(buf, buf_len);
-#endif
-	CCCI_MEM_LOG_TAG(md->index, TAG, "Dump EMI last bm\n");
-	buf[buf_len - 1] = '\0';
-	temp_buf = buf;
-	for (i = 0, j = 1; i < buf_len - 1; i++, j++) {
-		if (buf[i] == 0x0) /* 0x0 end of hole string. */
-			break;
-		if (buf[i] == 0x0A && j < 256) {
-			/* 0x0A stands for end of string, no 0x0D */
-			buf[i] = '\0';
-			CCCI_MEM_LOG(md->index, TAG,
-				"%s\n", temp_buf);/* max 256 bytes */
-			temp_buf = buf + i + 1;
-			j = 0;
-		} else if (unlikely(j >= 255)) {
-			/* ccci_mem_log max buffer length: 256,
-			 * but dm log maybe only less than 50 bytes.
-			 */
-			temp_char = buf[i];
-			buf[i] = '\0';
-			CCCI_MEM_LOG(md->index, TAG, "%s\n", temp_buf);
-			temp_buf = buf + i;
-			j = 0;
-			buf[i] = temp_char;
-		}
-	}
-
-	kfree(buf);
-
-	return 0;
 }
 
 void __weak dump_emi_outstanding(void)
@@ -491,92 +266,33 @@ void __weak dump_emi_outstanding(void)
 
 void md_cd_dump_debug_register(struct ccci_modem *md)
 {
-	/* MD no need dump because of bus hang happened - open for debug */
 	unsigned int reg_value[2] = { 0 };
 	unsigned int ccif_sram[
 		CCCI_EE_SIZE_CCIF_SRAM/sizeof(unsigned int)] = { 0 };
 
-	/*dump_emi_latency();*/
-	dump_emi_outstanding();
-	dump_emi_last_bm(md);
-
 	md_cd_get_md_bootup_status(md, reg_value, 2);
 	md->ops->dump_info(md, DUMP_FLAG_CCIF, ccif_sram, 0);
-	/* copy from HS1 timeout */
-	if ((reg_value[0] == 0) && (ccif_sram[1] == 0))
-		return;
-	else if (!((reg_value[0] == 0x5443000C) || (reg_value[0] == 0) ||
-		(reg_value[0] >= 0x53310000 && reg_value[0] <= 0x533100FF)))
-		return;
-	if (unlikely(in_interrupt())) {
-		CCCI_MEM_LOG_TAG(md->index, TAG,
-			"In interrupt, skip dump MD debug register.\n");
-		return;
-	}
-	/* disable internal_md_dump_debug_register for bring-up*/
-	/* need enable after bring-up */
-
-	md_cd_lock_modem_clock_src(1);
-
-	internal_md_dump_debug_register(md->index);
-
-	md_cd_lock_modem_clock_src(0);
-
+	/*
+	 * lisbon: internal_md_dump_debug_register() (ap_md_reg_dump.c) reads
+	 * MD side registers under the SPM clock request; not available, the
+	 * dump stops here.
+	 */
 }
 
 int md_cd_pccif_send(struct ccci_modem *md, int channel_id)
 {
-	int busy = 0;
-	struct md_hw_info *hw_info = md->hw_info;
-
-	md_cd_lock_modem_clock_src(1);
-
-	busy = ccif_read32(hw_info->md_pcore_pccif_base, APCCIF_BUSY);
-	if (busy & (1 << channel_id)) {
-		md_cd_lock_modem_clock_src(0);
-		return -1;
-	}
-	ccif_write32(hw_info->md_pcore_pccif_base,
-		APCCIF_BUSY, 1 << channel_id);
-	ccif_write32(hw_info->md_pcore_pccif_base,
-		APCCIF_TCHNUM, channel_id);
-
-	md_cd_lock_modem_clock_src(0);
-	return 0;
+	/*
+	 * lisbon: MD_PCORE_PCCIF is an MD side register that the vendor only
+	 * writes under the SPM clock request (CCB tx notify for MD logging);
+	 * not supported in this build.
+	 */
+	lisbon_diag_event("pccif send ch %d skipped (no SPM clock request)",
+		channel_id);
+	return -1;
 }
 
 void md_cd_dump_pccif_reg(struct ccci_modem *md)
 {
-	struct md_hw_info *hw_info = md->hw_info;
-
-	md_cd_lock_modem_clock_src(1);
-
-	CCCI_MEM_LOG_TAG(md->index, TAG,
-		"AP_CON(%p)=%x\n",
-		hw_info->md_pcore_pccif_base + APCCIF_CON,
-		ccif_read32(hw_info->md_pcore_pccif_base, APCCIF_CON));
-	CCCI_MEM_LOG_TAG(md->index, TAG,
-		"AP_BUSY(%p)=%x\n",
-		hw_info->md_pcore_pccif_base + APCCIF_BUSY,
-		ccif_read32(hw_info->md_pcore_pccif_base, APCCIF_BUSY));
-	CCCI_MEM_LOG_TAG(md->index, TAG,
-		"AP_START(%p)=%x\n",
-		hw_info->md_pcore_pccif_base + APCCIF_START,
-		ccif_read32(hw_info->md_pcore_pccif_base, APCCIF_START));
-	CCCI_MEM_LOG_TAG(md->index, TAG,
-		"AP_TCHNUM(%p)=%x\n",
-		hw_info->md_pcore_pccif_base + APCCIF_TCHNUM,
-		ccif_read32(hw_info->md_pcore_pccif_base, APCCIF_TCHNUM));
-	CCCI_MEM_LOG_TAG(md->index, TAG,
-		"AP_RCHNUM(%p)=%x\n",
-		hw_info->md_pcore_pccif_base + APCCIF_RCHNUM,
-		ccif_read32(hw_info->md_pcore_pccif_base, APCCIF_RCHNUM));
-	CCCI_MEM_LOG_TAG(md->index, TAG,
-		"AP_ACK(%p)=%x\n",
-		hw_info->md_pcore_pccif_base + APCCIF_ACK,
-		ccif_read32(hw_info->md_pcore_pccif_base, APCCIF_ACK));
-
-	md_cd_lock_modem_clock_src(0);
 }
 
 void md_cd_check_emi_state(struct ccci_modem *md, int polling)
@@ -585,7 +301,8 @@ void md_cd_check_emi_state(struct ccci_modem *md, int polling)
 
 void md1_pmic_setting_on(void)
 {
-	vmd1_pmic_setting_on();
+	/* vendor: vmd1_pmic_setting_on() of the MT6359 PMIC driver */
+	lisbon_pmic_md_setting_on();
 }
 
 /* callback for system power off*/
@@ -601,49 +318,31 @@ void __attribute__((weak)) kicker_pbm_by_md(enum pbm_kicker kicker,
 
 int md_cd_soft_power_off(struct ccci_modem *md, unsigned int mode)
 {
-#ifdef FEATURE_CLK_BUF
-	clk_buf_set_by_flightmode(true);
-#endif
+	/* FEATURE_CLK_BUF: clk_buf_set_by_flightmode(true) */
+	lisbon_clkbuf_set_flightmode(true);
 	return 0;
 }
 
 int md_cd_soft_power_on(struct ccci_modem *md, unsigned int mode)
 {
-#ifdef FEATURE_CLK_BUF
-	clk_buf_set_by_flightmode(false);
-#endif
+	/* FEATURE_CLK_BUF: clk_buf_set_by_flightmode(false) */
+	lisbon_clkbuf_set_flightmode(false);
 	return 0;
 }
 
 int md_start_platform(struct ccci_modem *md)
 {
-#ifndef BY_PASS_MD_BROM
-	struct device_node *node = NULL;
-	void __iomem *sec_ao_base = NULL;
 	int timeout = 100; /* 100 * 20ms = 2s */
 	int ret = -1;
-	int retval = 0;
+	u32 brom[4] = { 0 };
 
 	if ((md->per_md_data.config.setting&MD_SETTING_FIRST_BOOT) == 0)
 		return 0;
 
-	node = of_find_compatible_node(NULL, NULL, "mediatek,security_ao");
-	if (node) {
-		sec_ao_base = of_iomap(node, 0);
-		if (sec_ao_base == NULL) {
-			CCCI_ERROR_LOG(md->index, TAG, "sec_ao_base NULL\n");
-			return -1;
-		}
-	} else {
-		CCCI_ERROR_LOG(md->index, TAG, "sec_ao NULL\n");
-		return -1;
-	}
-
 	while (timeout > 0) {
-		if (ccci_read32(sec_ao_base, 0x824) == 0x01 &&
-			ccci_read32(sec_ao_base, 0x828) == 0x01 &&
-			ccci_read32(sec_ao_base, 0x82C) == 0x01 &&
-			ccci_read32(sec_ao_base, 0x830) == 0x01) {
+		if (lisbon_brom_flags(brom) == 0 &&
+			brom[0] == 0x01 && brom[1] == 0x01 &&
+			brom[2] == 0x01 && brom[3] == 0x01) {
 			CCCI_BOOTUP_LOG(md->index, TAG, "BROM Pass\n");
 			ret = 0;
 			break;
@@ -651,13 +350,17 @@ int md_start_platform(struct ccci_modem *md)
 		timeout--;
 		msleep(20);
 	}
+	lisbon_diag_event("BROM flags %x %x %x %x (%s)", brom[0], brom[1],
+		brom[2], brom[3], ret ? "fail" : "pass");
 
-	CCCI_BOOTUP_LOG(md->index, TAG, "dummy md sys clk\n");
-	retval = clk_prepare_enable(clk_table[0].clk_ref); /* match lk on */
-	if (retval)
-		CCCI_ERROR_LOG(md->index, TAG,
-			"dummy md sys clk fail: ret = %d\n", retval);
-	CCCI_BOOTUP_LOG(md->index, TAG, "dummy md sys clk done\n");
+	/*
+	 * vendor: clk_prepare_enable(scp-sys-md1-main) "match lk on", dump
+	 * the boot status, then md_cd_power_off(): lk left MD1 powered after
+	 * the BROM stage, the kernel switches it off once before the real
+	 * start.
+	 */
+	CCCI_BOOTUP_LOG(md->index, TAG, "md1 mtcmos at first start: %s\n",
+		lisbon_md_powered() ? "on (lk)" : "off");
 	md_cd_dump_md_bootup_status(md);
 
 	md_cd_power_off(md, 0);
@@ -666,133 +369,48 @@ int md_start_platform(struct ccci_modem *md)
 		/* BROM */
 		CCCI_ERROR_LOG(md->index, TAG,
 			"BROM Failed: 0x%x, 0x%x, 0x%x, 0x%x\n",
-			ccci_read32(sec_ao_base, 0x824),
-			ccci_read32(sec_ao_base, 0x828),
-			ccci_read32(sec_ao_base, 0x82C),
-			ccci_read32(sec_ao_base, 0x830));
+			brom[0], brom[1], brom[2], brom[3]);
+		lisbon_diag_set_error("BROM pass flags missing: %x %x %x %x",
+			brom[0], brom[1], brom[2], brom[3]);
 	}
 
 	return ret;
-#endif
-	CCCI_NORMAL_LOG(-1, TAG, "by pass MD BROM\n");
-	return 0;
 }
-
-#ifdef CCCI_PLATFORM_MT6781
-static int mtk_ccci_cfg_srclken_o1_on(struct ccci_modem *md)
-{
-	unsigned int val;
-	struct md_hw_info *hw_info = md->hw_info;
-
-	CCCI_NORMAL_LOG(-1, TAG, "%s:spm_sleep_base:0x%lx\n",
-		__func__, (unsigned long)hw_info->spm_sleep_base);
-	if (hw_info->spm_sleep_base) {
-		ccci_write32(hw_info->spm_sleep_base, 0, 0x0B160001);
-		val = ccci_read32(hw_info->spm_sleep_base, 0);
-		CCCI_NORMAL_LOG(-1, TAG, "spm_sleep_base: val:0x%x\n", val);
-
-		val = ccci_read32(hw_info->spm_sleep_base, 8);
-		CCCI_NORMAL_LOG(-1, TAG, "spm_sleep_base+8: val:0x%x +\n", val);
-		val |= 0x1 << 21;
-		ccci_write32(hw_info->spm_sleep_base, 8, val);
-		val = ccci_read32(hw_info->spm_sleep_base, 8);
-		CCCI_NORMAL_LOG(-1, TAG, "spm_sleep_base+8: val:0x%x -\n", val);
-	}
-	return 0;
-}
-#endif
-
-#ifdef BY_PASS_MD_BROM
-static int bypass_md_brom(struct ccci_modem *md)
-{
-	void __iomem *mdbrom_reg;
-
-	CCCI_NORMAL_LOG(md->index, TAG, "%s:bypass MD brom\n",
-		__func__);
-	// unlock to write boot slave jump address
-	mdbrom_reg = ioremap_nocache(0x20060000, 0x200);
-	if (mdbrom_reg == NULL) {
-		CCCI_ERROR_LOG(md->index, TAG,
-			"md brom reg ioremap 0x1000 bytes from 0x20060000 fail\n");
-		return -1;
-	}
-	CCCI_NORMAL_LOG(md->index, TAG, "%s:mdbrom_reg=%px\n",
-		__func__, mdbrom_reg);
-	ccci_write32(mdbrom_reg, 0x10C, 0x5500);
-	// write 0x0 to boot slave jump address
-	ccci_write32(mdbrom_reg, 0x104, 0x0);
-	// update boot slave jump address
-	ccci_write32(mdbrom_reg, 0x108, 0x1);
-	iounmap(mdbrom_reg);
-
-	return 0;
-}
-#endif
 
 int md_cd_power_on(struct ccci_modem *md)
 {
 	int ret = 0;
-#ifndef CCCI_PLATFORM_MT6781
 	unsigned int reg_value;
-#endif
 
 	/* step 1: PMIC setting */
 	md1_pmic_setting_on();
-	/* only use in mt6781 power_on flow */
-#ifdef CCCI_PLATFORM_MT6781
-	ret = mtk_ccci_cfg_srclken_o1_on(md);
-	if (ret != 0) {
-		CCCI_ERROR_LOG(0, TAG,
-			"%s:config srclken_o1 fail\n",
-			__func__);
-		return ret;
-	}
-	CCCI_NORMAL_LOG(md->index, TAG, "%s: set srclken_o1_on done ret=%d\n",
-		__func__, ret);
-#endif
 
-#ifndef CCCI_PLATFORM_MT6781
 	/* step 2: MD srcclkena setting */
-	reg_value = ccci_read32(infra_ao_base, INFRA_AO_MD_SRCCLKENA);
+	reg_value = lisbon_infra_read(INFRA_AO_MD_SRCCLKENA);
 	reg_value &= ~(0xFF);
 	reg_value |= 0x21;
-	ccci_write32(infra_ao_base, INFRA_AO_MD_SRCCLKENA, reg_value);
+	lisbon_infra_write(INFRA_AO_MD_SRCCLKENA, reg_value);
 	CCCI_BOOTUP_LOG(md->index, CORE,
 		"%s: set md1_srcclkena bit(0x1000_0F0C)=0x%x\n",
-		__func__, ccci_read32(infra_ao_base, INFRA_AO_MD_SRCCLKENA));
-#endif
+		__func__, lisbon_infra_read(INFRA_AO_MD_SRCCLKENA));
 
 	/* steip 3: power on MD_INFRA and MODEM_TOP */
 	switch (md->index) {
 	case MD_SYS1:
-#ifdef FEATURE_CLK_BUF
-		clk_buf_set_by_flightmode(false);
-#endif
+		/* FEATURE_CLK_BUF */
+		lisbon_clkbuf_set_flightmode(false);
 		CCCI_BOOTUP_LOG(md->index, TAG, "enable md sys clk\n");
-		ret = clk_prepare_enable(clk_table[0].clk_ref);
+		ret = lisbon_md_mtcmos_on();
 		CCCI_BOOTUP_LOG(md->index, TAG,
 			"enable md sys clk done,ret = %d\n", ret);
 		kicker_pbm_by_md(KR_MD1, true);
-		CCCI_BOOTUP_LOG(md->index, TAG,
-			"Call end kicker_pbm_by_md(0,true)\n");
 		break;
 	}
+	lisbon_diag_event("md power on: srcclkena 0x%x mtcmos %d",
+		lisbon_infra_read(INFRA_AO_MD_SRCCLKENA), ret);
 	if (ret)
 		return ret;
 
-#ifdef FEATURE_INFORM_NFC_VSIM_CHANGE
-	/* notify NFC */
-	inform_nfc_vsim_change(md->index, 1, 0);
-#endif
-
-#ifdef BY_PASS_MD_BROM
-	ret = bypass_md_brom(md);
-	if (ret != 0) {
-		CCCI_ERROR_LOG(md->index, TAG,
-			"bypass md brom fail ret=%d,exit\n", ret);
-		return ret;
-	}
-#endif
 	return 0;
 }
 
@@ -803,19 +421,16 @@ int md_cd_bootup_cleanup(struct ccci_modem *md, int success)
 
 int md_cd_let_md_go(struct ccci_modem *md)
 {
-	struct md_sys1_info *md_info = (struct md_sys1_info *)md->private_data;
+	int ret;
 
 	if (MD_IN_DEBUG(md))
 		return -1;
 	CCCI_BOOTUP_LOG(md->index, TAG, "set MD boot slave\n");
 
 	/* make boot vector take effect */
-	ccci_write32(md_info->md_boot_slave_En, 0, 1);
-	CCCI_BOOTUP_LOG(md->index, TAG,
-		"MD boot slave = 0x%x\n",
-		ccci_read32(md_info->md_boot_slave_En, 0));
-
-	return 0;
+	ret = lisbon_md_boot_slave_go();
+	lisbon_diag_event("md boot slave set (%d)", ret);
+	return ret;
 }
 
 int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
@@ -823,41 +438,32 @@ int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
 	int ret = 0;
 	unsigned int reg_value;
 
-#ifdef FEATURE_INFORM_NFC_VSIM_CHANGE
-	/* notify NFC */
-	inform_nfc_vsim_change(md->index, 0, 0);
-#endif
-
 	/* power off MD_INFRA and MODEM_TOP */
 	switch (md->index) {
 	case MD_SYS1:
 		/* 1. power off MD MTCMOS */
-//md1_subsys_debug_dump(SYS_MD1);
-		clk_disable_unprepare(clk_table[0].clk_ref);
+		ret = lisbon_md_mtcmos_off();
 		/* 2. disable srcclkena */
 		CCCI_BOOTUP_LOG(md->index, TAG, "disable md1 clk\n");
-		reg_value = ccci_read32(infra_ao_base, INFRA_AO_MD_SRCCLKENA);
+		reg_value = lisbon_infra_read(INFRA_AO_MD_SRCCLKENA);
 		reg_value &= ~(0xFF);
-		ccci_write32(infra_ao_base, INFRA_AO_MD_SRCCLKENA, reg_value);
+		lisbon_infra_write(INFRA_AO_MD_SRCCLKENA, reg_value);
 		CCCI_BOOTUP_LOG(md->index, CORE,
 			"%s: set md1_srcclkena=0x%x\n", __func__,
-			ccci_read32(infra_ao_base, INFRA_AO_MD_SRCCLKENA));
+			lisbon_infra_read(INFRA_AO_MD_SRCCLKENA));
 		CCCI_BOOTUP_LOG(md->index, TAG, "Call md1_pmic_setting_off\n");
-#ifdef FEATURE_CLK_BUF
-		clk_buf_set_by_flightmode(true);
-#endif
+		/* FEATURE_CLK_BUF */
+		lisbon_clkbuf_set_flightmode(true);
 		/* 5. DLPT */
 		kicker_pbm_by_md(KR_MD1, false);
-		CCCI_BOOTUP_LOG(md->index, TAG,
-			"Call end kicker_pbm_by_md(0,false)\n");
 		break;
 	}
+	lisbon_diag_event("md power off: mtcmos %d", ret);
 	return ret;
 }
 
-int ccci_modem_remove(struct platform_device *dev)
+void ccci_modem_remove(struct platform_device *dev)
 {
-	return 0;
 }
 
 void ccci_modem_shutdown(struct platform_device *dev)
@@ -866,40 +472,22 @@ void ccci_modem_shutdown(struct platform_device *dev)
 
 int ccci_modem_suspend(struct platform_device *dev, pm_message_t state)
 {
-	struct ccci_modem *md = (struct ccci_modem *)dev->dev.platform_data;
-
-	CCCI_DEBUG_LOG(md->index, TAG, "%s\n", __func__);
 	return 0;
 }
 
 int ccci_modem_resume(struct platform_device *dev)
 {
-	struct ccci_modem *md = (struct ccci_modem *)dev->dev.platform_data;
-
-	CCCI_DEBUG_LOG(md->index, TAG, "%s\n", __func__);
 	return 0;
 }
 
 int ccci_modem_pm_suspend(struct device *device)
 {
-	struct platform_device *pdev = to_platform_device(device);
-
-	if (pdev == NULL) {
-		CCCI_ERROR_LOG(MD_SYS1, TAG, "%s pdev == NULL\n", __func__);
-		return -1;
-	}
-	return ccci_modem_suspend(pdev, PMSG_SUSPEND);
+	return 0;
 }
 
 int ccci_modem_pm_resume(struct device *device)
 {
-	struct platform_device *pdev = to_platform_device(device);
-
-	if (pdev == NULL) {
-		CCCI_ERROR_LOG(MD_SYS1, TAG, "%s pdev == NULL\n", __func__);
-		return -1;
-	}
-	return ccci_modem_resume(pdev);
+	return 0;
 }
 
 int ccci_modem_pm_restore_noirq(struct device *device)
@@ -909,11 +497,6 @@ int ccci_modem_pm_restore_noirq(struct device *device)
 	/* set flag for next md_start */
 	md->per_md_data.config.setting |= MD_SETTING_RELOAD;
 	md->per_md_data.config.setting |= MD_SETTING_FIRST_BOOT;
-	/* restore IRQ */
-#ifdef FEATURE_PM_IPO_H
-	irq_set_irq_type(md_ctrl->cldma_irq_id, IRQF_TRIGGER_HIGH);
-	irq_set_irq_type(md_ctrl->md_wdt_irq_id, IRQF_TRIGGER_RISING);
-#endif
 	return 0;
 }
 
@@ -923,77 +506,22 @@ void ccci_hif_cldma_restore_reg(struct ccci_modem *md)
 
 void ccci_modem_restore_reg(struct ccci_modem *md)
 {
-	enum MD_STATE md_state = ccci_fsm_get_md_state(md->index);
-
-	if (md_state == GATED || md_state == WAITING_TO_STOP ||
-		md_state == INVALID) {
-		CCCI_NORMAL_LOG(md->index, TAG,
-			"Resume no need restore for md_state=%d\n", md_state);
-		return;
-	}
-
-	if (md->hif_flag & (1 << CLDMA_HIF_ID))
-		ccci_hif_cldma_restore_reg(md);
-
-	ccci_hif_resume(md->index, md->hif_flag);
 }
 
 int ccci_modem_syssuspend(void)
 {
-	struct ccci_modem *md;
-
-	CCCI_DEBUG_LOG(0, TAG, "%s\n", __func__);
-	md = ccci_md_get_modem_by_id(0);
-	if (md != NULL)
-		ccci_hif_suspend(md->index, md->hif_flag);
 	return 0;
 }
 
 void ccci_modem_sysresume(void)
 {
-	struct ccci_modem *md;
-
-	CCCI_DEBUG_LOG(0, TAG, "%s\n", __func__);
-	md = ccci_md_get_modem_by_id(0);
-	if (md != NULL)
-		ccci_modem_restore_reg(md);
 }
 
 /* no support atf-1.4, so write scp smem addr to scp reg direct */
 void ccci_notify_set_scpmem(void)
 {
-	unsigned long long key = 0;
-	struct device_node *node = NULL;
-	void __iomem *ap_ccif2_base;
-	unsigned long long scp_smem_addr = 0;
-	int size = 0;
-
-	node = of_find_compatible_node(NULL, NULL, "mediatek,ap_ccif2");
-	if (node) {
-		ap_ccif2_base = of_iomap(node, 0);
-		if (!ap_ccif2_base) {
-			CCCI_ERROR_LOG(-1, TAG, "ap_ccif2_base fail\n");
-			return;
-		}
-	} else {
-		CCCI_ERROR_LOG(-1, TAG, "can't find node ccif2 !\n");
-		return;
-	}
-	scp_smem_addr = (unsigned long long) get_smem_phy_start_addr(MD_SYS1,
-		SMEM_USER_CCISM_SCP, &size);
-	if (scp_smem_addr) {
-		ccci_write32(ap_ccif2_base, 0x100, (unsigned int)SCP_SMEM_KEY);
-		ccci_write32(ap_ccif2_base, 0x104, (unsigned int)(SCP_SMEM_KEY >> 32));
-		ccci_write32(ap_ccif2_base, 0x108, (unsigned int)scp_smem_addr);
-		ccci_write32(ap_ccif2_base, 0x10c, (unsigned int)(scp_smem_addr >> 32));
-
-		key = (unsigned long long) ccci_read32(ap_ccif2_base, 0x104);
-		key = (key << 32 ) |
-			((unsigned long long) ccci_read32(ap_ccif2_base, 0x100));
-		CCCI_NORMAL_LOG(MD_SYS1, TAG,
-			"%s: scp_smem_addr 0x%llx size: 0x%x  magic key: 0x%llx\n",
-			__func__, scp_smem_addr, size, key);
-	} else
-		CCCI_ERROR_LOG(MD_SYS1, TAG, "%s get_smem fail\n", __func__);
+	/*
+	 * lisbon: the SCP is not run by Linux (FEATURE_SCP_CCCI_SUPPORT is
+	 * off); its CCIF2 mailbox is left alone.
+	 */
 }
-

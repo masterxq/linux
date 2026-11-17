@@ -29,7 +29,7 @@
 #include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/of_irq.h>
-#include <linux/of_gpio.h>
+/* lisbon: <linux/of_gpio.h> is gone in Linux 7.1 */
 #include <linux/of_address.h>
 #include "ccci_config.h"
 
@@ -76,7 +76,8 @@ static struct gpio_item gpio_mapping_table[] = {
 
 static int get_md_gpio_val(unsigned int num)
 {
-	return gpio_get_value(num);
+	/* lisbon: AP pin number on the pio controller (legacy number == pin) */
+	return lisbon_md_gpio_value(num);
 }
 
 static int get_md_adc_val(__attribute__((unused))unsigned int num)
@@ -140,11 +141,16 @@ static int get_gpio_id_from_dt(struct device_node *node,
 	int md_view_gpio_id = -1;
 	int ret;
 
-	/* For new API, there is a shift between AP GPIO ID and MD GPIO ID */
-	gpio_id = of_get_named_gpio(node, gpio_name, 0);
+	/*
+	 * For new API, there is a shift between AP GPIO ID and MD GPIO ID.
+	 * lisbon: the property is <&pio pin flags>; the AP GPIO ID is the pin
+	 * number on the pio controller (the phandle itself may point to an
+	 * lk-dtbo-sink node, so it is not resolved).
+	 */
 	ret = of_property_read_u32_index(node, gpio_name, 1, &md_view_gpio_id);
 	if (ret)
 		return ret;
+	gpio_id = md_view_gpio_id;
 
 	if (gpio_id >= 0)
 		*md_view_id = md_view_gpio_id;
@@ -154,8 +160,7 @@ static int get_gpio_id_from_dt(struct device_node *node,
 static int get_md_gpio_info(char *gpio_name,
 	unsigned int len, int *md_view_gpio_id)
 {
-	struct device_node *node = of_find_compatible_node(NULL, NULL,
-		"mediatek,gpio_usage_mapping");
+	struct device_node *node = lisbon_md_gpio_usage_node();
 	int gpio_id = -1;
 	char *name;
 
@@ -315,8 +320,7 @@ void get_dtsi_eint_node(int md_id)
 			CCCI_INIT_LOG(md_id, RPC, "node %d is NULL\n", i);
 			break;
 		}
-		node = of_find_node_by_name(NULL,
-			eint_node_prop.name[i].node_name);
+		node = lisbon_md_eint_node(eint_node_prop.name[i].node_name);
 		if (node != NULL) {
 			eint_node_prop.ExistFlag |= (1U << i);
 			get_eint_attr_val(md_id, node, i);
@@ -370,8 +374,7 @@ static void get_md_dtsi_val(struct ccci_rpc_md_dtsi_input *input,
 {
 	int ret = -1;
 	int value = 0;
-	struct device_node *node =
-	of_find_compatible_node(NULL, NULL, "mediatek,md_attr_node");
+	struct device_node *node = lisbon_md_attr_node();
 
 	if (node == NULL) {
 		CCCI_INIT_LOG(-1, RPC, "%s: No node: %s\n", __func__,
@@ -1258,6 +1261,7 @@ static void rpc_msg_handler(struct port_t *port, struct sk_buff *skb)
 		goto err_out;
 	}
 	/* handle RPC request */
+	lisbon_diag_count_rpc(rpc_buf->op_id);
 	ccci_rpc_work_helper(port, pkt, rpc_buf, tmp_data);
 	/* write back to modem */
 	/* update message */

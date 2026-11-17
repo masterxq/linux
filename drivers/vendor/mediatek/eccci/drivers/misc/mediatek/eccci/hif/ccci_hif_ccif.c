@@ -545,9 +545,10 @@ static void md_ccif_traffic_work_func(struct work_struct *work)
 		jiffies + CCIF_TRAFFIC_MONITOR_INTERVAL * HZ);
 }
 
-static void md_ccif_traffic_monitor_func(unsigned long data)
+static void md_ccif_traffic_monitor_func(struct timer_list *t)
 {
-	struct md_ccif_ctrl *md_ctrl = (struct md_ccif_ctrl *)data;
+	struct md_ccif_ctrl *md_ctrl = timer_container_of(md_ctrl, t,
+							  traffic_monitor);
 	if (!md_ctrl) {
 		CCCI_ERROR_LOG(0, TAG, "%s: md_ctl get fail\n",
 			__func__);
@@ -1058,6 +1059,22 @@ static irqreturn_t md_ccif_isr(int irq, void *data)
 	/*disable_irq_nosync(md_ctrl->ccif_irq_id); */
 	/*must ack first, otherwise IRQ will rush in */
 	ch_id = ccif_read32(md_ctrl->ccif_ap_base, APCCIF_RCHNUM);
+	lisbon_diag_count_ccif_irq(ch_id);
+	/*
+	 * lisbon: guard against an interrupt that stays asserted without any
+	 * channel bit (seen on MT6895: the level IRQ re-enters endlessly and
+	 * starves the CPU). Stop the line and report instead.
+	 */
+	if (!ch_id) {
+		if (++md_ctrl->lisbon_empty_irq > 1000) {
+			disable_irq_nosync(irq);
+			atomic_set(&md_ctrl->ccif_ap_data_enabled, 0);
+			lisbon_diag_set_error("ccif data irq storm without channel, irq disabled");
+			md_ctrl->lisbon_empty_irq = 0;
+		}
+		return IRQ_HANDLED;
+	}
+	md_ctrl->lisbon_empty_irq = 0;
 
 	for (i = 0; i < CCIF_CH_NUM; i++)
 		if (ch_id & 0x1 << i)
@@ -1619,9 +1636,7 @@ int ccci_ccif_hif_init(unsigned char hif_id, unsigned char md_id)
 	}
 
 	INIT_WORK(&md_ctrl->ccif_sram_work, md_ccif_sram_rx_work);
-	init_timer(&md_ctrl->traffic_monitor);
-	md_ctrl->traffic_monitor.function = md_ccif_traffic_monitor_func;
-	md_ctrl->traffic_monitor.data = (unsigned long)md_ctrl;
+	timer_setup(&md_ctrl->traffic_monitor, md_ccif_traffic_monitor_func, 0);
 	md_ctrl->heart_beat_counter = 0;
 	INIT_WORK(&md_ctrl->traffic_info.traffic_work_struct,
 		md_ccif_traffic_work_func);

@@ -156,9 +156,9 @@ static void collect_ccb_info(int md_id, struct ccci_smem_port *smem_port)
 			smem_port->wakeup = 0;
 			smem_port->type = TYPE_CCB;
 			init_waitqueue_head(&smem_port->rx_wq);
-			hrtimer_init(&smem_port->notify_timer,
-			CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-			smem_port->notify_timer.function = smem_tx_timer_func;
+			hrtimer_setup(&smem_port->notify_timer,
+				      smem_tx_timer_func, CLOCK_MONOTONIC,
+				      HRTIMER_MODE_REL);
 			break;
 		}
 	}
@@ -330,7 +330,7 @@ int port_smem_rx_wakeup(struct port_t *port)
 	smem_port->wakeup = 0xFFFFFFFF;
 	spin_unlock_irqrestore(&smem_port->write_lock, flags);
 
-	__pm_wakeup_event(&port->rx_wakelock, jiffies_to_msecs(HZ));
+	__pm_wakeup_event(port->rx_wakelock, jiffies_to_msecs(HZ));
 	CCCI_DEBUG_LOG(md_id, TAG, "wakeup port.\n");
 #ifdef DEBUG_FOR_CCB
 	s_dl_active_bitmap |= dl_active_scan();
@@ -638,7 +638,7 @@ static int smem_dev_mmap(struct file *fp, struct vm_area_struct *vma)
 		pfn = ccb_ctl->base_ap_view_phy;
 		pfn >>= PAGE_SHIFT;
 		/* ensure that memory does not get swapped to disk */
-		vma->vm_flags |= VM_IO;
+		vm_flags_set(vma, VM_IO);
 		/* ensure non-cacheable */
 		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 		ret = remap_pfn_range(vma, vma->vm_start, pfn,
@@ -681,7 +681,7 @@ static int smem_dev_mmap(struct file *fp, struct vm_area_struct *vma)
 		pfn = smem_port->addr_phy;
 		pfn >>= PAGE_SHIFT;
 		/* ensure that memory does not get swapped to disk */
-		vma->vm_flags |= VM_IO;
+		vm_flags_set(vma, VM_IO);
 		/* ensure non-cacheable */
 		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 		ret = remap_pfn_range(vma, vma->vm_start, pfn, len,

@@ -38,7 +38,7 @@ int Is_MD_EMI_voilation(void)
 	return 1;
 }
 
-unsigned long infra_ao_base;
+/* lisbon: INFRA_AO goes through the infracfg syscon (lisbon_plat.c) */
 
 /*
  * when MD attached its codeviser for debuging, this bit will be set.
@@ -149,10 +149,11 @@ void ccci_reset_ccif_hw(unsigned char md_id,
 		 *this reset bit will clear
 		 *CCIF's busy/wch/irq, but not SRAM
 		 */
-		/*set reset bit*/
-		ccci_write32(infra_ao_base, 0x150, 1 << reset_bit);
-		/*clear reset bit*/
-		ccci_write32(infra_ao_base, 0x154, 1 << reset_bit);
+		/*
+		 * lisbon: INFRA_RST3 bit 8 (set 0x150, clear 0x154) through the
+		 * infracfg reset controller (MT6785_INFRA_CCIF0_RST).
+		 */
+		lisbon_ccif0_reset();
 	}
 
 	/* clear SRAM */
@@ -176,20 +177,31 @@ void ccci_reset_ccif_hw(unsigned char md_id,
 	ccif_write32(baseA,
 		PCCIF_CHDATA + PCCIF_SRAM_SIZE - sizeof(u32),
 		region->size);
+	/*
+	 * lisbon: test switch md_tail_both (default 0 = vendor behaviour).
+	 * The MT6895 port needed the tail in the MD view as well; on MT6785
+	 * the vendor writes baseA only. Only for a second attempt when HS1
+	 * does not come.
+	 */
+	if (lisbon_md_tail_both) {
+		ccif_write32(baseB,
+			PCCIF_CHDATA + PCCIF_SRAM_SIZE - 3 * sizeof(u32),
+			0x7274626E);
+		ccif_write32(baseB,
+			PCCIF_CHDATA + PCCIF_SRAM_SIZE - 2 * sizeof(u32),
+			region->base_md_view_phy);
+		ccif_write32(baseB,
+			PCCIF_CHDATA + PCCIF_SRAM_SIZE - sizeof(u32),
+			region->size);
+	}
+	lisbon_diag_event("ccif reset, sram tail: mdss_dbg md view 0x%x size 0x%x%s",
+		(u32)region->base_md_view_phy, region->size,
+		lisbon_md_tail_both ? " (also MD view)" : "");
 }
 
 int ccci_platform_init(struct ccci_modem *md)
 {
-	struct device_node *node;
-	/* Get infra cfg ao base */
-	node = of_find_compatible_node(NULL, NULL, "mediatek,infracfg_ao");
-	infra_ao_base = (unsigned long)of_iomap(node, 0);
-	if (!infra_ao_base) {
-		CCCI_ERROR_LOG(md->index, TAG,
-			"%s: infra_ao_base of_iomap failed\n", node->full_name);
-		return -1;
-	}
-	CCCI_INIT_LOG(-1, TAG, "infra_ao_base:0x%p\n", (void *)infra_ao_base);
+	/* lisbon: infracfg syscon is looked up in lisbon_plat_probe() */
 #ifdef FEATURE_LOW_BATTERY_SUPPORT
 	register_low_battery_notify(
 		&ccci_md_low_battery_cb, LOW_BATTERY_PRIO_MD);

@@ -291,7 +291,7 @@ static irqreturn_t md_cd_ccif_isr(int irq, void *data)
 	}
 #endif
 	if (md_info->channel_id & (1<<AP_MD_PEER_WAKEUP))
-		__pm_wakeup_event(&md_info->peer_wake_lock,
+		__pm_wakeup_event(md_info->peer_wake_lock,
 			jiffies_to_msecs(HZ));
 	if (md_info->channel_id & (1<<AP_MD_SEQ_ERROR)) {
 		CCCI_ERROR_LOG(md->index, TAG, "MD check seq fail\n");
@@ -1328,7 +1328,7 @@ static ssize_t md_cd_parameter_show(struct ccci_modem *md, char *buf)
 
 	count += snprintf(buf + count, 128,
 		"PACKET_HISTORY_DEPTH=%d\n", PACKET_HISTORY_DEPTH);
-	count += snprintf(buf + count, 128, "BD_NUM=%ld\n", MAX_BD_NUM);
+	count += snprintf(buf + count, 128, "BD_NUM=%ld\n", (long)MAX_BD_NUM);
 
 	return count;
 }
@@ -1405,12 +1405,6 @@ static void md_cd_sysfs_init(struct ccci_modem *md)
 			ccci_md_attr_md_smem.attr.name, ret);
 }
 
-static struct syscore_ops ccci_modem_sysops = {
-	.suspend = ccci_modem_syssuspend,
-	.resume = ccci_modem_sysresume,
-};
-
-#define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL<<(n))-1))
 static u64 cldma_dmamask = DMA_BIT_MASK(36);
 static int ccci_modem_probe(struct platform_device *plat_dev)
 {
@@ -1466,12 +1460,12 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 
 	snprintf(md->trm_wakelock_name, sizeof(md->trm_wakelock_name),
 		"md%d_cldma_trm", md_id + 1);
-	wakeup_source_init(&md->trm_wake_lock, md->trm_wakelock_name);
+	md->trm_wake_lock = wakeup_source_register(NULL, md->trm_wakelock_name);
 	snprintf(md_info->peer_wakelock_name,
 		sizeof(md_info->peer_wakelock_name),
 		"md%d_cldma_peer", md_id + 1);
-	wakeup_source_init(&md_info->peer_wake_lock,
-		md_info->peer_wakelock_name);
+	md_info->peer_wake_lock =
+		wakeup_source_register(NULL, md_info->peer_wakelock_name);
 
 	/* Copy HW info */
 	md_info->ap_ccif_base = (void __iomem *)md_hw->ap_ccif_base;
@@ -1489,10 +1483,12 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 	/* IRQ is default enabled after request_irq */
 	atomic_set(&md->wdt_enabled, 1);
 
-	ret = of_property_read_u32(plat_dev->dev.of_node,
-		"mediatek,mdhif_type", &md->hif_flag);
-	if (ret != 0)
-		md->hif_flag = (1 << MD1_NET_HIF | 1 << MD1_NORMAL_HIF);
+	/*
+	 * lisbon: vendor DT mediatek,mdhif_type = <6> (CCIF + DPMAIF). This
+	 * build has the CCIF HIF only (control path, AT/FS/RPC ports); DPMAIF
+	 * (data path) comes with stage M5.
+	 */
+	md->hif_flag = 1 << CCIF_HIF_ID;
 	ret = ccci_hif_init(md->index, md->hif_flag);
 	if (ret != 0) {
 		CCCI_ERROR_LOG(-1, TAG,
@@ -1501,8 +1497,11 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 		md_hw = NULL;
 		return -1;
 	}
-	/* register SYS CORE suspend resume call back */
-	register_syscore_ops(&ccci_modem_sysops);
+	/*
+	 * lisbon: no syscore suspend/resume hooks. They only reach the DPMAIF
+	 * HIF (ccci_hif_suspend/resume), which this build does not have, and
+	 * the syscore interface changed in Linux 7.1.
+	 */
 
 	/* add sysfs entries */
 	md_cd_sysfs_init(md);
@@ -1522,27 +1521,23 @@ static const struct dev_pm_ops ccci_modem_pm_ops = {
 	.restore_noirq = ccci_modem_pm_restore_noirq,
 };
 
-#ifdef CONFIG_OF
-#if (MD_GENERATION <= 6293)
+/*
+ * lisbon: the vendor node "mediatek,mddriver" is matched by lk, which adds
+ * properties to /mddriver; the lisbon node has its own compatible and a
+ * binding (mediatek,mt6785-ccci).
+ */
 static const struct of_device_id ccci_modem_of_ids[] = {
-	{.compatible = "mediatek,mdcldma",},
+	{.compatible = "mediatek,mt6785-ccci",},
 	{}
 };
-#else
-static const struct of_device_id ccci_modem_of_ids[] = {
-	{.compatible = "mediatek,mddriver",},
-	{}
-};
-#endif
-#endif
 
 static struct platform_driver ccci_modem_driver = {
 
 	.driver = {
 		   .name = "driver_modem",
-#ifdef CONFIG_OF
 		   .of_match_table = ccci_modem_of_ids,
-#endif
+		   /* lisbon: the vendor code has no unbind path */
+		   .suppress_bind_attrs = true,
 
 #ifdef CONFIG_PM
 		   .pm = &ccci_modem_pm_ops,
@@ -1555,7 +1550,8 @@ static struct platform_driver ccci_modem_driver = {
 	.resume = ccci_modem_resume,
 };
 
-static int __init modem_cd_init(void)
+/* lisbon: called from the module entry (lisbon/lisbon_main.c) */
+int modem_cd_init(void)
 {
 	int ret;
 
@@ -1569,7 +1565,6 @@ static int __init modem_cd_init(void)
 	return 0;
 }
 
-module_init(modem_cd_init);
 
 MODULE_AUTHOR("Xiao Wang <xiao.wang@mediatek.com>");
 MODULE_DESCRIPTION("CCCI modem driver v0.1");
