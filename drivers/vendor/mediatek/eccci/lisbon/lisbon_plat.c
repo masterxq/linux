@@ -141,6 +141,7 @@ struct lisbon_plat {
 	bool brom_read;
 	u32 boot_stat[2];
 	bool boot_stat_read;
+	bool xtal_32k_less;	/* RTC_SPAR0 bit 6, read once at probe */
 	int mtcmos_err;
 };
 
@@ -524,6 +525,17 @@ int lisbon_plat_probe(struct platform_device *pdev)
 	lp.pwrap = pwrap_regmap(np);
 	if (IS_ERR(lp.pwrap))
 		return dev_err_probe(dev, PTR_ERR(lp.pwrap), "pwrap regmap\n");
+	/*
+	 * crystal_exist_status() is called from ccci_md_prepare_runtime_data()
+	 * under the FSM event spinlock; a pwrap read sleeps. The flag is set by
+	 * the bootloader and does not change, so read it here once.
+	 */
+	{
+		u32 val = 0;
+
+		if (!regmap_read(lp.pwrap, MT6359_RTC_SPAR0, &val))
+			lp.xtal_32k_less = val & RTC_SPAR0_32K_LESS;
+	}
 
 	lp.ccif0_rst = devm_reset_control_get_exclusive(dev, "ccif0");
 	if (IS_ERR(lp.ccif0_rst))
@@ -786,11 +798,8 @@ void lisbon_clkbuf_set_flightmode(bool flightmode_on)
 /* mfd/mt6358-misc.c crystal_exist_status(): RTC spare RTC_32K_LESS */
 bool crystal_exist_status(void)
 {
-	u32 val = 0;
-
-	if (!lp.pwrap || regmap_read(lp.pwrap, MT6359_RTC_SPAR0, &val))
-		return false;
-	return val & RTC_SPAR0_32K_LESS;
+	/* atomic context (FSM event lock): value cached at probe */
+	return lp.xtal_32k_less;
 }
 
 /* ------------------------------------------------------------------------ */
