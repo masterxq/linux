@@ -33,6 +33,7 @@
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mfd/mt6359/registers.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -296,6 +297,8 @@ static void show_ms(struct seq_file *m, const char *name, int stage)
 			   (diag.hs_ns[stage] - diag.hs_ns[0]) / NSEC_PER_MSEC);
 }
 
+static void pmic_md_vosel(u32 *rg, u32 *da, u32 *sram);
+
 static int status_show(struct seq_file *m, void *v)
 {
 	struct ccci_modem *md = ccci_md_get_modem_by_id(MD_SYS1);
@@ -338,15 +341,25 @@ static int status_show(struct seq_file *m, void *v)
 		seq_printf(m, "  last md_boot_stats 0x%08x 0x%08x\n",
 			   lp.boot_stat[0], lp.boot_stat[1]);
 
-	seq_puts(m, "supplies:\n");
-	if (lp.vmodem)
-		seq_printf(m, "  vmodem %d uV enabled %d (lk value %d uV)\n",
-			   regulator_get_voltage(lp.vmodem),
-			   regulator_is_enabled(lp.vmodem), lp.vmodem_uv);
-	if (lp.vsram_md)
-		seq_printf(m, "  vsram_md %d uV enabled %d\n",
-			   regulator_get_voltage(lp.vsram_md),
-			   regulator_is_enabled(lp.vsram_md));
+	seq_puts(m, "supplies (mV, so that the identifier mask leaves them readable):\n");
+	if (lp.vmodem) {
+		int v = regulator_get_voltage(lp.vmodem);
+		u32 rg, da, sram;
+
+		seq_printf(m, "  vmodem %d.%03d mV enabled %d (lk value %d.%03d mV)\n",
+			   v / 1000, abs(v % 1000),
+			   regulator_is_enabled(lp.vmodem), lp.vmodem_uv / 1000,
+			   abs(lp.vmodem_uv % 1000));
+		pmic_md_vosel(&rg, &da, &sram);
+		seq_printf(m, "  selectors: VMODEM RG 0x%02x DA 0x%02x, VSRAM_MD 0x%02x\n",
+			   rg, da, sram);
+	}
+	if (lp.vsram_md) {
+		int v = regulator_get_voltage(lp.vsram_md);
+
+		seq_printf(m, "  vsram_md %d.%03d mV enabled %d\n", v / 1000,
+			   abs(v % 1000), regulator_is_enabled(lp.vsram_md));
+	}
 	seq_puts(m, "clocks (enable count by this driver):\n");
 	for (i = 0; i < LISBON_CLK_NUM; i++)
 		seq_printf(m, "  %-9s %s %d\n", lisbon_clk_names[i],
@@ -745,9 +758,24 @@ int lisbon_md_mtcmos_on(void)
  * switched off by this driver; the vendor does not switch them either
  * (vmd1_pmic_setting_off() is empty).
  */
+/* raw selectors (mainline mt6359/registers.h): VMODEM RG (set) and DA (actual), VSRAM_MD RG */
+static void pmic_md_vosel(u32 *rg, u32 *da, u32 *sram)
+{
+	*rg = rd(lp.pwrap, MT6359_RG_BUCK_VMODEM_VOSEL_ADDR) & MT6359_RG_BUCK_VMODEM_VOSEL_MASK;
+	*da = rd(lp.pwrap, MT6359_DA_VMODEM_VOSEL_ADDR) & MT6359_DA_VMODEM_VOSEL_MASK;
+	*sram = rd(lp.pwrap, MT6359_RG_LDO_VSRAM_MD_VOSEL_ADDR) & MT6359_RG_LDO_VSRAM_MD_VOSEL_MASK;
+}
+
+/*
+ * pmic/mt6359/v1/pmic.c vmd1_pmic_setting_on(): writes the VMODEM selector recorded at boot
+ * (lk value) and VSRAM_MD 0x4F at every MD power on, whatever the MD left there. Through the
+ * regulator API a repeated regulator_set_voltage() with the same range is a no-op, so the
+ * hardware is checked and regulator_sync_voltage() rewrites it when it differs.
+ */
 int lisbon_pmic_md_setting_on(void)
 {
 	int ret = 0, cur;
+	u32 rg, da, sram;
 
 	if (!lp.vmodem || !lp.vsram_md)
 		return -ENODEV;
@@ -764,17 +792,28 @@ int lisbon_pmic_md_setting_on(void)
 		}
 		lp.supplies_enabled = true;
 	}
+	pmic_md_vosel(&rg, &da, &sram);
+	lisbon_diag_event("pmic md before: VMODEM RG 0x%02x DA 0x%02x VSRAM_MD 0x%02x", rg, da, sram);
 	cur = regulator_get_voltage(lp.vmodem);
-	if (lp.vmodem_uv > 0 && cur != lp.vmodem_uv)
+	if (lp.vmodem_uv > 0 && cur != lp.vmodem_uv) {
 		ret = regulator_set_voltage(lp.vmodem, lp.vmodem_uv,
 					    lp.vmodem_uv);
+		if (!ret && regulator_get_voltage(lp.vmodem) != lp.vmodem_uv)
+			ret = regulator_sync_voltage(lp.vmodem);
+	}
 	cur = regulator_get_voltage(lp.vsram_md);
-	if (!ret && cur != VSRAM_MD_UV)
+	if (!ret && cur != VSRAM_MD_UV) {
 		ret = regulator_set_voltage(lp.vsram_md, VSRAM_MD_UV,
 					    VSRAM_MD_UV);
-	lisbon_diag_event("pmic md on: vmodem %d uV vsram_md %d uV (%d)",
-			  regulator_get_voltage(lp.vmodem),
-			  regulator_get_voltage(lp.vsram_md), ret);
+		if (!ret && regulator_get_voltage(lp.vsram_md) != VSRAM_MD_UV)
+			ret = regulator_sync_voltage(lp.vsram_md);
+	}
+	pmic_md_vosel(&rg, &da, &sram);
+	cur = regulator_get_voltage(lp.vmodem);
+	lisbon_diag_event("pmic md on: vmodem %d.%03d mV (lk %d.%03d) vsram_md %d.%03d mV, RG 0x%02x DA 0x%02x VSRAM 0x%02x (%d)",
+			  cur / 1000, abs(cur % 1000), lp.vmodem_uv / 1000, abs(lp.vmodem_uv % 1000),
+			  regulator_get_voltage(lp.vsram_md) / 1000,
+			  abs(regulator_get_voltage(lp.vsram_md) % 1000), rg, da, sram, ret);
 	if (ret)
 		lisbon_diag_set_error("md supplies: set voltage failed %d", ret);
 	return ret;
