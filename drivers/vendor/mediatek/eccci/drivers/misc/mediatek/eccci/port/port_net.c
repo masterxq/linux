@@ -34,6 +34,7 @@
 #endif
 #include "ccmni.h"
 
+#define CCMNI_RX_LIST_MAX	CCMNI_TX_QUEUE
 #define NET_ACK_TXQ_INDEX(p) ((p)->txq_exp_index&0x0F)
 #define GET_CCMNI_IDX(p) ((p)->minor - CCCI_NET_MINOR_BASE)
 
@@ -457,7 +458,14 @@ static void ccmni_queue_recv_skb(struct port_t *port, struct sk_buff *skb)
 	} else {
 		port_ch_dump(port, 1, skb, skb->len);
 		spin_lock_irqsave(&port->port_rx_list.lock, flags);
-			__skb_queue_tail(&port->port_rx_list, skb);
+		/*
+		 * lisbon: the vendor keeps everything for a closed interface;
+		 * keep at most CCMNI_RX_LIST_MAX packets (as many as the
+		 * device tx queue), drop the oldest.
+		 */
+		if (skb_queue_len(&port->port_rx_list) >= CCMNI_RX_LIST_MAX)
+			dev_kfree_skb_any(__skb_dequeue(&port->port_rx_list));
+		__skb_queue_tail(&port->port_rx_list, skb);
 		spin_unlock_irqrestore(&port->port_rx_list.lock, flags);
 	}
 }

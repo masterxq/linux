@@ -3,11 +3,13 @@
 # ECCCI (MediaTek modem driver, 4.14 vendor tree) as one external module for
 # Linux 7.1 on MT6785 (Motorola Moto G60s, lisbon).
 #
-# Only the parts needed for the modem start (handshake HS1/HS2) and the
-# character ports (AT, FS, RPC) are built: CCIF HIF, port proxy, FSM, ccci_util.
-# Not built: CLDMA, DPMAIF/ccmni (data path), UDC, SCP, C2K. The net and
-# UDC port operations are stubs in lisbon/ccci_stubs.c so that the vendor port
-# table stays unchanged. SWTP (transmit power state for the modem) is
+# Built: the modem start (handshake HS1/HS2), the character ports (AT, FS,
+# RPC) and the data path: CCIF and DPMAIF HIF, port proxy, port_net, FSM,
+# ccci_util. The network devices ccmni0..N are lisbon/lisbon_ccmni.c instead
+# of the vendor ccmni driver.
+# Not built: CLDMA, UDC, SCP, C2K, net speed monitor (MT6297). The UDC port
+# operations are stubs in lisbon/ccci_stubs.c so that the vendor port table
+# stays unchanged. SWTP (transmit power state for the modem) is
 # lisbon/lisbon_swtp.c instead of the vendor port/ccci_swtp.c.
 #
 #   make -C <kernel-src> O=<kbuild> M=$PWD modules
@@ -64,16 +66,19 @@ eccci-y += $(E)/fsm/ccci_fsm_ee.o
 eccci-y += $(E)/fsm/ccci_fsm_sys.o
 eccci-y += $(E)/fsm/mdee_dumper_v3.o
 
-# host interface: CCIF only
+# host interface: CCIF (control) and DPMAIF (data)
 eccci-y += $(E)/hif/ccci_hif.o
 eccci-y += $(E)/hif/ccci_hif_ccif.o
 eccci-y += $(E)/hif/ccci_ringbuf.o
+eccci-y += $(E)/hif/ccci_hif_dpmaif.o
+eccci-y += $(E)/hif/dpmaif_drv.o
 
 # ports
 eccci-y += $(E)/port/port_cfg.o
 eccci-y += $(E)/port/port_char.o
 eccci-y += $(E)/port/port_ctlmsg.o
 eccci-y += $(E)/port/port_misc.o
+eccci-y += $(E)/port/port_net.o
 eccci-y += $(E)/port/port_ipc.o
 eccci-y += $(E)/port/port_poller.o
 eccci-y += $(E)/port/port_proxy.o
@@ -88,6 +93,7 @@ eccci-y += $(E)/mt6785/md_sys1_platform.o
 # lisbon: module entry, platform layer (Linux 7.1 resources), stubs, diagnostics
 eccci-y += lisbon/lisbon_main.o
 eccci-y += lisbon/lisbon_plat.o
+eccci-y += lisbon/lisbon_ccmni.o
 eccci-y += lisbon/ccci_stubs.o
 eccci-y += lisbon/lisbon_trace.o
 eccci-y += lisbon/lisbon_swtp.o
