@@ -1514,8 +1514,10 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 }
 
 static const struct dev_pm_ops ccci_modem_pm_ops = {
-	.suspend = ccci_modem_pm_suspend,
+	.suspend = ccci_modem_pm_sleep,
 	.resume = ccci_modem_pm_resume,
+	.suspend_noirq = ccci_modem_pm_suspend_noirq,
+	.resume_noirq = ccci_modem_pm_resume_noirq,
 	.freeze = ccci_modem_pm_suspend,
 	.thaw = ccci_modem_pm_resume,
 	.poweroff = ccci_modem_pm_suspend,
