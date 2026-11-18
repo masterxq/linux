@@ -1165,15 +1165,40 @@ static int dpmaif_alloc_rx_frag(struct dpmaif_bat_request *bat_req,
 	return ret;
 }
 
+/*
+ * lisbon: the buffer id and the data address of a PIT entry come from the
+ * hardware ring the modem fills. Check that the id names a BAT entry and
+ * that the data lies inside that entry's buffer before either is used.
+ */
+static bool dpmaif_pit_bid_ok(const struct dpmaif_bat_request *bat_req,
+	unsigned int bid)
+{
+	if (likely(bid < bat_req->bat_size_cnt &&
+		   bid < DPMAIF_DL_BAT_ENTRY_SIZE))
+		return true;
+	pr_err_ratelimited("ccci: dpmaif: PIT buffer id %u out of range (%u)\n",
+		bid, bat_req->bat_size_cnt);
+	return false;
+}
+
+static bool dpmaif_pit_data_ok(long long offset, unsigned int len,
+	unsigned int buf_len)
+{
+	if (likely(offset >= 0 && offset <= buf_len &&
+		   len <= buf_len - offset))
+		return true;
+	pr_err_ratelimited("ccci: dpmaif: PIT data offset %lld len %u outside the buffer (%u)\n",
+		offset, len, buf_len);
+	return false;
+}
+
 static int dpmaif_set_rx_frag_to_skb(struct dpmaif_rx_queue *rxq,
 	unsigned int skb_idx, struct dpmaifq_normal_pit *pkt_inf_t)
 {
-	struct dpmaif_bat_skb_t *cur_skb_info = ((struct dpmaif_bat_skb_t *)
-		rxq->bat_req.bat_skb_ptr + skb_idx);
-	struct sk_buff *base_skb = cur_skb_info->skb;
-	struct dpmaif_bat_page_t *cur_page_info = ((struct dpmaif_bat_page_t *)
-		rxq->bat_frag.bat_skb_ptr + pkt_inf_t->buffer_id);
-	struct page *page = cur_page_info->page;
+	struct dpmaif_bat_skb_t *cur_skb_info = NULL;
+	struct sk_buff *base_skb = NULL;
+	struct dpmaif_bat_page_t *cur_page_info = NULL;
+	struct page *page = NULL;
 #ifndef REFINE_BAT_OFFSET_REMOVE
 	unsigned long long data_phy_addr, data_base_addr;
 #endif
@@ -1181,6 +1206,28 @@ static int dpmaif_set_rx_frag_to_skb(struct dpmaif_rx_queue *rxq,
 
 	unsigned int data_len;
 	int ret = 0;
+
+	if (!dpmaif_pit_bid_ok(&rxq->bat_req, skb_idx) ||
+	    !dpmaif_pit_bid_ok(&rxq->bat_frag, pkt_inf_t->buffer_id))
+		return DATA_CHECK_FAIL;
+	cur_skb_info = (struct dpmaif_bat_skb_t *)rxq->bat_req.bat_skb_ptr +
+		skb_idx;
+	base_skb = cur_skb_info->skb;
+	cur_page_info = (struct dpmaif_bat_page_t *)rxq->bat_frag.bat_skb_ptr +
+		pkt_inf_t->buffer_id;
+	page = cur_page_info->page;
+	if (!base_skb || !page)
+		return DATA_CHECK_FAIL;
+#ifndef REFINE_BAT_OFFSET_REMOVE
+	data_phy_addr = pkt_inf_t->data_addr_ext;
+	data_phy_addr = (data_phy_addr<<32) + pkt_inf_t->p_data_addr;
+	data_base_addr = (unsigned long long)cur_page_info->data_phy_addr;
+	if (!dpmaif_pit_data_ok((long long)(data_phy_addr - data_base_addr),
+				pkt_inf_t->data_len, cur_page_info->data_len))
+		return DATA_CHECK_FAIL;
+#endif
+	if (skb_shinfo(base_skb)->nr_frags >= MAX_SKB_FRAGS)
+		return DATA_CHECK_FAIL;
 
 	/* rx current frag data unmapping */
 	dma_unmap_page(
@@ -1220,14 +1267,17 @@ static int dpmaif_get_rx_frag(struct dpmaif_rx_queue *rxq,
 	struct dpmaif_bat_request *bat_req = &rxq->bat_frag;
 	int ret = 0;
 	unsigned short bat_rel_rd_bak;
-
 #if defined(_97_REORDER_BAT_PAGE_TABLE_)
-
 	unsigned short bat_rel_rd_cur;
 	unsigned long loop = 0;
 	unsigned long bid_cnt = 0;
 	unsigned long pkt_cnt = 0;
 	unsigned int frg_idx;
+#endif
+
+	if (!dpmaif_pit_bid_ok(bat_req, pkt_inf_t->buffer_id))
+		return DATA_CHECK_FAIL;
+#if defined(_97_REORDER_BAT_PAGE_TABLE_)
 
 	frg_idx = pkt_inf_t->buffer_id;
 	/*1.check btable alloc before or double release*/
@@ -1318,11 +1368,14 @@ static int BAT_cur_bid_check(struct dpmaif_bat_request *bat_req,
 	/* unsigned long loop = 0; */
 	unsigned long bid_cnt = 0;
 	#endif
-	struct sk_buff *skb =
-		((struct dpmaif_bat_skb_t *)bat_req->bat_skb_ptr +
-			skb_idx)->skb;
+	struct sk_buff *skb = NULL;
 	int ret = 0;
 
+	/* lisbon: check the index before the entry is read */
+	if (likely(skb_idx < DPMAIF_DL_BAT_ENTRY_SIZE &&
+		   skb_idx < bat_req->bat_size_cnt))
+		skb = ((struct dpmaif_bat_skb_t *)bat_req->bat_skb_ptr +
+			skb_idx)->skb;
 	if (unlikely((skb == NULL) ||
 		(skb_idx >= DPMAIF_DL_BAT_ENTRY_SIZE))) {
 		/*dump*/
@@ -1465,7 +1518,6 @@ fast_retry:
 				DMA_FROM_DEVICE);
 		if (dma_mapping_error(ccci_md_get_dev_by_id(dpmaif_ctrl->md_id),
 			data_base_addr)) {
-			ccci_free_skb(new_skb);
 			CCCI_ERROR_LOG(dpmaif_ctrl->md_id, TAG,
 				"error dma mapping\n");
 			ret = DMA_MAPPING_ERR;
@@ -1508,14 +1560,28 @@ static int dpmaif_rx_set_data_to_skb(struct dpmaif_rx_queue *rxq,
 	struct dpmaifq_normal_pit *pkt_inf_t)
 {
 	struct sk_buff *new_skb = NULL;
-	struct dpmaif_bat_skb_t *cur_skb_info = ((struct dpmaif_bat_skb_t *)
-		rxq->bat_req.bat_skb_ptr + pkt_inf_t->buffer_id);
+	struct dpmaif_bat_skb_t *cur_skb_info = NULL;
 	#ifndef REFINE_BAT_OFFSET_REMOVE
 	unsigned long long data_phy_addr, data_base_addr;
 	int data_offset = 0;
 	#endif
 	unsigned int data_len;
 	unsigned int *temp_u32 = NULL;
+
+	if (!dpmaif_pit_bid_ok(&rxq->bat_req, pkt_inf_t->buffer_id))
+		return DATA_CHECK_FAIL;
+	cur_skb_info = (struct dpmaif_bat_skb_t *)rxq->bat_req.bat_skb_ptr +
+		pkt_inf_t->buffer_id;
+	if (!cur_skb_info->skb)
+		return DATA_CHECK_FAIL;
+	#ifndef REFINE_BAT_OFFSET_REMOVE
+	data_phy_addr = pkt_inf_t->data_addr_ext;
+	data_phy_addr = (data_phy_addr<<32) + pkt_inf_t->p_data_addr;
+	data_base_addr = (unsigned long long)cur_skb_info->data_phy_addr;
+	if (!dpmaif_pit_data_ok((long long)(data_phy_addr - data_base_addr),
+				pkt_inf_t->data_len, cur_skb_info->data_len))
+		return DATA_CHECK_FAIL;
+	#endif
 
 	/* rx current skb data unmapping */
 	dma_unmap_single(ccci_md_get_dev_by_id(dpmaif_ctrl->md_id),
