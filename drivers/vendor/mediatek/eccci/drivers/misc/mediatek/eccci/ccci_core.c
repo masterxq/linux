@@ -18,6 +18,7 @@
 #include <linux/err.h>
 #include <linux/kdev_t.h>
 #include <linux/slab.h>
+#include <linux/mutex.h>
 #include <linux/kobject.h>
 
 #include "ccci_core.h"
@@ -351,19 +352,76 @@ int aee_dump_ccci_debug_info(int md_id, void **addr, int *size)
 		return -1;
 }
 
-int ccci_register_dev_node(const char *name, int major_id, int minor)
-{
-	int ret = 0;
+/*
+ * lisbon: the vendor driver created every device node from the port
+ * initialisation, while the probe went on to publish the port table and to
+ * set up the host interfaces. udev and systemd act on a node at once: a
+ * starter that opened /dev/ccci_fs or /dev/ccci_rpc in that window got
+ * ENODEV (no port table yet), and one that started the modem could do so
+ * before the host interfaces existed. Collect the nodes until the probe is
+ * complete and create them all from ccci_publish_dev_nodes().
+ */
+struct ccci_pending_node {
+	struct list_head list;
 	dev_t dev_n;
+	const char *name;
+};
+
+static LIST_HEAD(pending_nodes);
+static DEFINE_MUTEX(pending_nodes_lock);
+static bool nodes_published;
+
+static int ccci_create_dev_node(const char *name, dev_t dev_n)
+{
 	struct device *dev;
 
-	dev_n = MKDEV((unsigned int)major_id, (unsigned int)minor);
 	dev = device_create(dev_class, NULL, dev_n, NULL, "%s", name);
+	return IS_ERR(dev) ? PTR_ERR(dev) : 0;
+}
 
-	if (IS_ERR(dev))
-		ret = PTR_ERR(dev);
+int ccci_register_dev_node(const char *name, int major_id, int minor)
+{
+	struct ccci_pending_node *node;
+	dev_t dev_n;
+	int ret = 0;
 
+	dev_n = MKDEV((unsigned int)major_id, (unsigned int)minor);
+	mutex_lock(&pending_nodes_lock);
+	if (nodes_published) {
+		ret = ccci_create_dev_node(name, dev_n);
+		goto out;
+	}
+	node = kzalloc(sizeof(*node), GFP_KERNEL);
+	if (node)
+		node->name = kstrdup(name, GFP_KERNEL);
+	if (!node || !node->name) {
+		kfree(node);
+		ret = -ENOMEM;
+		goto out;
+	}
+	node->dev_n = dev_n;
+	list_add_tail(&node->list, &pending_nodes);
+ out:
+	mutex_unlock(&pending_nodes_lock);
 	return ret;
+}
+
+void ccci_publish_dev_nodes(void)
+{
+	struct ccci_pending_node *node, *tmp;
+	int ret;
+
+	mutex_lock(&pending_nodes_lock);
+	nodes_published = true;
+	list_for_each_entry_safe(node, tmp, &pending_nodes, list) {
+		ret = ccci_create_dev_node(node->name, node->dev_n);
+		if (ret)
+			pr_err("ccci: device node %s: %d\n", node->name, ret);
+		list_del(&node->list);
+		kfree(node->name);
+		kfree(node);
+	}
+	mutex_unlock(&pending_nodes_lock);
 }
 
 
