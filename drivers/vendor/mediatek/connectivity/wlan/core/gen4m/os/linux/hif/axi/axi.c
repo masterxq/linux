@@ -85,6 +85,8 @@ const struct of_device_id mtk_axi_of_ids[] = {
 	{.compatible = "mediatek,mt6785-wifi",},
 	{}
 };
+/* lisbon: module alias, udev loads the driver for the DT node */
+MODULE_DEVICE_TABLE(of, mtk_axi_of_ids);
 #endif
 
 /*******************************************************************************
@@ -112,6 +114,7 @@ static struct platform_driver mtk_axi_driver = {
 		.of_match_table = mtk_axi_of_ids,
 #endif
 		.probe_type = PROBE_FORCE_SYNCHRONOUS,
+		.pm = &connac1_pm_ops,
 	},
 	.id_table = mtk_axi_ids,
 	.probe = NULL,
