@@ -8850,6 +8850,17 @@ void kalWlanUeventDeinit(struct GLUE_INFO *prGlueInfo)
 	prGlueInfo->fgWlanUevent = FALSE;
 }
 
+#if defined(_HIF_AXI)
+/* lisbon: module exit, the misc device outlives the function-off from runtime PM */
+void kalWlanUeventExit(void)
+{
+	if (!kal_wlan_misc_registered)
+		return;
+	misc_deregister(&wlan_object);
+	kal_wlan_misc_registered = false;
+}
+#endif
+
 #if CFG_SUPPORT_DATA_STALL
 u_int8_t kalIndicateDriverEvent(struct ADAPTER *prAdapter,
 				uint32_t event,

@@ -174,6 +174,7 @@ INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 	mutex_lock(&connac1_sysfs_lock);
 	connac1_rpm_stop();
 	connac1_glue_func_off();
+	kalWlanUeventExit();
 	connac1_wlan_cb_valid = false;
 	memset(&connac1_wlan_cb, 0, sizeof(connac1_wlan_cb));
 	mutex_unlock(&connac1_sysfs_lock);

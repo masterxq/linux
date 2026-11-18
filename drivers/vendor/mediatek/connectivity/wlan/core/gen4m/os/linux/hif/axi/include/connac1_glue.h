@@ -16,6 +16,8 @@ struct dev_pm_ops;
 extern u_int8_t g_fgWlanOnOffHoldRtnlLock;
 /* runtime PM of the WLAN platform device: power follows the interfaces */
 extern const struct dev_pm_ops connac1_pm_ops;
+/* gl_kal.c: deregister the uevent misc device at module exit */
+void kalWlanUeventExit(void);
 
 int connac1_glue_probe(struct platform_device *pdev);
 void connac1_glue_remove(struct platform_device *pdev);
