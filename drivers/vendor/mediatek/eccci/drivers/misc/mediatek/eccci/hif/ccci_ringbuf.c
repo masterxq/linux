@@ -94,6 +94,88 @@ do {\
 	} \
 } while (0)
 
+/*
+ * lisbon: the control words of a ring (read, write, length per direction)
+ * live in memory the modem writes as well. Keep the lengths the AP set up
+ * when it created the ring, read every control word once per call and check
+ * it against them, so that a bad word cannot make the copy loops leave the
+ * ring. A ring that fails the check is reported as a parameter error and
+ * left alone.
+ */
+#define RBF_SHADOW_MAX	64
+
+static struct rbf_shadow {
+	const struct ccci_ringbuf *rbf;
+	unsigned int rx_len, tx_len;
+} rbf_shadow[RBF_SHADOW_MAX];
+static DEFINE_SPINLOCK(rbf_shadow_lock);
+
+static void rbf_shadow_set(const struct ccci_ringbuf *rbf,
+	unsigned int rx_len, unsigned int tx_len)
+{
+	unsigned long flags;
+	int i, free_slot = -1;
+
+	spin_lock_irqsave(&rbf_shadow_lock, flags);
+	for (i = 0; i < RBF_SHADOW_MAX; i++) {
+		if (rbf_shadow[i].rbf == rbf) {
+			free_slot = i;
+			break;
+		}
+		if (!rbf_shadow[i].rbf && free_slot < 0)
+			free_slot = i;
+	}
+	if (free_slot >= 0) {
+		WRITE_ONCE(rbf_shadow[free_slot].rx_len, rx_len);
+		WRITE_ONCE(rbf_shadow[free_slot].tx_len, tx_len);
+		smp_wmb(); /* lengths before the pointer that publishes them */
+		WRITE_ONCE(rbf_shadow[free_slot].rbf, rbf);
+	} else {
+		pr_err("ccci: ring buffer table full, ring %p unchecked\n", rbf);
+	}
+	spin_unlock_irqrestore(&rbf_shadow_lock, flags);
+}
+
+/* length the AP created the ring with, 0 when the ring is unknown */
+static unsigned int rbf_shadow_len(const struct ccci_ringbuf *rbf, int tx)
+{
+	int i;
+
+	for (i = 0; i < RBF_SHADOW_MAX; i++) {
+		if (READ_ONCE(rbf_shadow[i].rbf) != rbf)
+			continue;
+		smp_rmb();
+		return tx ? READ_ONCE(rbf_shadow[i].tx_len) :
+			READ_ONCE(rbf_shadow[i].rx_len);
+	}
+	return 0;
+}
+
+/*
+ * One consistent copy of the control words of one direction (tx != 0: the
+ * AP to modem direction). Returns false when the length differs from the
+ * one the ring was created with or a pointer lies outside the ring.
+ */
+static bool rbf_ctl_get(int md_id, const struct ccci_ringbuf *rbf, int tx,
+	unsigned int *read, unsigned int *write, unsigned int *length)
+{
+	const typeof(rbf->rx_control) *ctl = tx ? &rbf->tx_control :
+		&rbf->rx_control;
+	unsigned int want = rbf_shadow_len(rbf, tx);
+
+	*read = READ_ONCE(ctl->read);
+	*write = READ_ONCE(ctl->write);
+	*length = READ_ONCE(ctl->length);
+	if ((want && *length != want) || !*length ||
+	    *read >= *length || *write >= *length) {
+		pr_err_ratelimited("ccci: md%d %s ring %p: bad control words r=%u w=%u len=%u (expected %u)\n",
+			md_id + 1, tx ? "tx" : "rx", rbf, *read, *write,
+			*length, want);
+		return false;
+	}
+	return true;
+}
+
 static void ccci_ringbuf_dump(int md_id, unsigned char *title,
 	unsigned char *buffer, unsigned int read,
 	unsigned int length, int dump_size)
@@ -193,6 +275,7 @@ struct ccci_ringbuf *ccci_create_ringbuf(int md_id, unsigned char *buf,
 	ringbuf->tx_control.length = tx_size;
 	ringbuf->tx_control.read = 0;
 	ringbuf->tx_control.write = 0;
+	rbf_shadow_set(ringbuf, rx_size, tx_size);
 	CCCI_NORMAL_LOG(md_id, TAG, "crb:rbf=0x%p\n", ringbuf);
 	return ringbuf;
 }
@@ -200,6 +283,7 @@ struct ccci_ringbuf *ccci_create_ringbuf(int md_id, unsigned char *buf,
 int ccci_ringbuf_writeable(int md_id, struct ccci_ringbuf *ringbuf,
 	unsigned int write_size)
 {
+	unsigned int r, w, l;
 	int read, write, size, length;
 
 	if (ringbuf == NULL) {
@@ -207,9 +291,11 @@ int ccci_ringbuf_writeable(int md_id, struct ccci_ringbuf *ringbuf,
 			"rbwb param error,ringbuf == NULL\n");
 		return -CCCI_RINGBUF_PARAM_ERR;
 	}
-	read = (unsigned int)(ringbuf->tx_control.read);
-	write = (unsigned int)(ringbuf->tx_control.write);
-	length = (unsigned int)(ringbuf->tx_control.length);
+	if (!rbf_ctl_get(md_id, ringbuf, 1, &r, &w, &l))
+		return -CCCI_RINGBUF_PARAM_ERR;
+	read = r;
+	write = w;
+	length = l;
 	if (write_size > length) {
 		if (length > 0)
 			CCCI_ERROR_LOG(md_id, TAG,
@@ -242,7 +328,7 @@ int ccci_ringbuf_write(int md_id, struct ccci_ringbuf *ringbuf,
 	unsigned char *data, int data_len)
 {
 	int aligned_data_len;
-	unsigned int read, write, length;
+	unsigned int read, write, length, rx_len;
 	unsigned char *tx_buffer = NULL;
 	unsigned char *h_ptr = NULL;
 
@@ -253,10 +339,13 @@ int ccci_ringbuf_write(int md_id, struct ccci_ringbuf *ringbuf,
 		return -CCCI_RINGBUF_PARAM_ERR;
 	if (ccci_ringbuf_writeable(md_id, ringbuf, data_len) <= 0)
 		return -CCCI_RINGBUF_NOT_ENOUGH;
-	read = (unsigned int)(ringbuf->tx_control.read);
-	write = (unsigned int)(ringbuf->tx_control.write);
-	length = (unsigned int)(ringbuf->tx_control.length);
-	tx_buffer = ringbuf->buffer + ringbuf->rx_control.length;
+	if (!rbf_ctl_get(md_id, ringbuf, 1, &read, &write, &length))
+		return -CCCI_RINGBUF_PARAM_ERR;
+	/* the tx area follows the rx area: its offset is the AP's rx length */
+	rx_len = rbf_shadow_len(ringbuf, 0);
+	if (!rx_len)
+		rx_len = READ_ONCE(ringbuf->rx_control.length);
+	tx_buffer = ringbuf->buffer + rx_len;
 	header[1] = data_len;
 	h_ptr = (unsigned char *)header;
 	if (write >= length)
@@ -312,11 +401,10 @@ int ccci_ringbuf_readable(int md_id, struct ccci_ringbuf *ringbuf)
 		CCCI_ERROR_LOG(md_id, TAG, "rbrdb param error,ringbuf==NULL\n");
 		return -CCCI_RINGBUF_PARAM_ERR;
 	}
-	read = (unsigned int)(ringbuf->rx_control.read);
-	write = (unsigned int)(ringbuf->rx_control.write);
-	length = (unsigned int)(ringbuf->rx_control.length);
+	if (!rbf_ctl_get(md_id, ringbuf, 0, &read, &write, &length))
+		return -CCCI_RINGBUF_PARAM_ERR;
 	rx_buffer = ringbuf->buffer;
-	size = write - read;
+	size = (int)write - (int)read;
 	if (size < 0)
 		size += length;
 
@@ -344,6 +432,14 @@ int ccci_ringbuf_readable(int md_id, struct ccci_ringbuf *ringbuf)
 		return -CCCI_RINGBUF_BAD_HEADER;
 	}
 	ccci_pkg_len = header[1];
+	/* lisbon: a packet carries at least a CCCI header and fits the ring */
+	if (ccci_pkg_len < CCCI_HEADER_LEN ||
+	    ccci_pkg_len > length - CCIF_HEADER_LEN - CCIF_FOOTER_LEN) {
+		CCCI_ERROR_LOG(md_id, TAG,
+			"rbrdb: bad packet length %u (ring %u)\n",
+			ccci_pkg_len, length);
+		return -CCCI_RINGBUF_BAD_HEADER;
+	}
 
 	ccif_pkg_len = CCIF_HEADER_LEN + ccci_pkg_len + CCIF_FOOTER_LEN;
 	/* 8 byte align */
@@ -381,11 +477,17 @@ int ccci_ringbuf_read(int md_id, struct ccci_ringbuf *ringbuf,
 {
 	unsigned int read, write, length;
 
-	if (ringbuf == NULL || read_size == 0 || buf == NULL)
+	if (ringbuf == NULL || read_size <= 0 || buf == NULL)
 		return -CCCI_RINGBUF_PARAM_ERR;
-	read = (unsigned int)(ringbuf->rx_control.read);
-	write = (unsigned int)(ringbuf->rx_control.write);
-	length = (unsigned int)(ringbuf->rx_control.length);
+	/* read again: check the words and the size against this copy */
+	if (!rbf_ctl_get(md_id, ringbuf, 0, &read, &write, &length))
+		return -CCCI_RINGBUF_PARAM_ERR;
+	if (read_size > (int)(length - CCIF_HEADER_LEN - CCIF_FOOTER_LEN)) {
+		CCCI_ERROR_LOG(md_id, TAG,
+			"read size err, size = 0x%x length = 0x%x\n",
+			read_size, length);
+		return -CCCI_RINGBUF_PARAM_ERR;
+	}
 	/* skip header */
 	read += CCIF_HEADER_LEN;
 	if (read >= length)
@@ -403,16 +505,18 @@ int ccci_ringbuf_read(int md_id, struct ccci_ringbuf *ringbuf,
 void ccci_ringbuf_move_rpointer(int md_id, struct ccci_ringbuf *ringbuf,
 	int read_size)
 {
-	unsigned int read, length;
+	unsigned int read, write, length;
 
-	if (ringbuf->rx_control.read == 0
-		&& ringbuf->rx_control.write == 0) {
+	if (!rbf_ctl_get(md_id, ringbuf, 0, &read, &write, &length))
+		return;
+	if (read == 0 && write == 0) {
 		CCCI_ERROR_LOG(md_id, TAG,
 			"move_rpointer, rbf=%p has been reset\n", ringbuf);
 		return;
 	}
-	read = (unsigned int)(ringbuf->rx_control.read);
-	length = (unsigned int)(ringbuf->rx_control.length);
+	if (read_size < 0 ||
+	    read_size > (int)(length - CCIF_HEADER_LEN - CCIF_FOOTER_LEN))
+		return;
 	/* Update read pointer */
 	read += read_size + CCIF_HEADER_LEN + CCIF_FOOTER_LEN;
 	/* 8 byte align */
