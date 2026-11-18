@@ -26,7 +26,6 @@
 #include <linux/sched.h>
 #include <linux/wait.h>
 #include <linux/sched/clock.h>	/* local_clock */
-#include <tee_sanity.h>
 
 #include "platform.h"			/* CPU-related information */
 
@@ -219,10 +218,10 @@ static inline bool nq_notifications_flush(void)
 
 static inline void nq_update_time(void)
 {
-	struct timespec tm1, tm2;
+	struct timespec64 tm1, tm2;
 
-	getnstimeofday(&tm1);
-	getrawmonotonic(&tm2);
+	ktime_get_real_ts64(&tm1);
+	ktime_get_raw_ts64(&tm2);
 	mutex_lock(&l_ctx.mcp_time_mutex);
 	l_ctx.time->wall_clock_seconds = tm1.tv_sec;
 	l_ctx.time->wall_clock_nsec    = tm1.tv_nsec;
@@ -288,12 +287,12 @@ static irqreturn_t irq_handler(int intr, void *arg)
 	return IRQ_HANDLED;
 }
 
-cpumask_t tee_set_affinity(void)
+static cpumask_t tee_set_affinity(void)
 {
 	cpumask_t old_affinity;
 	unsigned long affinity = get_tee_affinity();
 
-	old_affinity = current->cpus_allowed;
+	old_affinity = current->cpus_mask;
 	mc_dev_devel("aff = %lx mask = %lx curr_aff = %*pbl (pid = %u)",
 		     affinity,
 		     l_ctx.default_affinity_mask,
@@ -304,9 +303,9 @@ cpumask_t tee_set_affinity(void)
 	return old_affinity;
 }
 
-void tee_restore_affinity(cpumask_t old_affinity)
+static void tee_restore_affinity(cpumask_t old_affinity)
 {
-	cpumask_t current_affinity = current->cpus_allowed;
+	cpumask_t current_affinity = current->cpus_mask;
 
 	(void)current_affinity;
 	mc_dev_devel("aff = %*pbl mask = %lx curr_aff = %*pbl (pid = %u)",
@@ -871,9 +870,6 @@ static s32 tee_schedule(uintptr_t arg, unsigned int *timeout_ms)
 		 */
 		tee_set_affinity();
 
-		/* Set basic utils to boost TEE performance. */
-		mtk_set_task_basic_util(current);
-
 		/* Refresh MCI REE time */
 		nq_update_time();
 
@@ -1369,7 +1365,7 @@ int nq_cpu_off(unsigned int cpu)
 		     tee_affinity,
 		     new_affinity);
 
-	old_affinity = current->cpus_allowed;
+	old_affinity = current->cpus_mask;
 	set_cpus_allowed_ptr(current, to_cpumask(&new_affinity));
 
 	err = fc_cpu_off();
