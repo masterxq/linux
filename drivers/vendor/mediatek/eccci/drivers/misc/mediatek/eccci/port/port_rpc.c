@@ -31,6 +31,7 @@
 #include <linux/of_irq.h>
 /* lisbon: <linux/of_gpio.h> is gone in Linux 7.1 */
 #include <linux/of_address.h>
+#include <linux/unaligned.h>
 #include "ccci_config.h"
 
 #ifdef FEATURE_INFORM_NFC_VSIM_CHANGE
@@ -633,7 +634,8 @@ static void ccci_rpc_work_helper(struct port_t *port, struct rpc_pkt *pkt,
 				goto err1;
 			}
 
-			name = kmalloc(length, GFP_KERNEL);
+			/* lisbon: terminate the name, the modem does not */
+			name = kmalloc(length + 1, GFP_KERNEL);
 			if (name == NULL) {
 				CCCI_ERROR_LOG(md_id, RPC,
 				"Fail alloc Mem for [0x%X]!\n",
@@ -643,6 +645,7 @@ static void ccci_rpc_work_helper(struct port_t *port, struct rpc_pkt *pkt,
 			} else {
 				memcpy(name, (unsigned char *)(pkt[0].buf),
 				length);
+				name[length] = '\0';
 
 				if (p_rpc_buf->op_id ==
 					IPC_RPC_GET_TDD_EINT_NUM_OP) {
@@ -766,7 +769,15 @@ static void ccci_rpc_work_helper(struct port_t *port, struct rpc_pkt *pkt,
 				goto err3;
 			}
 
-			eint_name = kmalloc(name_len, GFP_KERNEL);
+			if (pkt[2].len < sizeof(unsigned int)) {
+				CCCI_ERROR_LOG(md_id, RPC,
+				"invalid parameter for [0x%X]: type_len=%u!\n",
+				p_rpc_buf->op_id, pkt[2].len);
+				tmp_data[0] = FS_PARAM_ERROR;
+				goto err3;
+			}
+			/* lisbon: terminate the name, the modem does not */
+			eint_name = kmalloc(name_len + 1, GFP_KERNEL);
 			if (eint_name == NULL) {
 				CCCI_ERROR_LOG(md_id, RPC,
 				"Fail alloc Mem for [0x%X]!\n",
@@ -776,9 +787,10 @@ static void ccci_rpc_work_helper(struct port_t *port, struct rpc_pkt *pkt,
 			} else {
 				memcpy(eint_name, (unsigned char *)(pkt[0].buf),
 				name_len);
+				eint_name[name_len] = '\0';
 			}
 
-			type = *(unsigned int *)(pkt[2].buf);
+			type = get_unaligned((unsigned int *)(pkt[2].buf));
 			res = (unsigned char *)&(p_rpc_buf->para_num) +
 					4 * sizeof(unsigned int);
 			ret = get_eint_attr(md_id, eint_name, name_len, type,
@@ -1200,28 +1212,65 @@ static void ccci_rpc_work_helper(struct port_t *port, struct rpc_pkt *pkt,
 		p_rpc_buf->para_num);
 }
 
+/*
+ * lisbon: size of the buffer an RPC is answered in. The handlers write the
+ * reply over the request, up to RPC_MAX_BUF_SIZE bytes after the CCCI
+ * header, while the modem sizes the received buffer by its own request.
+ */
+#define RPC_SKB_SIZE	(sizeof(struct ccci_header) + RPC_MAX_BUF_SIZE)
+
+/*
+ * lisbon: copy a received request into a zeroed buffer of RPC_SKB_SIZE
+ * bytes, so that neither the parameter parsing nor the reply written in
+ * place can go beyond the allocation, whatever lengths the modem sent.
+ * The received skb is freed in any case.
+ */
+static struct sk_buff *rpc_take_request(int md_id, struct sk_buff *skb)
+{
+	struct sk_buff *req = NULL;
+
+	if (skb->len < offsetof(struct rpc_buffer, buffer) ||
+	    skb->len > RPC_MAX_BUF_SIZE) {
+		CCCI_ERROR_LOG(md_id, RPC, "invalid RPC buffer size %u\n",
+			       skb->len);
+		goto out;
+	}
+	req = ccci_alloc_skb(RPC_SKB_SIZE, 0, 0);
+	if (!req)
+		goto out;
+	if (skb_tailroom(req) < RPC_SKB_SIZE) {
+		ccci_free_skb(req);
+		req = NULL;
+		goto out;
+	}
+	memset(skb_tail_pointer(req), 0, RPC_SKB_SIZE);
+	skb_put_data(req, skb->data, skb->len);
+ out:
+	ccci_free_skb(skb);
+	return req;
+}
+
 static void rpc_msg_handler(struct port_t *port, struct sk_buff *skb)
 {
 	int md_id = port->md_id;
-	struct rpc_buffer *rpc_buf = (struct rpc_buffer *)skb->data;
+	struct rpc_buffer *rpc_buf = NULL;
 	int i, data_len, AlignLength, ret;
 	struct rpc_pkt pkt[RPC_MAX_ARG_NUM];
-	char *ptr = NULL, *ptr_base = NULL;
+	char *ptr = NULL, *ptr_base = NULL, *end = NULL;
 	/* unsigned int tmp_data[128]; */
 	/* size of tmp_data should be >= any RPC output result */
 	unsigned int *tmp_data =
 		kmalloc(128*sizeof(unsigned int), GFP_ATOMIC);
 
+	skb = rpc_take_request(md_id, skb);
+	if (!skb) {
+		kfree(tmp_data);
+		return;
+	}
+	rpc_buf = (struct rpc_buffer *)skb->data;
 	if (tmp_data == NULL) {
 		CCCI_ERROR_LOG(md_id, RPC,
 			"RPC request buffer fail 128*sizeof(unsigned int)\n");
-		goto err_out;
-	}
-	/* sanity check */
-	if (skb->len > RPC_MAX_BUF_SIZE) {
-		CCCI_ERROR_LOG(md_id, RPC,
-				"invalid RPC buffer size 0x%x/0x%x\n",
-				skb->len, RPC_MAX_BUF_SIZE);
 		goto err_out;
 	}
 	if (rpc_buf->header.reserved < 0 ||
@@ -1233,12 +1282,18 @@ static void rpc_msg_handler(struct port_t *port, struct sk_buff *skb)
 			rpc_buf->header.reserved, rpc_buf->para_num);
 		goto err_out;
 	}
-	/* parse buffer */
+	/* parse buffer: every length field and parameter inside the request */
 	ptr_base = ptr = rpc_buf->buffer;
+	end = (char *)skb->data + skb->len;
 	data_len = sizeof(rpc_buf->op_id) + sizeof(rpc_buf->para_num);
 	for (i = 0; i < rpc_buf->para_num; i++) {
-		pkt[i].len = *((unsigned int *)ptr);
-		if (pkt[i].len >= skb->len) {
+		if (ptr > end || end - ptr < (long)sizeof(pkt[i].len)) {
+			CCCI_ERROR_LOG(md_id, RPC,
+				"RPC parameter %d beyond the request\n", i);
+			goto err_out;
+		}
+		pkt[i].len = get_unaligned((unsigned int *)ptr);
+		if (pkt[i].len > end - ptr - sizeof(pkt[i].len)) {
 			CCCI_ERROR_LOG(md_id, RPC,
 				"invalid packet length in parse %u\n",
 				pkt[i].len);
@@ -1287,8 +1342,9 @@ static void rpc_msg_handler(struct port_t *port, struct sk_buff *skb)
 		AlignLength = ((pkt[i].len + 3) >> 2) << 2;
 		data_len += AlignLength;
 
+		/* parameters may lie inside the same buffer */
 		if (ptr != pkt[i].buf)
-			memcpy(ptr, pkt[i].buf, pkt[i].len);
+			memmove(ptr, pkt[i].buf, pkt[i].len);
 		else
 			CCCI_DEBUG_LOG(md_id, RPC,
 				"same addr, no copy, op_id=0x%x\n",
