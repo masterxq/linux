@@ -164,12 +164,17 @@ static void connac1_glue_func_off(void);
 
 INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 {
+	/* lock order RTNL -> glue as everywhere (gen4m off paths need RTNL, see connac1_func_off_rtnl()) */
+	rtnl_lock();
 	mutex_lock(&connac1_glue_lock);
 	/* module exit: switch the function off while gen4m can still do it */
+	g_fgWlanOnOffHoldRtnlLock = TRUE;
 	connac1_glue_func_off();
+	g_fgWlanOnOffHoldRtnlLock = FALSE;
 	connac1_wlan_cb_valid = false;
 	memset(&connac1_wlan_cb, 0, sizeof(connac1_wlan_cb));
 	mutex_unlock(&connac1_glue_lock);
+	rtnl_unlock();
 	return 0;
 }
 
@@ -455,8 +460,7 @@ static struct notifier_block connac1_netdev_nb = {
 };
 
 /*
- * First function-on without runtime PM and without RTNL held (gen4m registers wlan0 here and
- * takes RTNL itself), then runtime PM takes over and switches off after the delay unless an
+ * First function-on, outside runtime PM (gen4m registers wlan0 here), then runtime PM takes over and switches off after the delay unless an
  * interface came up.
  */
 static int connac1_first_on(struct device *dev)
@@ -465,14 +469,10 @@ static int connac1_first_on(struct device *dev)
 
 	if (connac1_rpm)
 		return 0;
-	ret = connac1_glue_load_nvram(dev);
-	if (ret)
-		return ret;
-	mutex_lock(&connac1_glue_lock);
-	if (!connac1_wifi_is_on)
-		connac1_diag_wifi_on_start();
-	ret = connac1_glue_func_on();
-	mutex_unlock(&connac1_glue_lock);
+	/* with RTNL held like the runtime PM paths (gen4m registers wlan0 with register_netdevice()) */
+	rtnl_lock();
+	ret = connac1_func_on_rtnl(dev);
+	rtnl_unlock();
 	if (ret)
 		return ret;
 	pm_runtime_set_active(dev);
@@ -584,9 +584,9 @@ void connac1_glue_remove(struct platform_device *pdev)
 	}
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	connac1_held = false;
-	mutex_lock(&connac1_glue_lock);
-	connac1_glue_func_off();
-	mutex_unlock(&connac1_glue_lock);
+	rtnl_lock();
+	connac1_func_off_rtnl();
+	rtnl_unlock();
 	connac1_diag_remove();
 	connac1_put(connac1_cs);
 	connac1_cs = NULL;
