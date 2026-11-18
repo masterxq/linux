@@ -117,7 +117,7 @@ void lisbon_diag_feature_answer(const void *rt_feature, const void *data);
 void lisbon_trace_init(struct dentry *dir);
 /* lisbon_swtp.c: SWTP state for the modem (debugfs swtp) */
 void lisbon_swtp_debugfs(struct dentry *dir);
-/* lisbon_wwan.c: AT channel as WWAN port (module parameter wwan_at) */
+/* lisbon_wwan.c: AT channel as WWAN port while the modem is READY */
 struct port_t;
 struct sk_buff;
 bool lisbon_wwan_recv(struct port_t *port, struct sk_buff *skb);
