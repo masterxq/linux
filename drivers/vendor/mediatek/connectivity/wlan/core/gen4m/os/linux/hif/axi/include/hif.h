@@ -160,6 +160,9 @@ struct GL_HIF_INFO {
 #if (CFG_SUPPORT_CONNINFRA == 1)
 	uint32_t u4IrqId_1;
 #endif
+	/* lisbon: u4IrqId requested, and holding a wake reference */
+	u_int8_t fgIrqRequested;
+	u_int8_t fgIrqWake;
 	int32_t u4HifCnt;
 
 	/* Shared memory of all 1st pre-allocated
@@ -468,6 +471,8 @@ void glBusRelease(void *pData);
 int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie);
 
 void glBusFreeIrq(void *pvData, void *pvCookie);
+
+void glBusSetIrqWake(struct GLUE_INFO *prGlueInfo, u_int8_t fgWake);
 
 void glSetPowerState(struct GLUE_INFO *prGlueInfo, uint32_t ePowerMode);
 
