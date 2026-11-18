@@ -502,12 +502,12 @@ int ccci_modem_resume(struct platform_device *dev)
  * the AP. Around the suspend the DPMAIF interrupt mask is saved and the
  * queues are restored if the block lost its state (vendor
  * ccci_modem_syssuspend() and ccci_modem_restore_reg(), done there from
- * syscore ops). With eccci.md_suspend=0 (default) the system suspend is
- * refused while the modem runs; hibernation always refuses it.
+ * syscore ops). This is the default; with eccci.md_suspend=0 the system
+ * suspend is refused while the modem runs. Hibernation always refuses it.
  */
-static bool md_suspend;
+static bool md_suspend = true;
 module_param(md_suspend, bool, 0644);
-MODULE_PARM_DESC(md_suspend, "keep a running modem up across system suspend");
+MODULE_PARM_DESC(md_suspend, "keep a running modem up across system suspend (default: on)");
 
 static bool md_hif_suspended;
 
