@@ -162,19 +162,21 @@ INT32 mtk_wcn_wmt_wlan_reg(P_MTK_WCN_WMT_WLAN_CB_INFO pWmtWlanCbInfo)
 
 static void connac1_glue_func_off(void);
 
+static void connac1_rpm_stop(void);
+
 INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 {
-	/* lock order RTNL -> glue as everywhere (gen4m off paths need RTNL, see connac1_func_off_rtnl()) */
-	rtnl_lock();
-	mutex_lock(&connac1_glue_lock);
-	/* module exit: switch the function off while gen4m can still do it */
-	g_fgWlanOnOffHoldRtnlLock = TRUE;
+	/*
+	 * Module exit (first step of exitWlan()): stop runtime PM, then switch the function off the
+	 * way gen4m does it without a caller holding RTNL (it locks RTNL itself where needed). Nothing
+	 * else switches any more, so neither RTNL nor the glue mutex is held here.
+	 */
+	mutex_lock(&connac1_sysfs_lock);
+	connac1_rpm_stop();
 	connac1_glue_func_off();
-	g_fgWlanOnOffHoldRtnlLock = FALSE;
 	connac1_wlan_cb_valid = false;
 	memset(&connac1_wlan_cb, 0, sizeof(connac1_wlan_cb));
-	mutex_unlock(&connac1_glue_lock);
-	rtnl_unlock();
+	mutex_unlock(&connac1_sysfs_lock);
 	return 0;
 }
 
@@ -469,10 +471,15 @@ static int connac1_first_on(struct device *dev)
 
 	if (connac1_rpm)
 		return 0;
-	/* with RTNL held like the runtime PM paths (gen4m registers wlan0 with register_netdevice()) */
-	rtnl_lock();
-	ret = connac1_func_on_rtnl(dev);
-	rtnl_unlock();
+	/*
+	 * Runtime PM is not enabled yet, nothing else switches: no RTNL and no glue mutex, gen4m
+	 * registers wlan0 and its misc device and takes RTNL itself.
+	 */
+	ret = connac1_glue_load_nvram(dev);
+	if (ret)
+		return ret;
+	connac1_diag_wifi_on_start();
+	ret = connac1_glue_func_on();
 	if (ret)
 		return ret;
 	pm_runtime_set_active(dev);
@@ -571,22 +578,33 @@ int connac1_glue_probe(struct platform_device *pdev)
 	return 0;
 }
 
-void connac1_glue_remove(struct platform_device *pdev)
+/* no switching after this: work, notifier and runtime PM off (sysfs lock held by the caller) */
+static void connac1_rpm_stop(void)
 {
-	device_remove_file(&pdev->dev, &dev_attr_wifi_on);
+	struct device *dev = READ_ONCE(connac1_dev);
+
+	if (!dev)
+		return;
 	cancel_work_sync(&connac1_first_on_work);
 	unregister_netdevice_notifier(&connac1_netdev_nb);
 	WRITE_ONCE(connac1_dev, NULL);
 	if (connac1_rpm) {
-		pm_runtime_disable(&pdev->dev);
-		pm_runtime_set_suspended(&pdev->dev);
+		pm_runtime_disable(dev);
+		pm_runtime_set_suspended(dev);
 		connac1_rpm = false;
 	}
-	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(dev);
 	connac1_held = false;
-	rtnl_lock();
-	connac1_func_off_rtnl();
-	rtnl_unlock();
+}
+
+void connac1_glue_remove(struct platform_device *pdev)
+{
+	device_remove_file(&pdev->dev, &dev_attr_wifi_on);
+	mutex_lock(&connac1_sysfs_lock);
+	connac1_rpm_stop();
+	/* normally off already (mtk_wcn_wmt_wlan_unreg()); same locking as there */
+	connac1_glue_func_off();
+	mutex_unlock(&connac1_sysfs_lock);
 	connac1_diag_remove();
 	connac1_put(connac1_cs);
 	connac1_cs = NULL;

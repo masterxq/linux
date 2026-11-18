@@ -7485,7 +7485,11 @@ void wlanInitFeatureOptionImpl(struct ADAPTER *prAdapter, uint8_t *pucKey)
 		  FEATURE_DEBUG_ONLY);
 	INIT_UINT(prWifiVar->ucApUapsd, "ApUapsd", FEATURE_DISABLED,
 		  FEATURE_TO_CUSTOMER);
-#if (CFG_ENABLE_WIFI_DIRECT && CFG_MTK_ANDROID_WMT)
+/*
+ * lisbon (_HIF_AXI on the CONNAC1 glue): no P2P interface at probe. It is an Android framework
+ * feature, and registering it from runtime PM (RTNL held) would need the wiphy lock as well.
+ */
+#if (CFG_ENABLE_WIFI_DIRECT && CFG_MTK_ANDROID_WMT) && !defined(_HIF_AXI)
 	INIT_UINT(prWifiVar->u4RegP2pIfAtProbe,
 		"RegP2pIfAtProbe", FEATURE_ENABLED, FEATURE_DEBUG_ONLY);
 #else
