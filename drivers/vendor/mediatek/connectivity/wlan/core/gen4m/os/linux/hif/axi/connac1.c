@@ -163,6 +163,7 @@ INT32 mtk_wcn_wmt_wlan_reg(P_MTK_WCN_WMT_WLAN_CB_INFO pWmtWlanCbInfo)
 static void connac1_glue_func_off(void);
 
 static void connac1_rpm_stop(void);
+static void connac1_first_on_cancel(void);
 
 INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 {
@@ -171,6 +172,7 @@ INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 	 * way gen4m does it without a caller holding RTNL (it locks RTNL itself where needed). Nothing
 	 * else switches any more, so neither RTNL nor the glue mutex is held here.
 	 */
+	connac1_first_on_cancel();
 	mutex_lock(&connac1_sysfs_lock);
 	connac1_rpm_stop();
 	connac1_glue_func_off();
@@ -579,14 +581,23 @@ int connac1_glue_probe(struct platform_device *pdev)
 	return 0;
 }
 
-/* no switching after this: work, notifier and runtime PM off (sysfs lock held by the caller) */
+/*
+ * Before the sysfs lock: the first-on work takes that lock itself, so waiting for a running instance
+ * with the lock held would never end. Only probe queues the work, nothing re-queues it afterwards.
+ */
+static void connac1_first_on_cancel(void)
+{
+	if (READ_ONCE(connac1_dev))
+		cancel_work_sync(&connac1_first_on_work);
+}
+
+/* no switching after this: notifier and runtime PM off (sysfs lock held, first-on work cancelled) */
 static void connac1_rpm_stop(void)
 {
 	struct device *dev = READ_ONCE(connac1_dev);
 
 	if (!dev)
 		return;
-	cancel_work_sync(&connac1_first_on_work);
 	unregister_netdevice_notifier(&connac1_netdev_nb);
 	WRITE_ONCE(connac1_dev, NULL);
 	if (connac1_rpm) {
@@ -601,6 +612,7 @@ static void connac1_rpm_stop(void)
 void connac1_glue_remove(struct platform_device *pdev)
 {
 	device_remove_file(&pdev->dev, &dev_attr_wifi_on);
+	connac1_first_on_cancel();
 	mutex_lock(&connac1_sysfs_lock);
 	connac1_rpm_stop();
 	/* normally off already (mtk_wcn_wmt_wlan_unreg()); same locking as there */
