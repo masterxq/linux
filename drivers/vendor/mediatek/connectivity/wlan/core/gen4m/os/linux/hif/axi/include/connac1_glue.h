@@ -6,6 +6,16 @@
 #include <linux/types.h>
 
 struct platform_device;
+struct dev_pm_ops;
+
+/*
+ * gl_init.c: WLAN on/off paths honour g_fgWlanOnOffHoldRtnlLock (the caller holds RTNL) like
+ * with CFG_TESTMODE_FWDL_SUPPORT; connac1.c sets it while it switches from runtime PM.
+ */
+#define CONNAC1_ONOFF_HOLD_RTNL 1
+extern u_int8_t g_fgWlanOnOffHoldRtnlLock;
+/* runtime PM of the WLAN platform device: power follows the interfaces */
+extern const struct dev_pm_ops connac1_pm_ops;
 
 int connac1_glue_probe(struct platform_device *pdev);
 void connac1_glue_remove(struct platform_device *pdev);

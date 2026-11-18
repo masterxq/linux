@@ -21,6 +21,10 @@
  *******************************************************************************
  */
 #include "gl_os.h"
+#if defined(_HIF_AXI)
+/* lisbon: CONNAC1 glue (WLAN on/off with RTNL held from runtime PM) */
+#include "connac1_glue.h"
+#endif
 #include "debug.h"
 #include "wlan_lib.h"
 #include "gl_wext.h"
@@ -4745,7 +4749,7 @@ static int32_t wlanNetRegister(struct wireless_dev *prWdev)
 				wiphy_dev(prWdev->wiphy));
 
 		if (prWdev->netdev->reg_state == NETREG_UNINITIALIZED) {
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 			if (g_fgWlanOnOffHoldRtnlLock)
 				i4Ret = register_netdevice(prWdev->netdev);
 			else
@@ -4813,7 +4817,7 @@ static void wlanNetUnregister(struct wireless_dev *prWdev)
 
 			if (ndev && ndev->reg_state == NETREG_REGISTERED) {
 				wlanClearDevIdx(ndev);
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 				if (g_fgWlanOnOffHoldRtnlLock)
 					unregister_netdevice(ndev);
 				else
@@ -5790,12 +5794,12 @@ void wlanNetDestroy(struct wireless_dev *prWdev)
 				wlanGetAisNetDev(prGlueInfo, u4Idx);
 
 			if (ndev) {
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 				if (!g_fgWlanOnOffHoldRtnlLock)
 #endif
 					rtnl_lock();
 				ndev->wireless_handlers = NULL;
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 				if (!g_fgWlanOnOffHoldRtnlLock)
 #endif
 					rtnl_unlock();
@@ -8057,7 +8061,7 @@ int32_t wlanOnWhenProbeSuccess(struct GLUE_INFO *prGlueInfo,
 			netif_device_attach(gprWdev[i]->netdev);
 	}
 #endif
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 	wlanOnP2pRegistration(prGlueInfo, prAdapter, gprWdev[0],
 		g_fgWlanOnOffHoldRtnlLock);
 #else
@@ -9144,13 +9148,13 @@ static void wlanRemove(void)
 		    gprWdev[i]->netdev->reg_state == NETREG_REGISTERED) {
 			netif_device_detach(gprWdev[i]->netdev);
 			if (i != AIS_DEFAULT_INDEX) {
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 				if (!g_fgWlanOnOffHoldRtnlLock)
 #endif
 					rtnl_lock();
 				mtk_cfg80211_del_iface(gprWdev[i]->wiphy,
 						       gprWdev[i]);
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 				if (!g_fgWlanOnOffHoldRtnlLock)
 #endif
 					rtnl_unlock();
@@ -9292,14 +9296,14 @@ static void wlanRemove(void)
 #if CFG_ENABLE_WIFI_DIRECT
 	if (prGlueInfo->prAdapter->fgIsP2PRegistered) {
 		DBGLOG(INIT, INFO, "p2pNetUnregister...\n");
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 		p2pNetUnregister(prGlueInfo, g_fgWlanOnOffHoldRtnlLock);
 #else
 		p2pNetUnregister(prGlueInfo, FALSE);
 #endif
 		DBGLOG(INIT, INFO, "p2pRemove...\n");
 		/*p2pRemove must before wlanAdapterStop */
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 		p2pRemove(prGlueInfo, g_fgWlanOnOffHoldRtnlLock);
 #else
 		p2pRemove(prGlueInfo, FALSE);
@@ -9310,7 +9314,7 @@ static void wlanRemove(void)
 #if CFG_SUPPORT_NAN
 	if (prGlueInfo->prAdapter->fgIsNANRegistered) {
 		DBGLOG(INIT, INFO, "NANNetUnregister...\n");
-#if (CFG_TESTMODE_FWDL_SUPPORT == 1)
+#if (CFG_TESTMODE_FWDL_SUPPORT == 1) || defined(CONNAC1_ONOFF_HOLD_RTNL)
 		nanNetUnregister(prGlueInfo, g_fgWlanOnOffHoldRtnlLock);
 #else
 		nanNetUnregister(prGlueInfo, FALSE);
