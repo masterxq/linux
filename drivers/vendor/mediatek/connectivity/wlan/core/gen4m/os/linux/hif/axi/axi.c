@@ -719,10 +719,13 @@ int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie)
 				prHifInfo->u4IrqId, ret);
 		goto exit;
 	}
+	prHifInfo->fgIrqRequested = TRUE;
 	en_wake_ret = enable_irq_wake(prHifInfo->u4IrqId);
 	if (en_wake_ret)
 		DBGLOG(INIT, INFO, "enable_irq_wake(%u) ERROR(%d)\n",
 				prHifInfo->u4IrqId, en_wake_ret);
+	else
+		prHifInfo->fgIrqWake = TRUE;
 #if (CFG_SUPPORT_CONNINFRA == 1)
 	ret = request_threaded_irq(prHifInfo->u4IrqId_1,
 		mtk_sw_int_top_handler,
@@ -780,6 +783,13 @@ void glBusFreeIrq(void *pvData, void *pvCookie)
 	pdev = prHifInfo->pdev;
 
 	connac1_diag_set_glue(NULL);
+	/*
+	 * lisbon: give the wake reference back. free_irq() leaves the wake
+	 * depth of the descriptor alone, and the next WLAN on maps the same
+	 * interrupt again, so every off/on cycle would add one more.
+	 */
+	glBusSetIrqWake(prGlueInfo, FALSE);
+	prHifInfo->fgIrqRequested = FALSE;
 	synchronize_irq(prHifInfo->u4IrqId);
 	irq_set_affinity_hint(prHifInfo->u4IrqId, NULL);
 	free_irq(prHifInfo->u4IrqId, prGlueInfo);
@@ -788,6 +798,45 @@ void glBusFreeIrq(void *pvData, void *pvCookie)
 	irq_set_affinity_hint(prHifInfo->u4IrqId_1, NULL);
 	free_irq(prHifInfo->u4IrqId_1, prGlueInfo->prAdapter);
 #endif
+}
+
+/*----------------------------------------------------------------------------*/
+/*!
+ * \brief lisbon: make the WFDMA interrupt a system wakeup source or not.
+ *
+ * Every interrupt of the WLAN subsystem (received frame, firmware event,
+ * TX done) comes through this line, so while it is a wakeup source each of
+ * them ends a system sleep. Idempotent; does nothing while the interrupt is
+ * not requested.
+ *
+ * \param[in] prGlueInfo  glue of the WLAN device
+ * \param[in] fgWake      TRUE: wake the system, FALSE: stay masked in sleep
+ *
+ * \return (none)
+ */
+/*----------------------------------------------------------------------------*/
+void glBusSetIrqWake(struct GLUE_INFO *prGlueInfo, u_int8_t fgWake)
+{
+	struct GL_HIF_INFO *prHifInfo;
+	int ret;
+
+	if (!prGlueInfo)
+		return;
+	prHifInfo = &prGlueInfo->rHifInfo;
+	if (!prHifInfo->fgIrqRequested || !fgWake == !prHifInfo->fgIrqWake)
+		return;
+
+	if (fgWake) {
+		ret = enable_irq_wake(prHifInfo->u4IrqId);
+		if (ret) {
+			DBGLOG(INIT, WARN, "enable_irq_wake(%u) ERROR(%d)\n",
+			       prHifInfo->u4IrqId, ret);
+			return;
+		}
+	} else {
+		disable_irq_wake(prHifInfo->u4IrqId);
+	}
+	prHifInfo->fgIrqWake = fgWake ? TRUE : FALSE;
 }
 
 u_int8_t glIsReadClearReg(uint32_t u4Address)
