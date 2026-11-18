@@ -5,12 +5,15 @@
  * ModemManager finds it: MM only looks at the tty, net, usbmisc and wwan
  * subsystems, the vendor char nodes live in the class ccci_node.
  *
- * The WWAN port exists only on request (module parameter wwan_at=1, written
- * by lisbon-modem once lisbon-mdinit has the modem in READY) and only while
- * the modem is READY; any other modem state removes it again. The channel
- * has one owner at a time: opening the WWAN port takes the usage count of
- * the char port (an open /dev/ttyC0 makes the WWAN open fail with EBUSY and
- * the other way round, as the vendor char open does).
+ * The WWAN port exists while the modem is READY: the driver creates it when
+ * the modem reaches READY and removes it on any other state, like a WWAN
+ * driver whose modem announces its ports after the handshake. Module
+ * parameter wwan_at=0 keeps it away (AT only on /dev/ttyC0), wwan_at=1 (the
+ * default) allows it again. The channel has one owner at a time: opening
+ * the WWAN port takes the usage count of the char port (an open /dev/ttyC0
+ * makes the WWAN open fail with EBUSY and the other way round, as the
+ * vendor char open does), so the user space that starts the modem has to
+ * finish its own AT commands on /dev/ttyC0 before ModemManager is started.
  *
  * Data path: received packets of the channel go to the WWAN port while it is
  * open (payload without the CCCI header, copied into a fresh skb, the CCCI
@@ -47,9 +50,10 @@ static struct {
 	struct port_t *cport;		/* CCCI char port of the AT channel */
 	bool active;			/* WWAN port open, owns the channel */
 	bool wanted;			/* wwan_at=1 */
-	struct work_struct remove_work;
+	struct work_struct sync_work;	/* follows the modem state */
+	bool lock_ready;		/* lisbon_wwan_init() done */
 	unsigned long rx_pkts, rx_drop, tx_pkts;
-} ww;
+} ww = { .wanted = true };
 
 static struct port_t *at_port(void)
 {
@@ -233,19 +237,38 @@ static int ww_create_locked(void)
 	return 0;
 }
 
-static void ww_remove_work(struct work_struct *w)
+/* port present exactly while the modem is READY and the port is wanted */
+static void ww_sync_locked(void)
+{
+	struct port_t *port = ww.cport ? ww.cport : at_port();
+	bool ready = port && ccci_fsm_get_md_state(port->md_id) == READY;
+	int ret;
+
+	if (!ww.wanted) {
+		ww_remove_locked("wwan_at=0");
+		return;
+	}
+	if (!ready) {
+		ww_remove_locked("modem left READY");
+		return;
+	}
+	ret = ww_create_locked();
+	if (ret)
+		lisbon_diag_event("wwan: AT port not created (%d)", ret);
+}
+
+static void ww_sync_work(struct work_struct *w)
 {
 	mutex_lock(&ww.lock);
-	ww_remove_locked("modem left READY");
-	ww.wanted = false;
+	ww_sync_locked();
 	mutex_unlock(&ww.lock);
 }
 
-/* modem state hook (proxy_dispatch_md_status): any state but READY removes the port */
+/* modem state hook (proxy_dispatch_md_status), may run in atomic context */
 void lisbon_wwan_md_state(unsigned int state)
 {
-	if (state != READY && READ_ONCE(ww.wport))
-		schedule_work(&ww.remove_work);
+	if (state == READY || READ_ONCE(ww.wport))
+		schedule_work(&ww.sync_work);
 }
 
 static int wwan_at_set(const char *val, const struct kernel_param *kp)
@@ -256,21 +279,21 @@ static int wwan_at_set(const char *val, const struct kernel_param *kp)
 	ret = kstrtobool(val, &on);
 	if (ret)
 		return ret;
-	mutex_lock(&ww.lock);
-	if (on) {
-		ret = ww_create_locked();
-		ww.wanted = !ret;
-	} else {
-		ww_remove_locked("wwan_at=0");
-		ww.wanted = false;
+	/* before lisbon_wwan_init() (parameter on the command line): only note it */
+	if (!ww.lock_ready) {
+		ww.wanted = on;
+		return 0;
 	}
+	mutex_lock(&ww.lock);
+	ww.wanted = on;
+	ww_sync_locked();
 	mutex_unlock(&ww.lock);
-	return ret;
+	return 0;
 }
 
 static int wwan_at_get(char *buf, const struct kernel_param *kp)
 {
-	return sysfs_emit(buf, "%d\n", READ_ONCE(ww.wport) ? 1 : 0);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(ww.wanted) ? 1 : 0);
 }
 
 static const struct kernel_param_ops wwan_at_ops = {
@@ -278,13 +301,14 @@ static const struct kernel_param_ops wwan_at_ops = {
 	.get = wwan_at_get,
 };
 module_param_cb(wwan_at, &wwan_at_ops, NULL, 0644);
-MODULE_PARM_DESC(wwan_at, "AT channel as WWAN port /dev/wwanNat0 (1 = create while the modem is READY)");
+MODULE_PARM_DESC(wwan_at, "AT channel as WWAN port /dev/wwanNat0 while the modem is READY (default 1; 0 = /dev/ttyC0 only)");
 
 void lisbon_wwan_init(void)
 {
 	mutex_init(&ww.lock);
 	spin_lock_init(&ww.rx_lock);
-	INIT_WORK(&ww.remove_work, ww_remove_work);
+	INIT_WORK(&ww.sync_work, ww_sync_work);
+	ww.lock_ready = true;
 }
 
 void lisbon_wwan_show(struct seq_file *m)
