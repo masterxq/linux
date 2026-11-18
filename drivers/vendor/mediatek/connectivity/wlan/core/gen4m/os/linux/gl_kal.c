@@ -8777,12 +8777,27 @@ end:
 	cnmMemFree(prAdapter, prMsgHdr);
 }
 
+#if defined(_HIF_AXI)
+/*
+ * lisbon: the misc device stays registered from the first function-on to module exit. Runtime PM
+ * switches the function with RTNL held, and misc_register()/misc_deregister() under RTNL close a
+ * lock cycle with /dev/rfkill (misc_mtx -> rfkill_global_mutex -> rtnl_mutex).
+ */
+static bool kal_wlan_misc_registered;
+#endif
+
 void kalWlanUeventInit(struct GLUE_INFO *prGlueInfo)
 {
 	int ret = 0;
 
 	if (!prGlueInfo || prGlueInfo->fgWlanUevent)
 		return;
+#if defined(_HIF_AXI)
+	if (kal_wlan_misc_registered) {
+		prGlueInfo->fgWlanUevent = TRUE;
+		return;
+	}
+#endif
 
 	/* dev init */
 #ifdef CFG_COMBO_SLT_GOLDEN
@@ -8807,6 +8822,9 @@ void kalWlanUeventInit(struct GLUE_INFO *prGlueInfo)
 	}
 
 	prGlueInfo->fgWlanUevent = TRUE;
+#if defined(_HIF_AXI)
+	kal_wlan_misc_registered = true;
+#endif
 
 	DBGLOG(INIT, TRACE, "Uevent init success, flag:%u\n",
 		prGlueInfo->fgWlanUevent);
@@ -8820,6 +8838,14 @@ void kalWlanUeventDeinit(struct GLUE_INFO *prGlueInfo)
 	DBGLOG(INIT, TRACE, "Uevent deinit, flag:%u\n",
 		prGlueInfo->fgWlanUevent);
 
+#if defined(_HIF_AXI)
+	/* function off from runtime PM (RTNL held): keep the device */
+	if (g_fgWlanOnOffHoldRtnlLock) {
+		prGlueInfo->fgWlanUevent = FALSE;
+		return;
+	}
+	kal_wlan_misc_registered = false;
+#endif
 	misc_deregister(&wlan_object);
 	prGlueInfo->fgWlanUevent = FALSE;
 }
