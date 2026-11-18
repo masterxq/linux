@@ -4640,8 +4640,9 @@ int ccci_dpmaif_hif_init(unsigned char hif_id, unsigned char md_id)
 
 	/* set debug related */
 #if DPMAIF_TRAFFIC_MONITOR_INTERVAL
+	/* lisbon: debug statistics only, need not wake an idle CPU */
 	timer_setup(&hif_ctrl->traffic_monitor, dpmaif_traffic_monitor_func,
-		0);
+		TIMER_DEFERRABLE);
 #endif
 	ccci_hif[hif_id] = (void *)hif_ctrl;
 #ifdef MT6297

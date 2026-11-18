@@ -1644,7 +1644,9 @@ int ccci_ccif_hif_init(unsigned char hif_id, unsigned char md_id)
 	}
 
 	INIT_WORK(&md_ctrl->ccif_sram_work, md_ccif_sram_rx_work);
-	timer_setup(&md_ctrl->traffic_monitor, md_ccif_traffic_monitor_func, 0);
+	/* lisbon: debug statistics only, need not wake an idle CPU */
+	timer_setup(&md_ctrl->traffic_monitor, md_ccif_traffic_monitor_func,
+		    TIMER_DEFERRABLE);
 	md_ctrl->heart_beat_counter = 0;
 	INIT_WORK(&md_ctrl->traffic_info.traffic_work_struct,
 		md_ccif_traffic_work_func);
