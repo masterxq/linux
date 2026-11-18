@@ -6275,6 +6275,59 @@ int32_t mtk_cfg80211_process_str_cmd(struct wiphy *wiphy,
 	return -EOPNOTSUPP;
 }
 
+#if defined(_HIF_AXI)
+/*
+ * lisbon: wakeup behaviour of WLAN in system sleep.
+ *
+ * All WLAN interrupts (received frames, firmware events, TX done) come
+ * through the one WFDMA line, and the vendor driver keeps it a wakeup source
+ * all the time. On Android that is fine: the framework puts the firmware into
+ * suspend mode when the screen goes off ("SETSUSPENDMODE 1", see
+ * priv_driver_set_suspend_mode()): wlanSetSuspendMode() hands the IP
+ * addresses to the firmware for ARP/NS offload, drops the all-multicast
+ * filter and tells the firmware about the suspend. Nothing does that under
+ * Linux, so the line woke the system for whatever the firmware passed on.
+ *
+ * Follow the cfg80211 rules instead:
+ * - Without WoWLAN cfg80211 has disconnected every interface before this
+ *   callback, and nothing WLAN does in sleep is worth a wakeup: the line is
+ *   no wakeup source until resume.
+ * - With WoWLAN and a connection, the connection stays. Put the firmware into
+ *   suspend mode like the Android framework does, and let the line wake the
+ *   system for what the firmware still passes on (frames for this station,
+ *   a disconnection).
+ */
+static u_int8_t fgSleepSuspendMode;
+
+static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
+				 struct cfg80211_wowlan *wow)
+{
+	u_int8_t fgWake = wow &&
+		aisGetConnectedBssInfo(prGlueInfo->prAdapter) != NULL;
+
+	if (fgWake && !prGlueInfo->fgIsInSuspendMode) {
+		DBGLOG(REQ, INFO, "WoWLAN: firmware suspend mode for sleep\n");
+		/* the packet filter reads the glue flag, set it first */
+		prGlueInfo->fgIsInSuspendMode = TRUE;
+		wlanSetSuspendMode(prGlueInfo, TRUE);
+		fgSleepSuspendMode = TRUE;
+	}
+	DBGLOG(REQ, INFO, "WLAN interrupt %s in sleep (WoWLAN %s)\n",
+	       fgWake ? "wakes" : "does not wake", wow ? "set" : "off");
+	glBusSetIrqWake(prGlueInfo, fgWake);
+}
+
+static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
+{
+	glBusSetIrqWake(prGlueInfo, TRUE);
+	if (fgSleepSuspendMode) {
+		fgSleepSuspendMode = FALSE;
+		prGlueInfo->fgIsInSuspendMode = FALSE;
+		wlanSetSuspendMode(prGlueInfo, FALSE);
+	}
+}
+#endif
+
 int mtk_cfg80211_suspend(struct wiphy *wiphy,
 			 struct cfg80211_wowlan *wow)
 {
@@ -6326,6 +6379,9 @@ int mtk_cfg80211_suspend(struct wiphy *wiphy,
 			 */
 		}
 #endif
+#if defined(_HIF_AXI)
+		mtkCfg80211SleepWake(prGlueInfo, wow);
+#endif
 
 		set_bit(SUSPEND_FLAG_FOR_WAKEUP_REASON,
 			&prGlueInfo->prAdapter->ulSuspendFlag);
@@ -6374,6 +6430,10 @@ int mtk_cfg80211_resume(struct wiphy *wiphy)
 
 	clear_bit(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
 		  &prAdapter->ulSuspendFlag);
+
+#if defined(_HIF_AXI)
+	mtkCfg80211SleepWakeEnd(prGlueInfo);
+#endif
 
 	rStatus = kalIoctl(prGlueInfo, wlanoidIndicateBssInfo,
 			(void *) NULL, 0, &u4InfoLen);
