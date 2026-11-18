@@ -613,6 +613,8 @@ enum md_bc_event {
 /* ========================================================================= */
 void ccci_sysfs_add_md(int md_id, void *kobj);
 int ccci_register_dev_node(const char *name, int major_id, int minor);
+/* lisbon: create the nodes collected during the probe */
+void ccci_publish_dev_nodes(void);
 
 #ifdef CONFIG_MEDIATEK_MT6577_AUXADC
 int ccci_get_adc_num(void);
