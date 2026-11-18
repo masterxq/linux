@@ -254,10 +254,10 @@ int halInitResvMem(struct platform_device *pdev,
 	struct device_node *node = NULL;
 	unsigned int RsvMemSize = 0;
 
+	/* lisbon: borrowed reference (no of_node_get), so no of_node_put below */
 	node = pdev->dev.of_node;
 	if (!node) {
 		DBGLOG(INIT, ERROR, "WIFI-OF: get wifi device node fail\n");
-		of_node_put(node);
 		return false;
 	}
 
@@ -275,8 +275,6 @@ int halInitResvMem(struct platform_device *pdev,
 				u4RsvMemIdx, gWifiRsvMemSize[u4RsvMemIdx]);
 		}
 	}
-
-	of_node_put(node);
 
 	return ret;
 #else
