@@ -117,6 +117,21 @@ static void wsm_free(struct tee_session *session, struct tee_wsm *wsm)
 	wsm->in_use = false;
 }
 
+static struct file *mobicore_task_exe_file(struct task_struct *task)
+{
+	struct mm_struct *mm = get_task_mm(task);
+	struct file *file;
+
+	if (!mm)
+		return NULL;
+
+	rcu_read_lock();
+	file = get_file_rcu(&mm->exe_file);
+	rcu_read_unlock();
+	mmput(mm);
+	return file;
+}
+
 static int hash_path_and_data(struct task_struct *task, u8 *hash,
 			      const void *data, unsigned int data_len)
 {
@@ -133,7 +148,7 @@ static int hash_path_and_data(struct task_struct *task, u8 *hash,
 	if (!buf)
 		return -ENOMEM;
 
-	exe_file = get_task_exe_file(task);
+	exe_file = mobicore_task_exe_file(task);
 	if (!exe_file) {
 		ret = -ENOENT;
 		goto end;

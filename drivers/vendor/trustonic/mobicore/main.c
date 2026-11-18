@@ -61,7 +61,6 @@ struct mc_device_ctx g_ctx = {
 
 static struct {
 	/* Device tree compatibility */
-	bool use_platform_driver;
 	/* TEE start return code mutex */
 	struct mutex start_mutex;
 	/* TEE start return code */
@@ -92,7 +91,7 @@ static int mobicore_start(void);
 static void mobicore_stop(void);
 
 static bool mobicore_ready;
-bool is_mobicore_ready(void)
+static bool is_mobicore_ready(void)
 {
 	return mobicore_ready;
 }
@@ -513,7 +512,7 @@ static inline int device_common_init(void)
 		return ret;
 	}
 
-	main_ctx.class = class_create(THIS_MODULE, "trustonic_tee");
+	main_ctx.class = class_create("trustonic_tee");
 	if (IS_ERR(main_ctx.class)) {
 		ret = PTR_ERR(main_ctx.class);
 		mc_dev_err(ret, "class_create failed");
@@ -692,17 +691,20 @@ static const struct of_device_id of_match_table[] = {
 };
 
 static struct platform_driver mc_plat_driver = {
-	.probe = mobicore_probe,
 	.driver = {
 		.name = "mcd",
 		.owner = THIS_MODULE,
 		.of_match_table = of_match_table,
+		.suppress_bind_attrs = true,
 	}
 };
 
 static int __init mobicore_init(void)
 {
 	int ret;
+
+	if (!of_machine_is_compatible("motorola,lisbon"))
+		return -ENODEV;
 
 	dev_set_name(g_ctx.mcd, "TEE");
 	/*
@@ -722,32 +724,11 @@ static int __init mobicore_init(void)
 		return ret;
 	}
 
-	main_ctx.use_platform_driver =
-		of_find_compatible_node(NULL, NULL, MC_DEVICE_PROPNAME);
-	if (main_ctx.use_platform_driver)
-		return platform_driver_register(&mc_plat_driver);
-
-	return mobicore_probe_not_of();
-}
-
-static void __exit mobicore_exit(void)
-{
-	if (main_ctx.use_platform_driver)
-		platform_driver_unregister(&mc_plat_driver);
-
-	if (protocol_is_be())
-		device_admin_exit();
-
-	device_common_exit();
-	protocol_exit();
-	iwp_exit();
-	mcp_exit();
-	nq_exit();
-	debugfs_remove_recursive(g_ctx.debug_dir);
+	/* Keep the shared secure-world buffers alive until reboot. */
+	return platform_driver_probe(&mc_plat_driver, mobicore_probe);
 }
 
 module_init(mobicore_init);
-module_exit(mobicore_exit);
 
 MODULE_AUTHOR("Trustonic Limited");
 MODULE_LICENSE("GPL v2");

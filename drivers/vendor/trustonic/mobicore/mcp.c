@@ -242,15 +242,9 @@ end:
 		nq_session_state_update(&session->nq_session, NQ_NOTIF_DEAD);
 
 	mutex_unlock(&session->notif_wait_lock);
-	if (ret) {
-#ifdef CONFIG_FREEZER
-		if (ret == -ERESTARTSYS && system_freezing_cnt.counter == 1)
-			mc_dev_devel("freezing session %x", session->sid);
-		else
-#endif
-			mc_dev_devel("session %x ec %d ret %d",
-				     session->sid, session->exit_code, ret);
-	}
+	if (ret)
+		mc_dev_devel("session %x ec %d ret %d",
+			     session->sid, session->exit_code, ret);
 
 	return ret;
 }
