@@ -689,6 +689,7 @@ static const struct of_device_id of_match_table[] = {
 	{ .compatible = MC_DEVICE_PROPNAME },
 	{ }
 };
+MODULE_DEVICE_TABLE(of, of_match_table);
 
 static struct platform_driver mc_plat_driver = {
 	.driver = {
