@@ -171,7 +171,7 @@ static int cbuf_map(struct vm_area_struct *vmarea, uintptr_t addr, u32 len,
 		return ret;
 	}
 
-	vmarea->vm_flags |= VM_IO;
+	vm_flags_set(vmarea, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
 	ret = remap_pfn_range(vmarea, vmarea->vm_start,
 			      page_to_pfn(virt_to_page(addr)),
 			      vmarea->vm_end - vmarea->vm_start,
@@ -408,7 +408,7 @@ struct tee_client *client_create(bool is_from_kernel, const char *vm_id)
 	mutex_init(&client->cwsm_release_lock);
 	INIT_LIST_HEAD(&client->cwsms);
 	INIT_LIST_HEAD(&client->operations);
-	strlcpy(client->vm_id, vm_id, sizeof(client->vm_id));
+	strscpy(client->vm_id, vm_id, sizeof(client->vm_id));
 	/* Add client to list of clients */
 	mutex_lock(&client_ctx.clients_lock);
 	list_add_tail(&client->list, &client_ctx.clients);
@@ -1155,7 +1155,7 @@ int client_cbuf_create(struct tee_client *client, u32 len, uintptr_t *addr,
 	}
 
 	order = get_order(len);
-	if (order > MAX_ORDER) {
+	if (order > MAX_PAGE_ORDER) {
 		ret = -ENOMEM;
 		mc_dev_err(ret, "Buffer size too large");
 		return ret;

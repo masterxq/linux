@@ -24,7 +24,7 @@
 #include <linux/device.h>
 #include <linux/version.h>
 #include <linux/dma-buf.h>
-#ifdef CONFIG_DMA_SHARED_BUFFER
+#ifdef CONFIG_LISBON_LEGACY_ION
 #include "../../drivers/staging/android/ion/ion_priv.h"
 #endif
 
@@ -72,8 +72,8 @@ static inline long gup_local(struct mm_struct *mm, uintptr_t start,
 	if (write)
 		gup_flags |= FOLL_WRITE;
 
-	return get_user_pages_remote(NULL, mm, start, nr_pages, gup_flags,
-				    pages, NULL, NULL);
+	return get_user_pages_remote(mm, start, nr_pages, gup_flags,
+				    pages, NULL);
 }
 
 static inline long gup_local_repeat(struct mm_struct *mm, uintptr_t start,
@@ -143,7 +143,7 @@ static void tee_mmu_delete(struct tee_mmu *mmu)
 {
 	unsigned long chunk, nr_pages_left = mmu->nr_pages;
 
-#ifdef CONFIG_DMA_SHARED_BUFFER
+#ifdef CONFIG_LISBON_LEGACY_ION
 	if (mmu->dma_buf) {
 		dma_buf_unmap_attachment(mmu->attach, mmu->sgt,
 					 DMA_BIDIRECTIONAL);
@@ -278,7 +278,7 @@ end:
 
 static bool mmu_get_dma_buffer(struct tee_mmu *mmu, int va)
 {
-#ifdef CONFIG_DMA_SHARED_BUFFER
+#ifdef CONFIG_LISBON_LEGACY_ION
 	struct dma_buf *buf;
 
 	buf = dma_buf_get(va);
@@ -326,7 +326,7 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 	bool		writeable = buf->flags & MC_IO_MAP_OUTPUT;
 	int		ret = 0;
 
-#ifndef CONFIG_DMA_SHARED_BUFFER
+#ifndef CONFIG_LISBON_LEGACY_ION
 	if (buf->flags & MMU_ION_BUF) {
 		mc_dev_err(-EINVAL, "ION buffers not supported by kernel");
 		return ERR_PTR(-EINVAL);
@@ -425,7 +425,7 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 			long gup_ret;
 
 			/* Buffer was allocated in user space */
-			down_read(&mm->mmap_sem);
+			mmap_read_lock(mm);
 			/*
 			 * Always try to map read/write from a Linux PoV, so
 			 * Linux creates (page faults) the underlying pages if
@@ -443,7 +443,7 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 							   (uintptr_t)reader,
 							   nr_pages, 0, pages);
 			}
-			up_read(&mm->mmap_sem);
+			mmap_read_unlock(mm);
 			if (gup_ret < 0) {
 				ret = gup_ret;
 				mc_dev_err(ret, "failed to get user pages @%p",
@@ -455,7 +455,7 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 			if (gup_ret != nr_pages) {
 				mc_dev_err((int)gup_ret,
 					   "failed to get user pages");
-				release_pages(pages, gup_ret, 0);
+				release_pages(pages, gup_ret);
 				ret = -EINVAL;
 				goto end;
 			}
@@ -619,7 +619,7 @@ void tee_mmu_buffer(struct tee_mmu *mmu, struct mcp_buffer_map *map)
 	map->nr_pages = mmu->nr_pages;
 	map->flags = mmu->flags;
 	map->type = WSM_L1;
-#ifdef CONFIG_DMA_SHARED_BUFFER
+#ifdef CONFIG_LISBON_LEGACY_ION
 	if (mmu->dma_buf) {
 		/* ION */
 		if (!(((struct ion_buffer *)mmu->dma_buf->priv)->flags
