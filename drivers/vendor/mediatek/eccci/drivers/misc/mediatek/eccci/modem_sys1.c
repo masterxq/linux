@@ -1509,6 +1509,8 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 	md_cd_sysfs_init(md);
 	/* hook up to device */
 	plat_dev->dev.platform_data = md;
+	/* lisbon: only now may user space open the ports */
+	ccci_publish_dev_nodes();
 
 	return 0;
 }
