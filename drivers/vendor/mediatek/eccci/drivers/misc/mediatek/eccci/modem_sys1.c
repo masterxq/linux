@@ -1534,6 +1534,7 @@ static const struct of_device_id ccci_modem_of_ids[] = {
 	{.compatible = "mediatek,mt6785-ccci",},
 	{}
 };
+MODULE_DEVICE_TABLE(of, ccci_modem_of_ids);
 
 static struct platform_driver ccci_modem_driver = {
 
