@@ -11,8 +11,8 @@
  * parameter wwan_at=0 keeps it away (AT only on /dev/ttyC0), wwan_at=1 (the
  * default) allows it again. The channel has one owner at a time: opening
  * the WWAN port takes the usage count of the char port (an open /dev/ttyC0
- * makes the WWAN open fail with EBUSY and the other way round, as the
- * vendor char open does), so the user space that starts the modem has to
+ * or /dev/ttyCCCI0 of lisbon_tty.c makes the WWAN open fail with EBUSY and
+ * the other way round, as the vendor char open does), so the user space that starts the modem has to
  * finish its own AT commands on /dev/ttyC0 before ModemManager is started.
  *
  * Data path: received packets of the channel go to the WWAN port while it is
