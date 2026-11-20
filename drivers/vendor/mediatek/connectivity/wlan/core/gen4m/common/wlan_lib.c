@@ -7485,11 +7485,7 @@ void wlanInitFeatureOptionImpl(struct ADAPTER *prAdapter, uint8_t *pucKey)
 		  FEATURE_DEBUG_ONLY);
 	INIT_UINT(prWifiVar->ucApUapsd, "ApUapsd", FEATURE_DISABLED,
 		  FEATURE_TO_CUSTOMER);
-/*
- * lisbon (_HIF_AXI on the CONNAC1 glue): no P2P interface at probe. It is an Android framework
- * feature, and registering it from runtime PM (RTNL held) would need the wiphy lock as well.
- */
-#if (CFG_ENABLE_WIFI_DIRECT && CFG_MTK_ANDROID_WMT) && !defined(_HIF_AXI)
+#if (CFG_ENABLE_WIFI_DIRECT && CFG_MTK_ANDROID_WMT)
 	INIT_UINT(prWifiVar->u4RegP2pIfAtProbe,
 		"RegP2pIfAtProbe", FEATURE_ENABLED, FEATURE_DEBUG_ONLY);
 #else
@@ -7497,8 +7493,19 @@ void wlanInitFeatureOptionImpl(struct ADAPTER *prAdapter, uint8_t *pucKey)
 		"RegP2pIfAtProbe", FEATURE_DISABLED, FEATURE_DEBUG_ONLY);
 #endif
 
+#if defined(_HIF_AXI)
+	/*
+	 * lisbon (CONNAC1 glue): nothing switches the P2P mode later (no
+	 * /dev/wmtWifi), so every function-on registers the soft AP role:
+	 * ap0 for an access point next to wlan0, and the role resources that
+	 * wlan0 needs to change to AP mode (NetworkManager hotspot).
+	 */
+	INIT_UINT(prWifiVar->ucRegP2pMode,
+		"RegP2pMode", RUNNING_AP_MODE, FEATURE_TO_CUSTOMER);
+#else
 	INIT_UINT(prWifiVar->ucRegP2pMode,
 		"RegP2pMode", DEFAULT_RUNNING_P2P_MODE, FEATURE_TO_CUSTOMER);
+#endif
 	INIT_UINT(prWifiVar->ucP2pShareMacAddr,
 		"P2pShareMacAddr", FEATURE_DISABLED, FEATURE_DEBUG_ONLY);
 
