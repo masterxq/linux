@@ -6715,8 +6715,13 @@ int mtk_init_ap_role(struct GLUE_INFO *prGlueInfo,
 
 	/* reference from the glRegisterP2P() */
 	gprP2pRoleWdev[u4Idx] = ndev->ieee80211_ptr;
+	/*
+	 * lisbon: the sixth argument is the skip-role mode (SKIP_ROLE_NONE 0,
+	 * SKIP_ROLE_ALL 1); TRUE skipped the role, so start_ap on wlan0 found
+	 * no role ("can NOT find role by dev(wlan0)") and every AP start failed.
+	 */
 	if (glSetupP2P(prGlueInfo, gprP2pRoleWdev[u4Idx], ndev,
-		u4Idx, TRUE, TRUE, rMacAddr)) {
+		u4Idx, TRUE, FALSE, rMacAddr)) {
 		DBGLOG(INIT, ERROR, "glSetupP2P failed\n");
 		gprP2pRoleWdev[u4Idx] = NULL;
 		return -EFAULT;
