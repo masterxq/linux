@@ -183,6 +183,9 @@ static int port_char_recv_skb(struct port_t *port, struct sk_buff *skb)
 	/* lisbon: the AT channel may be owned by the WWAN port (lisbon_wwan.c) */
 	if (lisbon_wwan_recv(port, skb))
 		return 0;
+	/* lisbon: or by the AT tty (lisbon_tty.c) */
+	if (lisbon_tty_recv(port, skb))
+		return 0;
 	if (!atomic_read(&port->usage_cnt) &&
 		(port->rx_ch != CCCI_UART2_RX &&
 		port->rx_ch != CCCI_C2K_AT &&
