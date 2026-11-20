@@ -38,6 +38,10 @@
 #include "gl_vendor.h"
 #include "gl_cfg80211.h"
 #include "mddp.h"
+#if defined(_HIF_AXI)
+/* lisbon: CONNAC1 glue (WLAN on/off with RTNL held from runtime PM) */
+#include "connac1_glue.h"
+#endif
 /******************************************************************************
  *                              C O N S T A N T S
  ******************************************************************************
@@ -203,6 +207,35 @@ mtk_iface_combinations_sta[] = {
 	},
 };
 
+#if defined(_HIF_AXI)
+/*
+ * lisbon (CONNAC1, one radio, MCC): two interfaces at most, one of them may
+ * be the soft AP (ap0, or wlan0 in AP mode) or a P2P group; as the
+ * vendor's own concurrency matrix (sta+sta, sta+ap, sta+p2p, one ap).
+ */
+static const struct ieee80211_iface_limit mtk_lisbon_limits[] = {
+	{
+		.max = 2,
+		.types = BIT(NL80211_IFTYPE_STATION),
+	},
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_AP)
+				| BIT(NL80211_IFTYPE_P2P_GO)
+				| BIT(NL80211_IFTYPE_P2P_CLIENT),
+	},
+};
+
+static const struct ieee80211_iface_combination
+mtk_iface_combinations_p2p[] = {
+	{
+		.num_different_channels = 2,
+		.max_interfaces = 2,
+		.limits = mtk_lisbon_limits,
+		.n_limits = ARRAY_SIZE(mtk_lisbon_limits),
+	},
+};
+#else
 static const struct ieee80211_iface_combination
 mtk_iface_combinations_p2p[] = {
 	{
@@ -235,6 +268,7 @@ mtk_iface_combinations_p2p[] = {
 #endif
 #endif
 };
+#endif /* _HIF_AXI */
 
 
 const struct ieee80211_iface_combination
@@ -655,6 +689,34 @@ void p2pFreeMemSafe(struct GLUE_INFO *prGlueInfo,
  *  [in] fgIsRtnlLockAcquired	Is the rtnl lock already hold or not.
  */
 /*---------------------------------------------------------------------------*/
+/*
+ * lisbon: the CONNAC1 glue switches the WLAN function from runtime PM with
+ * RTNL held (g_fgWlanOnOffHoldRtnlLock) but without the wiphy mutex, which
+ * cfg80211_register_netdevice() and cfg80211_unregister_netdevice() need.
+ * Lock order RTNL -> glue mutex -> wiphy mutex.
+ */
+static struct wiphy *p2pNetRegWiphyLock(struct net_device *prDev)
+{
+#if defined(CONNAC1_ONOFF_HOLD_RTNL) && \
+	(KERNEL_VERSION(5, 12, 0) <= CFG80211_VERSION_CODE)
+	struct wiphy *prWiphy;
+
+	if (!g_fgWlanOnOffHoldRtnlLock || !prDev->ieee80211_ptr)
+		return NULL;
+	prWiphy = prDev->ieee80211_ptr->wiphy;
+	wiphy_lock(prWiphy);
+	return prWiphy;
+#else
+	return NULL;
+#endif
+}
+
+static void p2pNetRegWiphyUnlock(struct wiphy *prWiphy)
+{
+	if (prWiphy)
+		wiphy_unlock(prWiphy);
+}
+
 u_int8_t p2pNetRegister(struct GLUE_INFO *prGlueInfo,
 		uint8_t fgIsRtnlLockAcquired)
 {
@@ -718,7 +780,11 @@ u_int8_t p2pNetRegister(struct GLUE_INFO *prGlueInfo,
 
 		if (fgIsRtnlLockAcquired) {
 #if KERNEL_VERSION(5, 12, 0) <= CFG80211_VERSION_CODE
+			struct wiphy *prLocked =
+				p2pNetRegWiphyLock(prDevHandler);
+
 			i4RetReg = cfg80211_register_netdevice(prDevHandler);
+			p2pNetRegWiphyUnlock(prLocked);
 #else
 			i4RetReg = register_netdevice(prDevHandler);
 #endif
@@ -911,8 +977,12 @@ u_int8_t p2pNetUnregister(struct GLUE_INFO *prGlueInfo,
 			if (prRoleDev->reg_state == NETREG_REGISTERED) {
 				if (fgIsRtnlLockAcquired) {
 #if KERNEL_VERSION(5, 12, 0) <= CFG80211_VERSION_CODE
+					struct wiphy *prLocked =
+						p2pNetRegWiphyLock(prRoleDev);
+
 					cfg80211_unregister_netdevice(
 						prRoleDev);
+					p2pNetRegWiphyUnlock(prLocked);
 #else
 					unregister_netdevice(prRoleDev);
 #endif
@@ -939,7 +1009,11 @@ u_int8_t p2pNetUnregister(struct GLUE_INFO *prGlueInfo,
 
 			if (fgIsRtnlLockAcquired) {
 #if KERNEL_VERSION(5, 12, 0) <= CFG80211_VERSION_CODE
+				struct wiphy *prLocked =
+					p2pNetRegWiphyLock(prDev);
+
 				cfg80211_unregister_netdevice(prDev);
+				p2pNetRegWiphyUnlock(prLocked);
 #else
 				unregister_netdevice(prDev);
 #endif
@@ -1070,6 +1144,13 @@ int glSetupP2P(struct GLUE_INFO *prGlueInfo, struct wireless_dev *prP2pWdev,
 #if (MTK_WCN_HIF_SDIO == 0)
 	SET_NETDEV_DEV(prP2pDev, &(prHif->func->dev));
 #endif
+#endif
+#if defined(_HIF_AXI)
+	/*
+	 * lisbon: child of the WLAN platform device like wlan0, so the
+	 * runtime PM of the glue keeps the function on while it is up.
+	 */
+	SET_NETDEV_DEV(prP2pDev, wiphy_dev(prP2pWdev->wiphy));
 #endif
 
 #if CFG_ENABLE_WIFI_DIRECT_CFG_80211
