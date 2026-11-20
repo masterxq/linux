@@ -8680,7 +8680,16 @@ void wlanInitFeatureOptionImpl(struct ADAPTER *prAdapter, uint8_t *pucKey)
 		FEATURE_TO_CUSTOMER);
 #endif
 
-#ifdef CFG_REUSE_RSN_IE
+#if defined(_HIF_AXI)
+	/*
+	 * lisbon: beacon and probe response of the soft AP carry the RSN IE
+	 * of hostapd/wpa_supplicant. The driver's own RSN IE (PSK only) did
+	 * not match the RSN IE in message 3 of the 4-way handshake (PSK,
+	 * PSK-SHA256, SAE with PMF capable), so stations dropped message 3.
+	 */
+	INIT_UINT(prWifiVar->fgReuseRSNIE, "ReuseRSNIE", FEATURE_ENABLED,
+		  FEATURE_DEBUG_ONLY);
+#elif defined(CFG_REUSE_RSN_IE)
 	INIT_UINT(prWifiVar->fgReuseRSNIE, "ReuseRSNIE", (CFG_REUSE_RSN_IE),
 		  FEATURE_DEBUG_ONLY);
 #else
