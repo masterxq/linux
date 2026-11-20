@@ -2552,8 +2552,17 @@ void rsnParserCheckForRSNCCMPPSK(struct ADAPTER *prAdapter,
 			}
 		}
 
+		/*
+		 * lisbon: PSK-SHA256 as well. hostapd/wpa_supplicant offer it
+		 * next to PSK (NetworkManager hotspot: WPA-PSK WPA-PSK-SHA256
+		 * SAE), Linux stations pick it, and the PMF part below already
+		 * handles it; rejecting it ended every such association with
+		 * status 43 (invalid AKMP).
+		 */
 		if ((rRsnIe.u4AuthKeyMgtSuiteCount != 1)
 			|| ((rRsnIe.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_PSK)
+			&& (rRsnIe.au4AuthKeyMgtSuite[0] !=
+				RSN_AKM_SUITE_PSK_SHA256)
 #if CFG_SUPPORT_SOFTAP_WPA3
 			&& (!rsnKeyMgmtSae(rRsnIe.au4AuthKeyMgtSuite[0]))
 #endif
