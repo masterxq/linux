@@ -434,6 +434,7 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "md_tail_both %d, md pointer %s\n", lisbon_md_tail_both,
 		   md ? "set" : "NULL");
 	lisbon_wwan_show(m);
+	lisbon_tty_show(m);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(status);

@@ -1537,6 +1537,7 @@ static inline void proxy_dispatch_md_status(struct port_proxy *proxy_p,
 	struct port_t *port = NULL;
 
 	lisbon_wwan_md_state(state);	/* lisbon: WWAN AT port only while READY */
+	lisbon_tty_md_state(state);	/* lisbon: hang up the AT tty */
 	for (i = 0; i < proxy_p->port_number; i++) {
 		port = proxy_p->ports + i;
 		if ((state == GATED) && (port->flags &

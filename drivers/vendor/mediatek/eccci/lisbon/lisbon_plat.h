@@ -124,6 +124,11 @@ bool lisbon_wwan_recv(struct port_t *port, struct sk_buff *skb);
 void lisbon_wwan_md_state(unsigned int state);
 void lisbon_wwan_init(void);
 void lisbon_wwan_show(struct seq_file *m);
+/* lisbon_tty.c: AT channel as tty /dev/ttyCCCI0 (for n_gsm) */
+bool lisbon_tty_recv(struct port_t *port, struct sk_buff *skb);
+void lisbon_tty_md_state(unsigned int state);
+void lisbon_tty_init(void);
+void lisbon_tty_show(struct seq_file *m);
 /* ccci_hif_ccif.c: ring control words, 0 = at HS2 timeout, 1 = before EE ring */
 void lisbon_ccif_rings_snapshot(int which);
 void lisbon_ccif_rings_snapshot_clear(void);
