@@ -440,6 +440,10 @@ struct wireless_dev *mtk_p2p_cfg80211_add_iface(struct wiphy *wiphy,
 		SET_NETDEV_DEV(prNewNetDevice, &(prHif->func->dev));
 #endif
 #endif
+#if defined(_HIF_AXI)
+		/* lisbon: under the WLAN platform device (runtime PM) */
+		SET_NETDEV_DEV(prNewNetDevice, wiphy_dev(wiphy));
+#endif
 
 #if CFG_ENABLE_WIFI_DIRECT_CFG_80211
 		prWdev->wiphy = wiphy;
