@@ -223,7 +223,9 @@ void aaaFsmRunEventRxAuth(struct ADAPTER *prAdapter,
 
 #if CFG_SUPPORT_802_11W
 					if (rsnKeyMgmtSae(
-					      prBssInfo->u4RsnSelectedAKMSuite))
+					      prBssInfo->u4RsnSelectedAKMSuite) ||
+					    prAuthFrame->u2AuthAlgNum ==
+					      AUTH_ALGORITHM_NUM_SAE)
 						break;
 					if (prBssInfo->u4RsnSelectedAKMSuite ==
 						RSN_AKM_SUITE_OWE)
@@ -402,7 +404,15 @@ bow_proc:
 			return;
 		}
 
+		/*
+		 * lisbon: SAE authentication runs in hostapd. The AP keeps one
+		 * selected AKM, and in WPA2/WPA3 transition mode (PSK,
+		 * PSK-SHA256, SAE; NetworkManager hotspot) that is PSK-SHA256,
+		 * so SAE frames were answered here as open system and SAE
+		 * stations never connected. Forward every SAE frame.
+		 */
 		if (rsnKeyMgmtSae(prBssInfo->u4RsnSelectedAKMSuite) ||
+		    prAuthFrame->u2AuthAlgNum == AUTH_ALGORITHM_NUM_SAE ||
 		    prBssInfo->u4RsnSelectedAKMSuite ==	RSN_AKM_SUITE_OWE) {
 			kalP2PIndicateRxMgmtFrame(prAdapter,
 				prAdapter->prGlueInfo,
