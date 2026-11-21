@@ -677,6 +677,19 @@ static int smem_dev_mmap(struct file *fp, struct vm_area_struct *vma)
 				port->name);
 			return -EINVAL;
 		}
+		/*
+		 * lisbon: the mapping always starts at the region; an offset
+		 * or a region not starting on a page would map memory in front
+		 * of or behind it
+		 */
+		if (vma->vm_pgoff || offset_in_page(smem_port->addr_phy)) {
+			CCCI_ERROR_LOG(md_id, CHAR,
+				"invalid mm offset %lu or base 0x%llx from %s\n",
+				vma->vm_pgoff,
+				(unsigned long long)smem_port->addr_phy,
+				port->name);
+			return -EINVAL;
+		}
 
 		pfn = smem_port->addr_phy;
 		pfn >>= PAGE_SHIFT;
