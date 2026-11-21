@@ -316,6 +316,14 @@ static struct port_t md1_ccci_ports[] = {
 	{CCCI_SMEM_CH, CCCI_SMEM_CH, 0xFF, 0xFF, 0xFF, 0xFF,
 		CCIF_HIF_ID, PORT_F_WITH_CHAR_NODE,
 		&smem_port_ops, SMEM_USER_RAW_AUDIO, "ccci_raw_audio",},
+	/*
+	 * lisbon: the speech parameter area (USIP) as /dev/ccci_raw_usip,
+	 * minor 150 + SMEM_USER_RAW_USIP; the vendor maps it through the
+	 * audio driver (mtk-usip.c), which is not built here
+	 */
+	{CCCI_SMEM_CH, CCCI_SMEM_CH, 0xFF, 0xFF, 0xFF, 0xFF,
+		CCIF_HIF_ID, PORT_F_WITH_CHAR_NODE,
+		&smem_port_ops, SMEM_USER_RAW_USIP, "ccci_raw_usip",},
 	{CCCI_SMEM_CH, CCCI_SMEM_CH, 0xFF, 0xFF, 0xFF, 0xFF,
 		CCIF_HIF_ID, 0, &smem_port_ops, SMEM_USER_RAW_LWA,
 		"ccci_raw_lwa",},
