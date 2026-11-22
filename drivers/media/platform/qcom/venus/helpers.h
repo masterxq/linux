@@ -11,6 +11,8 @@
 
 /* Size of the buffer passed with an end-of-stream input buffer */
 #define VENUS_EOS_BUF_SIZE	SZ_4K
+/* Not a buffer index: completing the EOS buffer must not match a client one */
+#define VENUS_EOS_TAG		U32_MAX
 
 struct venus_inst;
 struct venus_core;

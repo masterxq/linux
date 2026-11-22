@@ -552,6 +552,7 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 		if (ret)
 			goto unlock;
 		fdata.alloc_len = VENUS_EOS_BUF_SIZE;
+		fdata.clnt_data = VENUS_EOS_TAG;
 
 		ret = hfi_session_process_buf(inst, &fdata);
 
