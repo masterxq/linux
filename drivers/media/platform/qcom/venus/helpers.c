@@ -342,7 +342,9 @@ static int intbufs_unset_buffers(struct venus_inst *inst)
 		bd.device_addr = buf->da;
 		bd.response_required = true;
 
-		ret = hfi_session_unset_buffers(inst, &bd);
+		/* Without a session there's nobody to take them back from */
+		if (inst->state != INST_UNINIT)
+			ret = hfi_session_unset_buffers(inst, &bd);
 
 		list_del_init(&buf->list);
 		dma_free_attrs(inst->core->dev, buf->size, buf->va, buf->da,
@@ -1590,17 +1592,41 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 	mutex_lock(&inst->lock);
 
 	if (inst->streamon_out & inst->streamon_cap) {
-		ret = hfi_session_stop(inst);
-		ret |= hfi_session_unload_res(inst);
-		ret |= venus_helper_unregister_bufs(inst);
-		ret |= venus_helper_intbufs_free(inst);
-		ret |= hfi_session_deinit(inst);
+		ret = 0;
+		if (!inst->session_error) {
+			ret = hfi_session_stop(inst);
+			ret |= hfi_session_unload_res(inst);
+		}
 
-		if (inst->session_error || test_bit(0, &core->sys_error))
-			ret = -EIO;
+		if ((ret || inst->session_error) &&
+		    !test_bit(0, &core->sys_error)) {
+			/*
+			 * A failed session rejects all commands but abort and
+			 * the firmware writes to the internal buffers until it
+			 * is aborted. Only free them after that, and rather
+			 * leak them than have the firmware write to freed
+			 * memory.
+			 */
+			ret = hfi_session_abort(inst);
+			if (ret) {
+				dev_err(core->dev,
+					"session abort failed (%d), keeping its buffers\n",
+					ret);
+			} else {
+				inst->state = INST_UNINIT;
+				venus_helper_intbufs_free(inst);
+			}
+		} else {
+			ret |= venus_helper_unregister_bufs(inst);
+			ret |= venus_helper_intbufs_free(inst);
+			ret |= hfi_session_deinit(inst);
 
-		if (ret)
-			hfi_session_abort(inst);
+			if (inst->session_error || test_bit(0, &core->sys_error))
+				ret = -EIO;
+
+			if (ret)
+				hfi_session_abort(inst);
+		}
 
 		venus_helper_free_dpb_bufs(inst);
 
