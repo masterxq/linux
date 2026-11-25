@@ -260,7 +260,7 @@ static int check_prepare_identity(const struct mc_identity *identity,
 	if (identity->login_type == LOGIN_USER ||
 	    identity->login_type == LOGIN_USER_APPLICATION) {
 		/* Set euid and ruid of the process. */
-		mcp_id->uid.euid = __kuid_val(task_euid(task));
+		mcp_id->uid.euid = __kuid_val(task_cred_xxx(task, euid));
 		mcp_id->uid.ruid = __kuid_val(task_uid(task));
 	}
 
