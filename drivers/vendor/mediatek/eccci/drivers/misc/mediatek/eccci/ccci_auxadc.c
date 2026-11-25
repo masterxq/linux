@@ -22,6 +22,8 @@
 #include "ccci_core.h"
 #include "ccci_debug.h"
 
+MODULE_IMPORT_NS("IIO_CONSUMER");
+
 #define TAG "ccci_adc"
 
 static int adc_num;
