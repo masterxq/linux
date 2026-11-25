@@ -688,7 +688,11 @@ int mtk_cfg_remain_on_channel(struct wiphy *wiphy,
 			      struct wireless_dev *wdev,
 			      struct ieee80211_channel *chan,
 			      unsigned int duration,
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+			      u64 cookie_in
+#else
 			      u64 *cookie
+#endif
 #if KERNEL_VERSION(7, 2, 0) <= CFG80211_VERSION_CODE
 			      , const u8 *rx_addr
 #endif
@@ -703,7 +707,12 @@ uint16_t cfg80211_get_non_wfa_vendor_ie(
 #if KERNEL_VERSION(3, 14, 0) <= CFG80211_VERSION_CODE
 int mtk_cfg_mgmt_tx(struct wiphy *wiphy,
 		    struct wireless_dev *wdev,
-		    struct cfg80211_mgmt_tx_params *params, u64 *cookie);
+		    struct cfg80211_mgmt_tx_params *params,
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+		    u64 cookie_in);
+#else
+		    u64 *cookie);
+#endif
 #else
 int mtk_cfg_mgmt_tx(struct wiphy *wiphy,
 		    struct wireless_dev *wdev,
@@ -828,7 +837,11 @@ int mtk_cfg80211_external_auth(struct wiphy *wiphy, struct net_device *dev,
 int mtk_cfg80211_tx_control_port(struct wiphy *wiphy, struct net_device *dev,
 				 const u8 *buf, size_t len,
 				 const u8 *dest, __be16 proto, bool unencrypted,
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+				 int link_id, u64 cookie);
+#else
 				 int link_id, u64 *cookie);
+#endif
 #endif
 
 int mtk_IsP2PNetDevice(struct GLUE_INFO *prGlueInfo,
