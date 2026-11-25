@@ -2133,7 +2133,11 @@ int mtk_cfg80211_external_auth(struct wiphy *wiphy,
 int mtk_cfg80211_tx_control_port(struct wiphy *wiphy, struct net_device *dev,
 				 const u8 *buf, size_t len,
 				 const u8 *dest, __be16 proto, bool unencrypted,
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+				 int link_id, u64 cookie)
+#else
 				 int link_id, u64 *cookie)
+#endif
 {
 	struct GLUE_INFO *prGlueInfo = NULL;
 	struct mt66xx_chip_info *prChipInfo;
@@ -2226,8 +2230,12 @@ int mtk_cfg80211_tx_control_port(struct wiphy *wiphy, struct net_device *dev,
 	u2QueIdx = wlanSelectQueue(dev, prSkb, NULL);
 	skb_set_queue_mapping(prSkb, u2QueIdx);
 
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+	GLUE_SET_PKT_TX_COOKIE(prSkb, (uint32_t)cookie);
+#else
 	GLUE_SET_PKT_TX_COOKIE(prSkb, (uint32_t)prGlueInfo->u8Cookie++);
 	*cookie = (uint64_t)GLUE_GET_PKT_TX_COOKIE(prSkb);
+#endif
 	GLUE_SET_PKT_CONTROL_PORT_TX(prSkb);
 
 	DBGLOG(REQ, INFO,
@@ -2863,7 +2871,9 @@ int mtk_cfg80211_remain_on_channel(struct wiphy *wiphy,
 		if (!IS_BSS_INDEX_VALID(ucBssIndex))
 			return -EINVAL;
 
+#if KERNEL_VERSION(7, 3, 0) > CFG80211_VERSION_CODE
 		*cookie = prGlueInfo->u8Cookie++;
+#endif
 
 		prMsgChnlReq = cnmMemAlloc(prGlueInfo->prAdapter,
 			   RAM_TYPE_MSG, sizeof(struct MSG_REMAIN_ON_CHANNEL));
@@ -3030,7 +3040,9 @@ int _mtk_cfg80211_mgmt_tx(struct wiphy *wiphy,
 		WIPHY_PRIV(wiphy, prGlueInfo);
 		ASSERT(prGlueInfo);
 
+#if KERNEL_VERSION(7, 3, 0) > CFG80211_VERSION_CODE
 		*cookie = prGlueInfo->u8Cookie++;
+#endif
 #if CFG_SUPPORT_TX_MGMT_USE_DATAQ
 		u2MgmtTxMaxLen = prGlueInfo->prAdapter
 				->chip_info->cmd_max_pkt_size
@@ -8572,12 +8584,21 @@ int mtk_cfg_assoc(struct wiphy *wiphy,
 int mtk_cfg_remain_on_channel(struct wiphy *wiphy,
 			      struct wireless_dev *wdev,
 			      struct ieee80211_channel *chan,
-			      unsigned int duration, u64 *cookie
+			      unsigned int duration,
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+			      u64 cookie_in
+#else
+			      u64 *cookie
+#endif
 #if KERNEL_VERSION(7, 2, 0) <= CFG80211_VERSION_CODE
 			      , const u8 *rx_addr
 #endif
 			      )
 {
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+	/* cfg80211 assigns the cookie, the driver reports with it */
+	u64 *cookie = &cookie_in;
+#endif
 	struct GLUE_INFO *prGlueInfo = NULL;
 
 	WIPHY_PRIV(wiphy, prGlueInfo);
@@ -8625,7 +8646,12 @@ int mtk_cfg_cancel_remain_on_channel(struct wiphy *wiphy,
 #if KERNEL_VERSION(3, 14, 0) <= CFG80211_VERSION_CODE
 int mtk_cfg_mgmt_tx(struct wiphy *wiphy,
 		    struct wireless_dev *wdev,
-		    struct cfg80211_mgmt_tx_params *params, u64 *cookie)
+		    struct cfg80211_mgmt_tx_params *params,
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+		    u64 cookie_in)
+#else
+		    u64 *cookie)
+#endif
 #else
 int mtk_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		struct ieee80211_channel *channel, bool offchan,
@@ -8633,6 +8659,10 @@ int mtk_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		bool dont_wait_for_ack, u64 *cookie)
 #endif
 {
+#if KERNEL_VERSION(7, 3, 0) <= CFG80211_VERSION_CODE
+	/* cfg80211 assigns the cookie, the driver reports with it */
+	u64 *cookie = &cookie_in;
+#endif
 	struct GLUE_INFO *prGlueInfo = NULL;
 
 	WIPHY_PRIV(wiphy, prGlueInfo);
