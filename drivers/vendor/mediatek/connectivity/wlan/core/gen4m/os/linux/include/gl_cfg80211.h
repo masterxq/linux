@@ -688,7 +688,11 @@ int mtk_cfg_remain_on_channel(struct wiphy *wiphy,
 			      struct wireless_dev *wdev,
 			      struct ieee80211_channel *chan,
 			      unsigned int duration,
-			      u64 *cookie);
+			      u64 *cookie
+#if KERNEL_VERSION(7, 2, 0) <= CFG80211_VERSION_CODE
+			      , const u8 *rx_addr
+#endif
+			      );
 int mtk_cfg_cancel_remain_on_channel(struct wiphy *wiphy,
 				     struct wireless_dev *wdev, u64 cookie);
 uint16_t cfg80211_get_non_wfa_vendor_ie(
