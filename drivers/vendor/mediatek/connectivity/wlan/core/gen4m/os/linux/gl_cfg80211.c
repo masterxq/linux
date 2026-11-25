@@ -8572,7 +8572,11 @@ int mtk_cfg_assoc(struct wiphy *wiphy,
 int mtk_cfg_remain_on_channel(struct wiphy *wiphy,
 			      struct wireless_dev *wdev,
 			      struct ieee80211_channel *chan,
-			      unsigned int duration, u64 *cookie)
+			      unsigned int duration, u64 *cookie
+#if KERNEL_VERSION(7, 2, 0) <= CFG80211_VERSION_CODE
+			      , const u8 *rx_addr
+#endif
+			      )
 {
 	struct GLUE_INFO *prGlueInfo = NULL;
 
