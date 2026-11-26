@@ -57,6 +57,13 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     maxItems: 1
 
+  memory-region:
+    description:
+      Memory a bootloader scans out from through this OVL. The node maps it
+      1:1 with iommu-addresses, so that the picture stays when the IOMMU
+      takes the OVL over.
+    maxItems: 1
+
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
     description:
