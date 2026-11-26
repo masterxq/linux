@@ -9,7 +9,7 @@
  * and this node takes the SPI0 clocks. The normal world owns the supply (MT6360 LDO1, VFP, always
  * on, plus a GPIO switch), the reset line and the interrupt line. Without the lisbon-fpc driver the
  * GPIOs keep the state the bootloader left. Its pin state selects the GPIO function and no bias on
- * the interrupt line.
+ * the interrupt line. A touch wakes the system while a client waits for a finger.
  */
 
 #include <dt-bindings/clock/mediatek,mt6785-clk.h>
@@ -49,5 +49,6 @@
 		clocks = <&topckgen CLK_TOP_MAINPLL_D5_D2>,
 			 <&topckgen CLK_TOP_SPI>, <&infracfg CLK_INFRA_SPI0>;
 		clock-names = "parent", "selector", "spi";
+		wakeup-source;
 	};
 };
