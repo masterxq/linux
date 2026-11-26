@@ -220,6 +220,7 @@ static int axiDmaSetup(struct platform_device *pdev,
 	if (ret) {
 		DBGLOG(INIT, ERROR, "dma_set_mask_and_coherent failed(%d)\n",
 			ret);
+		of_reserved_mem_device_release(&pdev->dev);
 		goto exit;
 	}
 
@@ -440,22 +441,41 @@ static int mtk_axi_probe(struct platform_device *pdev)
 
 	axiSetupFwFlavor(pdev, prDriverData);
 
-	if (!axiCsrIoremap(pdev))
-		goto exit;
+	if (!axiCsrIoremap(pdev)) {
+		ret = -ENOMEM;
+		goto err_glue;
+	}
 
 	ret = axiDmaSetup(pdev, prDriverData);
 	if (ret)
-		goto exit;
+		goto err_iounmap;
 
 #if (CFG_MTK_ANDROID_WMT == 1)
 	emi_mem_init(prChipInfo, pdev);
 	ret = halAllocHifMem(pdev, prDriverData);
-	if (ret)
-		goto exit;
+	if (ret) {
+		ret = -ENOMEM;
+		goto err_mem;
+	}
 #endif
 
-exit:
-	DBGLOG(INIT, INFO, "mtk_axi_probe() done, ret: %d\n", ret);
+	/* everything the first WLAN function-on needs is set up now */
+	connac1_glue_start(pdev);
+	DBGLOG(INIT, INFO, "mtk_axi_probe() done\n");
+	return 0;
+
+#if (CFG_MTK_ANDROID_WMT == 1)
+err_mem:
+	halFreeHifMem(pdev, WIFI_RSV_MEM_WFDMA);
+	emi_mem_uninit(prChipInfo, pdev);
+#endif
+	of_reserved_mem_device_release(&pdev->dev);
+err_iounmap:
+	axiCsrIounmap(pdev, prChipInfo);
+err_glue:
+	connac1_glue_remove(pdev);
+	platform_set_drvdata(pdev, NULL);
+	DBGLOG(INIT, ERROR, "mtk_axi_probe() failed: %d\n", ret);
 	return ret;
 }
 
@@ -471,6 +491,8 @@ static void mtk_axi_remove(struct platform_device *pdev)
 	halFreeHifMem(pdev, WIFI_RSV_MEM_WFDMA);
 #endif
 	emi_mem_uninit(prChipInfo, pdev);
+	/* hand the reserved DMA pool back, a later probe binds it again */
+	of_reserved_mem_device_release(&pdev->dev);
 	platform_set_drvdata(pdev, NULL);
 }
 

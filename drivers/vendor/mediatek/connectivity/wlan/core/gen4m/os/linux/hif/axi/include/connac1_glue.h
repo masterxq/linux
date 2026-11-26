@@ -20,6 +20,7 @@ extern const struct dev_pm_ops connac1_pm_ops;
 void kalWlanUeventExit(void);
 
 int connac1_glue_probe(struct platform_device *pdev);
+void connac1_glue_start(struct platform_device *pdev);
 void connac1_glue_remove(struct platform_device *pdev);
 /* gl_init.c: NVRAM from request_firmware() instead of /dev/wmtWifi "WR-BUF:NVRAM" */
 int wlanNvramSetFromKernel(const uint8_t *buf, uint16_t length);

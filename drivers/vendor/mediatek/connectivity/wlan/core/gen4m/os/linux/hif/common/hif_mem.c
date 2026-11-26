@@ -617,7 +617,13 @@ void halFreeHifMem(struct platform_device *pdev,
 			wifi_rsrv_mems[u4RsvMemIdx][i].size,
 			wifi_rsrv_mems[u4RsvMemIdx][i].vir_base,
 			(dma_addr_t) wifi_rsrv_mems[u4RsvMemIdx][i].phy_base);
+		wifi_rsrv_mems[u4RsvMemIdx][i].vir_base = NULL;
 	}
+	/* a later halAllocHifMem() carves the pool from its start again */
+	grMem.pucRsvMemBase[u4RsvMemIdx] = 0;
+	grMem.pucRsvMemVirBase[u4RsvMemIdx] = NULL;
+	grMem.u4RsvMemSize[u4RsvMemIdx] = 0;
+	grMem.u4Offset[u4RsvMemIdx] = 0;
 }
 #endif /* CFG_SUPPORT_WIFI_RSV_MEM */
 

@@ -543,7 +543,10 @@ static ssize_t wifi_on_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(wifi_on);
 
-/* called first in mtk_axi_probe(): find the consys (defer until it has probed) */
+/*
+ * Called first in mtk_axi_probe(): find the consys (defer until it has probed). Undone by
+ * connac1_glue_remove(), also on a later probe error.
+ */
 int connac1_glue_probe(struct platform_device *pdev)
 {
 	struct consys *cs;
@@ -577,13 +580,19 @@ int connac1_glue_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(&pdev->dev, "no netdev notifier (%d): WLAN stays on once switched on\n", ret);
 	INIT_WORK(&connac1_first_on_work, connac1_first_on_fn);
-	schedule_work(&connac1_first_on_work);
 	return 0;
+}
+
+/* last step of mtk_axi_probe(), once registers and DMA memory are set up: first WLAN function-on */
+void connac1_glue_start(struct platform_device *pdev)
+{
+	schedule_work(&connac1_first_on_work);
 }
 
 /*
  * Before the sysfs lock: the first-on work takes that lock itself, so waiting for a running instance
- * with the lock held would never end. Only probe queues the work, nothing re-queues it afterwards.
+ * with the lock held would never end. Only connac1_glue_start() queues the work, nothing re-queues
+ * it.
  */
 static void connac1_first_on_cancel(void)
 {
