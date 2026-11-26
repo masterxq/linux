@@ -1867,12 +1867,14 @@ scnFsmSchedScanRequest(struct ADAPTER *prAdapter,
 
 	prSchedScanCmd->ucScnFuncMask |= prRequest->ucScnFuncMask;
 
+#if !CFG_SUPPORT_CONNAC1X
 	if (kalIsValidMacAddr(prRequest->aucRandomMac)) {
 		prSchedScanCmd->ucScnFuncMask |=
 			(ENUM_SCN_RANDOM_MAC_EN | ENUM_SCN_RANDOM_SN_EN);
 		kalMemCopy(prSchedScanCmd->aucRandomMac,
 			prRequest->aucRandomMac, MAC_ADDR_LEN);
 	}
+#endif
 
 	scnSetSchedScanPlan(prAdapter, prSchedScanCmd,
 				prRequest->u2ScanInterval);
