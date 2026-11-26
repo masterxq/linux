@@ -11,6 +11,10 @@
  *  irq         read: level of the interrupt line; poll() returns on a rising edge;
  *              writes are accepted and ignored (the client acknowledges that way)
  *  modalias    read: "fpc_spi" without a newline
+ *  wakeup_enable
+ *              read/write a boolean: the client waits for a finger; while set, a rising edge on
+ *              the interrupt line is a wakeup event and, if the device may wake the system
+ *              (power/wakeup), wakes it from system sleep
  *
  * The driver switches the sensor supply on at probe time, selects the parent of the SPI clock
  * mux and resets the chip once. It does not touch SPI0 itself.
@@ -24,6 +28,8 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 
 struct lisbon_fpc {
@@ -34,7 +40,13 @@ struct lisbon_fpc {
 	struct device *class_dev;
 	struct mutex lock;	/* serializes reset pulses and clock switching */
 	bool clock_on;
+	int irq;
+	bool wakeup_enabled;	/* set by the client while it waits for a finger */
+	bool irq_wake;		/* irq armed for system wakeup during suspend */
 };
+
+/* time for the client to read the sensor after a touch woke the system */
+#define LISBON_FPC_WAKEUP_HOLD_MS	1000
 
 static void lisbon_fpc_reset(struct lisbon_fpc *fpc)
 {
@@ -106,6 +118,29 @@ static ssize_t irq_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR(irq, 0600, irq_show, irq_store);
 
+static ssize_t wakeup_enable_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct lisbon_fpc *fpc = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(fpc->wakeup_enabled));
+}
+
+static ssize_t wakeup_enable_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct lisbon_fpc *fpc = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(fpc->wakeup_enabled, enable);
+	return count;
+}
+static DEVICE_ATTR_RW(wakeup_enable);
+
 static ssize_t modalias_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	/* The vendor client expects the value without a trailing newline. */
@@ -118,6 +153,7 @@ static struct attribute *lisbon_fpc_attrs[] = {
 	&dev_attr_clk_enable.attr,
 	&dev_attr_irq.attr,
 	&dev_attr_modalias.attr,
+	&dev_attr_wakeup_enable.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(lisbon_fpc);
@@ -129,6 +165,14 @@ static const struct class lisbon_fpc_class = {
 static irqreturn_t lisbon_fpc_irq(int irq, void *data)
 {
 	struct lisbon_fpc *fpc = data;
+	struct device *dev = fpc->class_dev->parent;
+
+	/*
+	 * A touch while the client waits for a finger: keep the system awake long enough for the
+	 * client to read the sensor, and abort a system suspend that is in progress.
+	 */
+	if (READ_ONCE(fpc->wakeup_enabled) && device_may_wakeup(dev))
+		pm_wakeup_dev_event(dev, LISBON_FPC_WAKEUP_HOLD_MS, true);
 
 	sysfs_notify(&fpc->class_dev->kobj, NULL, "irq");
 	return IRQ_HANDLED;
@@ -174,6 +218,7 @@ static int lisbon_fpc_probe(struct platform_device *pdev)
 	irq = gpiod_to_irq(fpc->irq_gpio);
 	if (irq < 0)
 		return dev_err_probe(dev, irq, "failed to map IRQ GPIO\n");
+	fpc->irq = irq;
 
 	parent = devm_clk_get(dev, "parent");
 	if (IS_ERR(parent))
@@ -211,9 +256,45 @@ static int lisbon_fpc_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return devm_request_threaded_irq(dev, irq, NULL, lisbon_fpc_irq,
-					 IRQF_ONESHOT | IRQF_TRIGGER_RISING, dev_name(dev), fpc);
+	ret = devm_request_threaded_irq(dev, irq, NULL, lisbon_fpc_irq,
+					IRQF_ONESHOT | IRQF_TRIGGER_RISING, dev_name(dev), fpc);
+	if (ret)
+		return ret;
+
+	platform_set_drvdata(pdev, fpc);
+	if (device_property_read_bool(dev, "wakeup-source")) {
+		ret = devm_device_init_wakeup(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to set up wakeup\n");
+	}
+
+	return 0;
 }
+
+static int lisbon_fpc_suspend(struct device *dev)
+{
+	struct lisbon_fpc *fpc = dev_get_drvdata(dev);
+
+	fpc->irq_wake = false;
+	if (READ_ONCE(fpc->wakeup_enabled) && device_may_wakeup(dev))
+		fpc->irq_wake = !enable_irq_wake(fpc->irq);
+
+	return 0;
+}
+
+static int lisbon_fpc_resume(struct device *dev)
+{
+	struct lisbon_fpc *fpc = dev_get_drvdata(dev);
+
+	if (fpc->irq_wake) {
+		disable_irq_wake(fpc->irq);
+		fpc->irq_wake = false;
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(lisbon_fpc_pm_ops, lisbon_fpc_suspend, lisbon_fpc_resume);
 
 static const struct of_device_id lisbon_fpc_of_match[] = {
 	{ .compatible = "motorola,lisbon-fpc-tee" },
@@ -226,6 +307,7 @@ static struct platform_driver lisbon_fpc_driver = {
 	.driver = {
 		.name = "lisbon-fpc",
 		.of_match_table = lisbon_fpc_of_match,
+		.pm = pm_sleep_ptr(&lisbon_fpc_pm_ops),
 	},
 };
 
