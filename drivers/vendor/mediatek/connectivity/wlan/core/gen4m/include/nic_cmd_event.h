@@ -2986,6 +2986,43 @@ struct SSID_MATCH_SETS {
 	uint8_t aucPadding_1[3];
 };
 
+#if CFG_SUPPORT_CONNAC1X
+/*
+ * CONNAC1 firmware layout: 16 probe SSIDs and no random MAC field. The
+ * firmware reads the channel list at offset 1224 and the IEs at offset 1443
+ * (the version field is 1 in both layouts, so it cannot tell them apart).
+ * A random address is only requested through ucScnFuncMask.
+ */
+struct CMD_SCHED_SCAN_REQ {
+	uint8_t ucVersion;
+	uint8_t ucSeqNum;
+	uint8_t fgStopAfterIndication;
+	uint8_t ucSsidNum;
+	uint8_t ucMatchSsidNum;
+	uint8_t aucPadding_0;
+	uint16_t u2IELen;
+	struct PARAM_SSID auSsid[16];
+	struct SSID_MATCH_SETS auMatchSsid[16];
+	uint8_t ucChannelType;
+	uint8_t ucChnlNum;
+	uint8_t ucMspEntryNum;
+	uint8_t ucScnFuncMask;
+	struct CHANNEL_INFO aucChannel[64];
+	uint16_t au2MspList[10];
+	uint8_t ucBssIndex;
+	uint32_t u4DelayStartInSec;
+	uint32_t u4FastScanIteration;
+	uint32_t u4FastScanPeriod;
+	uint32_t u4SlowScanPeriod;
+	uint8_t aucPadding_3[47];
+	/* keep last */
+	uint8_t aucIE[];             /* MUST be the last for IE content */
+};
+
+static_assert(offsetof(struct CMD_SCHED_SCAN_REQ, ucChannelType) == 1224);
+static_assert(offsetof(struct CMD_SCHED_SCAN_REQ, aucIE) == 1443);
+static_assert(sizeof(struct CMD_SCHED_SCAN_REQ) == 1444);
+#else
 struct CMD_SCHED_SCAN_REQ {
 	uint8_t ucVersion;
 	uint8_t ucSeqNum;
@@ -3013,6 +3050,7 @@ struct CMD_SCHED_SCAN_REQ {
 	/* keep last */
 	uint8_t aucIE[];             /* MUST be the last for IE content */
 };
+#endif
 
 struct EVENT_SCHED_SCAN_DONE {
 	uint8_t ucSeqNum;
