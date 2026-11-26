@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: (GPL-2.0 OR MIT)
 /*
  * Motorola Moto G60s (lisbon): the multimedia IOMMU (M4U0) with SMI common and the larbs of the
- * video decoder (larb2), of the video and JPEG encoders (larb3), of the ISP blocks DIP and MFB
- * (larb5) and of the CAMSVs (larb6). The nodes of these blocks carry their ports in "iommus"
- * (mt6785.dtsi); their buffers come from the DMA API through the IOMMU and need neither be
- * contiguous nor below 4 GiB.
+ * display (larb0, larb1; larb1 also carries the memory video converter), of the video decoder
+ * (larb2), of the video and JPEG encoders (larb3), of the ISP blocks DIP and MFB (larb5) and of the
+ * CAMSVs (larb6). The nodes of these blocks carry their ports in "iommus" (mt6785.dtsi; the
+ * display nodes get them back here after lisbon-drm removed them); their buffers come from the
+ * DMA API through the IOMMU and need neither be contiguous nor below 4 GiB.
  *
- * The display (larb0/1) stays with physical addresses: its larbs stay without the SMI larb
- * driver (disabled in lisbon-common), its nodes have no iommus (lisbon-drm), and the IOMMU
- * skips the disabled larbs of its "mediatek,larbs" list. The SMI larb driver sets only the
- * IOMMU bits of the ports that belong to a device behind the IOMMU, so the ports of the running
- * display stay untouched.
+ * The bootloader keeps scanning out its framebuffer until mediatek-drm takes the path over. An SMI
+ * larb switches the ports of its masters to translated addresses when it first resumes, which is
+ * at the latest when the OVL drivers probe, so the framebuffer is mapped 1:1 (lk_fb below) before
+ * the masters are attached. The IOVA allocator only keeps out the reserved regions of the first
+ * device of the shared IOMMU group, which is OVL0 (first node with "iommus").
  *
  * Needs lisbon-vcodec and lisbon-jpegenc (vdecsys and vencsys clocks of larb2 and larb3),
  * lisbon-isp and lisbon-kamera (imgsys and camsys clocks of larb5 and larb6) and lisbon-drm
@@ -22,6 +23,14 @@
 };
 
 &smi_common {
+	status = "okay";
+};
+
+&larb0 {
+	status = "okay";
+};
+
+&larb1 {
 	status = "okay";
 };
 
@@ -46,9 +55,10 @@
  * lisbon-pd.dtsi): the domain stays on for good. As on MT8183, it holds the clocks of the SMI
  * common, of larb0/1 and of the GALS between SMI common and the memory as subsys clocks. A
  * domain kept on at boot takes its clocks at probe, so these gates stay open while SMI common
- * runs runtime PM for the video blocks: its runtime suspend would otherwise close them under
- * the running display. The power controller gets these clocks when it probes, so it needs the
- * mmsys clock driver (COMMON_CLK_MT6785_MM, built in with the display).
+ * and the larbs run runtime PM: between the probe of the display masters and the takeover by
+ * mediatek-drm no driver holds them, and their runtime suspend would otherwise close the gates
+ * under the running boot display. The power controller gets these clocks when it probes, so it
+ * needs the mmsys clock driver (COMMON_CLK_MT6785_MM, built in with the display).
  */
 &{/soc/syscon@10006000/power-controller/power-domain@11} {
 	clocks = <&topckgen CLK_TOP_MM>,
@@ -62,13 +72,31 @@
 
 /*
  * Framebuffer of the bootloader. lk reserves it itself as reserved-memory node (base 0x78230000,
- * 0x23d0000 bytes, no-map) and keeps scanning it out until mediatek-drm takes the path over. A
- * fixed reserved-memory node over the same range stops the boot before the kernel runs, so the
- * range is described next to the simple-framebuffer instead: a master that points at it with
- * memory-region gets its iommu-addresses as direct mapping, which needs only "reg".
+ * 0x23d0000 bytes, no-map) and scans it out through OVL0_2L and OVL0 until mediatek-drm takes the
+ * path over. A fixed reserved-memory node over the same range stops the boot before the kernel
+ * runs, so the range is described next to the simple-framebuffer instead: the masters point at it
+ * with memory-region and get its iommu-addresses as direct mapping, which needs only "reg".
  */
 &{/chosen} {
 	lk_fb: framebuffer@78230000 {
 		reg = <0 0x78230000 0 0x23d0000>;
+		iommu-addresses = <&ovl0 0 0x78230000 0 0x23d0000>,
+				  <&ovl_2l0 0 0x78230000 0 0x23d0000>;
 	};
+};
+
+&ovl0 {
+	iommus = <&iommu M4U_PORT_DISP_OVL0>,
+		 <&iommu M4U_PORT_DISP_OVL0_HDR>;
+	memory-region = <&lk_fb>;
+};
+
+&ovl_2l0 {
+	iommus = <&iommu M4U_PORT_DISP_OVL0_2L>,
+		 <&iommu M4U_PORT_DISP_OVL0_2L_HDR>;
+	memory-region = <&lk_fb>;
+};
+
+&rdma0 {
+	iommus = <&iommu M4U_PORT_DISP_RDMA0>;
 };
