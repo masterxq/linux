@@ -922,6 +922,49 @@ void mtk_crtc_async_update(struct drm_crtc *crtc, struct drm_plane *plane,
 	mtk_crtc_update_config(mtk_crtc, false);
 }
 
+/*
+ * Components behind the IOMMU are masters of SMI larbs (device links). A larb
+ * programs the IOMMU bits of its ports when it resumes, so every such
+ * component of the path has to be resumed while the path runs, not only the
+ * first one: on MT6785 OVL0_2L sits on larb1 while OVL0 and RDMA0 sit on
+ * larb0. The first component is handled by mtk_ddp_comp_power_on().
+ */
+static bool mtk_crtc_comp_needs_pm(struct mtk_ddp_comp *comp)
+{
+	return comp->dev && device_iommu_mapped(comp->dev) &&
+	       pm_runtime_enabled(comp->dev);
+}
+
+static void mtk_crtc_comps_put(struct mtk_crtc *mtk_crtc, unsigned int nr)
+{
+	unsigned int i;
+
+	for (i = 1; i < nr; i++)
+		if (mtk_crtc_comp_needs_pm(mtk_crtc->ddp_comp[i]))
+			pm_runtime_put(mtk_crtc->ddp_comp[i]->dev);
+}
+
+static int mtk_crtc_comps_get(struct mtk_crtc *mtk_crtc)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 1; i < mtk_crtc->ddp_comp_nr; i++) {
+		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+		if (!mtk_crtc_comp_needs_pm(comp))
+			continue;
+
+		ret = pm_runtime_resume_and_get(comp->dev);
+		if (ret < 0) {
+			mtk_crtc_comps_put(mtk_crtc, i);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
 static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 				   struct drm_atomic_commit *state)
 {
@@ -939,10 +982,18 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 		return;
 	}
 
+	ret = mtk_crtc_comps_get(mtk_crtc);
+	if (ret < 0) {
+		drm_err(dev, "Failed to resume the path components: %d\n", ret);
+		mtk_ddp_comp_power_off(comp);
+		return;
+	}
+
 	mtk_crtc_update_output(crtc, state);
 
 	ret = mtk_crtc_ddp_hw_init(mtk_crtc);
 	if (ret) {
+		mtk_crtc_comps_put(mtk_crtc, mtk_crtc->ddp_comp_nr);
 		mtk_ddp_comp_power_off(comp);
 		return;
 	}
@@ -1011,6 +1062,7 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	if (drm_crtc_vblank_crtc(crtc)->vblank_timer.crtc)
 		hrtimer_cancel(&drm_crtc_vblank_crtc(crtc)->vblank_timer.timer);
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
+	mtk_crtc_comps_put(mtk_crtc, mtk_crtc->ddp_comp_nr);
 	mtk_ddp_comp_power_off(comp);
 
 	mtk_crtc->enabled = false;
