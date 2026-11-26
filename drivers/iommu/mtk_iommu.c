@@ -35,6 +35,8 @@
 
 #include <dt-bindings/memory/mtk-memory-port.h>
 
+#include "dma-iommu.h"
+
 #define REG_MMU_PT_BASE_ADDR			0x000
 
 #define REG_MMU_INVALIDATE			0x020
@@ -1064,6 +1066,9 @@ static void mtk_iommu_get_resv_regions(struct device *dev,
 
 		list_add_tail(&region->list, head);
 	}
+
+	/* Regions of the device tree, e.g. a framebuffer left by the bootloader */
+	iommu_dma_get_resv_regions(dev, head);
 }
 
 static const struct iommu_ops mtk_iommu_ops = {
