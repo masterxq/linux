@@ -45,6 +45,10 @@ properties:
       - const: selector
       - const: spi
 
+  wakeup-source:
+    description: A touch on the sensor can wake the system while the secure world client waits
+      for a finger.
+
 required:
   - compatible
   - reset-gpios
@@ -70,4 +74,5 @@ examples:
         clocks = <&topckgen CLK_TOP_MAINPLL_D5_D2>,
                  <&topckgen CLK_TOP_SPI>, <&infracfg CLK_INFRA_SPI0>;
         clock-names = "parent", "selector", "spi";
+        wakeup-source;
     };
