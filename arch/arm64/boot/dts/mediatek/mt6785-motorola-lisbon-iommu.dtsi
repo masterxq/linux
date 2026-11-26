@@ -59,3 +59,16 @@
 		 <&mmsys CLK_MM_GALS_COMM1>;
 	clock-names = "mm", "mm-0", "mm-1", "mm-2", "mm-3", "mm-4";
 };
+
+/*
+ * Framebuffer of the bootloader. lk reserves it itself as reserved-memory node (base 0x78230000,
+ * 0x23d0000 bytes, no-map) and keeps scanning it out until mediatek-drm takes the path over. A
+ * fixed reserved-memory node over the same range stops the boot before the kernel runs, so the
+ * range is described next to the simple-framebuffer instead: a master that points at it with
+ * memory-region gets its iommu-addresses as direct mapping, which needs only "reg".
+ */
+&{/chosen} {
+	lk_fb: framebuffer@78230000 {
+		reg = <0 0x78230000 0 0x23d0000>;
+	};
+};
