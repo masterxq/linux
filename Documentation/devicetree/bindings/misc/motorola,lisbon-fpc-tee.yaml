@@ -10,11 +10,11 @@ maintainers:
   - masterxq <masterxq@users.noreply.github.com>
 
 description: |
-  Normal world side of the FPC fingerprint sensor of the Motorola Moto G60s. The sensor
-  hangs on SPI0, which is driven from the secure world only; a trusted application
-  talks to the chip. The normal world owns the supply, the reset line, the interrupt
-  line and the SPI0 clock, which it switches on request of the user space client of
-  that trusted application.
+  Normal world side of the fingerprint sensor of the Motorola Moto G60s, an FPC or a
+  Chipone part on the same lines. The sensor hangs on SPI0, which is driven from the
+  secure world only; a trusted application talks to the chip. The normal world owns
+  the supply, the reset line, the interrupt line and the SPI0 clock, which it switches
+  on request of the user space client of that trusted application.
 
 properties:
   compatible:
