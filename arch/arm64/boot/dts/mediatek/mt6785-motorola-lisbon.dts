@@ -19,3 +19,4 @@
 #include "mt6785-motorola-lisbon-ntc.dtsi"
 #include "mt6785-motorola-lisbon-typec.dtsi"
 #include "mt6785-motorola-lisbon-wdt.dtsi"
+#include "mt6785-motorola-lisbon-nfc.dtsi"
