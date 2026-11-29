@@ -16,9 +16,11 @@
  * By default the driver does not reset, power or clock the chip and normally only issues read
  * commands (CR/RD/RS). Everything that changes the state of the chip - register writes (CW/WD), the
  * "write status" and "config type" commands - is refused unless the module parameter "allow_writes"
- * is set. The one exception is "init_on_cfg_error": if the read-only chip ID read fails in the
+ * is set. There are two exceptions. "init_on_cfg_error": if the read-only chip ID read fails in the
  * config phase, the driver runs exactly the vendor spislv_init() sequence once (CT, SPISLV_CTRL,
- * DRV_CFG0) and reads again.
+ * DRV_CFG0) and reads again. And the 26 MHz clock output for an NFC controller: with
+ * "mediatek,nfc-clkreq-gpios" the output follows the clock request line of that controller (bit
+ * NFC_CK_OUT_EN in CKBUF_CTRL, read-modify-write), independent of the display path.
  *
  * The driver stays bound even when the bridge does not answer, so that the SPI parameters can be
  * varied through debugfs.
@@ -121,6 +123,9 @@
 #define MT6382_REG_CHIP_ID		0x00000
 #define MT6382_CHIP_ID_MASK		GENMASK(31, 16)
 #define MT6382_CHIP_ID_VAL		0x63820000
+#define MT6382_REG_CKBUF_CTRL		0x000a0
+#define MT6382_CKBUF_INIT		0x02	/* after reset; NFC output off */
+#define MT6382_CKBUF_NFC_CK_OUT_EN	BIT(5)
 #define MT6382_REG_LDO_STATUS		0x000ac
 #define MT6382_REG_SPISLV_CTRL		0x02000
 #define MT6382_SPISLV_CTRL_INIT		0x00000040	/* early-trans 0 (vendor DT) */
@@ -274,6 +279,10 @@ struct mt6382 {
 	struct gpio_desc *reset_gpio;
 	bool reset_gpio_tried;
 	struct mt6382_trace *trace;		/* last re-initialisation, debugfs reinit_trace */
+
+	/* NFC clock output, following the request line; nfc_clk_on under m->lock */
+	struct gpio_desc *nfc_clkreq;
+	bool nfc_clk_on;
 };
 
 static struct mt6382 *mt6382_dev;		/* single instance, for the "drm" parameter */
@@ -1123,10 +1132,10 @@ static void mt6382_debugfs_init(struct mt6382 *m)
  *
  * Like the vendor bdg_common_init, the bring-up starts with a reset pulse on RESETB (GPIO32: high,
  * 10 us low, high), then the SPI slave set-up (spislv_init: CT, SPISLV_CTRL, DRV_CFG0) and the NFC
- * clock buffer (0xa0 = 0x02, off as lk leaves it). The vendor power-off leaves the PHY LDOs in
- * low-power mode (set_LDO_off: PHYLDO1_LP_EN = 1, PHYLDO2_EN = 0) and set_LDO_on polls LDO_STATUS &
- * 0x300 before it undoes that; only the reset brings LDO_CTRL1 back to its default. Without the
- * pulse the poll times out (0x000ac reads 0xf24a, bit 8 missing).
+ * clock buffer (0xa0 = 0x02, NFC output as last requested). The vendor power-off leaves the PHY
+ * LDOs in low-power mode (set_LDO_off: PHYLDO1_LP_EN = 1, PHYLDO2_EN = 0) and set_LDO_on polls
+ * LDO_STATUS & 0x300 before it undoes that; only the reset brings LDO_CTRL1 back to its default.
+ * Without the pulse the poll times out (0x000ac reads 0xf24a, bit 8 missing).
  */
 static bool reinit;
 module_param(reinit, bool, 0644);
@@ -1185,8 +1194,6 @@ struct mt6382_seq_op {
 #define MT6382_LDO_CTRL1		0x000a8
 #define MT6382_PHYLDO1_LP_EN		BIT(29)
 #define MT6382_LDO_READY		0x300	/* LDO_STATUS bits set_LDO_on waits for */
-#define MT6382_REG_CKBUF_CTRL		0x000a0
-#define MT6382_CKBUF_NFC_OFF		0x02	/* bdg_clk_buf_nfc(0), lk value */
 #define MT6382_TX_INTSTA_ULPS_POLL	0x2100c	/* power-off: timeout only warns, like the vendor */
 
 /*
@@ -1666,15 +1673,18 @@ static int mt6382_reinit_reset(struct mt6382 *m)
 	if (!ret)
 		ret = mt6382_read_chip_id_locked(m);
 	id = m->chip_id;
+	/* the reset cleared the clock buffer: restore the NFC output as requested */
 	if (!ret)
-		ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, MT6382_CKBUF_NFC_OFF);
+		ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, MT6382_CKBUF_INIT |
+					    (m->nfc_clk_on ? MT6382_CKBUF_NFC_CK_OUT_EN : 0));
 	mutex_unlock(&m->lock);
 
 	if (ret)
 		dev_err(m->dev, "reinit: after the reset pulse: SPI slave set-up/chip id/NFC clock: %d (id 0x%08x, status 0x%02x)\n",
 			ret, id, m->last_status);
 	else
-		dev_info(m->dev, "reinit: reset pulse, SPI slave set up, chip id 0x%08x, NFC clock buffer off\n", id);
+		dev_info(m->dev, "reinit: reset pulse, SPI slave set up, chip id 0x%08x, NFC clock %s\n",
+			 id, m->nfc_clk_on ? "on" : "off");
 	return ret;
 }
 
@@ -2054,6 +2064,62 @@ static void mt6382_dump_regs(struct mt6382 *m)
 		 READ_ONCE(allow_writes), m->rx_hz);
 }
 
+/*
+ * NFC clock output. The bridge forwards its 26 MHz reference to an NFC
+ * controller while NFC_CK_OUT_EN is set; the controller requests the clock on
+ * a GPIO (both edges). Only this bit is changed, under m->lock.
+ */
+static irqreturn_t mt6382_nfc_clkreq_thread(int irq, void *data)
+{
+	struct mt6382 *m = data;
+	bool on = gpiod_get_value_cansleep(m->nfc_clkreq) > 0;
+	u32 v, nv;
+	int ret;
+
+	mutex_lock(&m->lock);
+	ret = mt6382_read32_locked(m, MT6382_REG_CKBUF_CTRL, &v);
+	if (!ret) {
+		nv = on ? v | MT6382_CKBUF_NFC_CK_OUT_EN : v & ~MT6382_CKBUF_NFC_CK_OUT_EN;
+		if (nv != v) {
+			m->scoped_write = true;
+			ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, nv);
+			m->scoped_write = false;
+		}
+	}
+	if (!ret)
+		m->nfc_clk_on = on;
+	mutex_unlock(&m->lock);
+
+	if (ret)
+		dev_err_ratelimited(m->dev, "NFC clock %s failed: %d\n", on ? "on" : "off", ret);
+	return IRQ_HANDLED;
+}
+
+static int mt6382_nfc_clk_init(struct mt6382 *m)
+{
+	int irq, ret;
+
+	m->nfc_clkreq = devm_gpiod_get_optional(m->dev, "mediatek,nfc-clkreq", GPIOD_IN);
+	if (IS_ERR(m->nfc_clkreq))
+		return dev_err_probe(m->dev, PTR_ERR(m->nfc_clkreq), "NFC clock request gpio\n");
+	if (!m->nfc_clkreq)
+		return 0;
+
+	irq = gpiod_to_irq(m->nfc_clkreq);
+	if (irq < 0)
+		return dev_err_probe(m->dev, irq, "no interrupt for the NFC clock request\n");
+
+	ret = devm_request_threaded_irq(m->dev, irq, NULL, mt6382_nfc_clkreq_thread,
+					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+					"mt6382-nfc-clkreq", m);
+	if (ret)
+		return dev_err_probe(m->dev, ret, "NFC clock request interrupt\n");
+
+	/* take over the current request */
+	mt6382_nfc_clkreq_thread(irq, m);
+	return 0;
+}
+
 static int mt6382_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -2124,6 +2190,10 @@ static int mt6382_probe(struct spi_device *spi)
 	}
 
 	mt6382_dump_regs(m);
+
+	ret = mt6382_nfc_clk_init(m);
+	if (ret)
+		return ret;
 
 	ret = mt6382_drm_init(m);
 	if (ret)
