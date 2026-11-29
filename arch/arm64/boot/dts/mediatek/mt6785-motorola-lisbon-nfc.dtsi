@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Motorola Moto G60s (lisbon): NFC controller NXP PN557 on I2C3 @ 0x28.
+ *
+ *  - I2C3 pinmux = function 1 on GPIO55 (SCL3) / GPIO56 (SDA3), 400 kHz; the charge pumps on the
+ *    same bus (0x65/0x66) are not described here
+ *  - IRQ GPIO31 (active high), VEN GPIO127, firmware download GPIO6
+ *  - the 26 MHz reference clock comes from the clock output of the MT6382 bridge; the controller
+ *    requests it on GPIO25 (CLK_REQ), the bridge driver follows that line
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/mediatek,mt6785-pinfunc.h>
+
+&pio {
+	i2c3_pins: i2c3-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO55__FUNC_SCL3>,
+				 <PINMUX_GPIO56__FUNC_SDA3>;
+		};
+	};
+
+	nfc_pins: nfc-pins {
+		pins-in {
+			pinmux = <PINMUX_GPIO31__FUNC_GPIO31>;
+			input-enable;
+		};
+
+		pins-out {
+			pinmux = <PINMUX_GPIO6__FUNC_GPIO6>,
+				 <PINMUX_GPIO127__FUNC_GPIO127>;
+			output-low;
+		};
+	};
+};
+
+&mt6382 {
+	mediatek,nfc-clkreq-gpios = <&pio 25 GPIO_ACTIVE_HIGH>;
+};
+
+&i2c3 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c3_pins>;
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,pn557", "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+		interrupts-extended = <&pio 31 IRQ_TYPE_LEVEL_HIGH>;
+		enable-gpios = <&pio 127 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&pio 6 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_pins>;
+	};
+};
