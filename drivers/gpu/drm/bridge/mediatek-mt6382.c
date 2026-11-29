@@ -54,6 +54,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
+#include <linux/pm.h>
 #include <linux/platform_data/spi-mt65xx.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
@@ -284,6 +285,7 @@ struct mt6382 {
 
 	/* NFC clock output, following the request line; nfc_clk_on under m->lock */
 	struct gpio_desc *nfc_clkreq;
+	int nfc_clkreq_irq;
 	bool nfc_clk_on;
 };
 
@@ -2157,6 +2159,7 @@ static int mt6382_nfc_clk_init(struct mt6382 *m)
 
 	/* take over the current request and set the polarity, then follow it */
 	mt6382_nfc_clkreq_thread(irq, m);
+	m->nfc_clkreq_irq = irq;
 	enable_irq(irq);
 	return 0;
 
@@ -2166,6 +2169,32 @@ err:
 	dev_warn(m->dev, "NFC clock request not followed: %d\n", ret);
 	return 0;
 }
+
+/*
+ * The SPI controller is suspended after and resumed before the bridge. Keep
+ * the clock request interrupt off in between, so that its thread does not
+ * access a suspended controller; a change in the meantime stays pending at
+ * the level interrupt and is followed on resume.
+ */
+static int mt6382_suspend(struct device *dev)
+{
+	struct mt6382 *m = dev_get_drvdata(dev);
+
+	if (m->nfc_clkreq_irq)
+		disable_irq(m->nfc_clkreq_irq);
+	return 0;
+}
+
+static int mt6382_resume(struct device *dev)
+{
+	struct mt6382 *m = dev_get_drvdata(dev);
+
+	if (m->nfc_clkreq_irq)
+		enable_irq(m->nfc_clkreq_irq);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt6382_pm_ops, mt6382_suspend, mt6382_resume);
 
 static int mt6382_probe(struct spi_device *spi)
 {
@@ -2264,6 +2293,7 @@ static struct spi_driver mt6382_driver = {
 	.driver = {
 		.name = "mediatek-mt6382",
 		.of_match_table = mt6382_of_match,
+		.pm = pm_sleep_ptr(&mt6382_pm_ops),
 		/* never hold up the boot on the bridge */
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
