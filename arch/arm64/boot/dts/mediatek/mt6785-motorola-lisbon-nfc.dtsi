@@ -4,7 +4,8 @@
  *
  *  - I2C3 pinmux = function 1 on GPIO55 (SCL3) / GPIO56 (SDA3), 400 kHz; the charge pumps on the
  *    same bus (0x65/0x66) are not described here
- *  - IRQ GPIO31 (active high), VEN GPIO127, firmware download GPIO6
+ *  - IRQ GPIO31 (active high), VEN GPIO127, firmware download GPIO6; IRQ and CLK_REQ with
+ *    pull-down
  *  - the 26 MHz reference clock comes from the clock output of the MT6382 bridge; the controller
  *    requests it on GPIO25 (CLK_REQ), the bridge driver follows that line
  */
@@ -25,6 +26,7 @@
 		pins-in {
 			pinmux = <PINMUX_GPIO31__FUNC_GPIO31>;
 			input-enable;
+			bias-pull-down;
 		};
 
 		pins-out {
@@ -33,10 +35,20 @@
 			output-low;
 		};
 	};
+
+	nfc_clkreq_pins: nfc-clkreq-pins {
+		pins-in {
+			pinmux = <PINMUX_GPIO25__FUNC_GPIO25>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
 };
 
 &mt6382 {
 	mediatek,nfc-clkreq-gpios = <&pio 25 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&nfc_clkreq_pins>;
 };
 
 &i2c3 {
