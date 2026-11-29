@@ -45,6 +45,8 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
@@ -1673,10 +1675,12 @@ static int mt6382_reinit_reset(struct mt6382 *m)
 	if (!ret)
 		ret = mt6382_read_chip_id_locked(m);
 	id = m->chip_id;
-	/* the reset cleared the clock buffer: restore the NFC output as requested */
-	if (!ret)
+	/* the reset cleared the clock buffer: set the NFC output as requested now */
+	if (!ret) {
+		m->nfc_clk_on = m->nfc_clkreq && gpiod_get_value_cansleep(m->nfc_clkreq) > 0;
 		ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, MT6382_CKBUF_INIT |
 					    (m->nfc_clk_on ? MT6382_CKBUF_NFC_CK_OUT_EN : 0));
+	}
 	mutex_unlock(&m->lock);
 
 	if (ret)
@@ -2067,56 +2071,99 @@ static void mt6382_dump_regs(struct mt6382 *m)
 /*
  * NFC clock output. The bridge forwards its 26 MHz reference to an NFC
  * controller while NFC_CK_OUT_EN is set; the controller requests the clock on
- * a GPIO (both edges). Only this bit is changed, under m->lock.
+ * a GPIO. Only this bit is changed, under m->lock.
+ *
+ * The request line is a level interrupt whose polarity is the opposite of the
+ * level followed last. A change during the update, while the interrupt is
+ * masked or while interrupts are suspended stays pending instead of being
+ * lost, as an edge could be.
  */
-static irqreturn_t mt6382_nfc_clkreq_thread(int irq, void *data)
+static int mt6382_nfc_clk_follow_locked(struct mt6382 *m, int *raw)
 {
-	struct mt6382 *m = data;
-	bool on = gpiod_get_value_cansleep(m->nfc_clkreq) > 0;
+	bool on;
 	u32 v, nv;
 	int ret;
 
-	mutex_lock(&m->lock);
+	*raw = gpiod_get_raw_value_cansleep(m->nfc_clkreq);
+	if (*raw < 0)
+		return *raw;
+	on = *raw ^ gpiod_is_active_low(m->nfc_clkreq);
+
 	ret = mt6382_read32_locked(m, MT6382_REG_CKBUF_CTRL, &v);
-	if (!ret) {
-		nv = on ? v | MT6382_CKBUF_NFC_CK_OUT_EN : v & ~MT6382_CKBUF_NFC_CK_OUT_EN;
-		if (nv != v) {
-			m->scoped_write = true;
-			ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, nv);
-			m->scoped_write = false;
-		}
+	if (ret)
+		return ret;
+	nv = on ? v | MT6382_CKBUF_NFC_CK_OUT_EN : v & ~MT6382_CKBUF_NFC_CK_OUT_EN;
+	if (nv != v) {
+		m->scoped_write = true;
+		ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, nv);
+		m->scoped_write = false;
+		if (ret)
+			return ret;
 	}
-	if (!ret)
-		m->nfc_clk_on = on;
+	m->nfc_clk_on = on;
+	return 0;
+}
+
+static irqreturn_t mt6382_nfc_clkreq_thread(int irq, void *data)
+{
+	struct mt6382 *m = data;
+	int raw, ret;
+
+	mutex_lock(&m->lock);
+	ret = mt6382_nfc_clk_follow_locked(m, &raw);
 	mutex_unlock(&m->lock);
 
 	if (ret)
-		dev_err_ratelimited(m->dev, "NFC clock %s failed: %d\n", on ? "on" : "off", ret);
+		dev_err_ratelimited(m->dev, "NFC clock request: %d\n", ret);
+	if (raw < 0)
+		return IRQ_HANDLED;
+
+	/* wait for the next change of the line, after an error as well */
+	irq_set_irq_type(irq, raw ? IRQ_TYPE_LEVEL_LOW : IRQ_TYPE_LEVEL_HIGH);
 	return IRQ_HANDLED;
 }
 
+/*
+ * The NFC clock is an addition to the display path: apart from a deferral,
+ * a missing request line or interrupt leaves the bridge working without it.
+ */
 static int mt6382_nfc_clk_init(struct mt6382 *m)
 {
+	struct gpio_desc *gpio;
 	int irq, ret;
 
-	m->nfc_clkreq = devm_gpiod_get_optional(m->dev, "mediatek,nfc-clkreq", GPIOD_IN);
-	if (IS_ERR(m->nfc_clkreq))
-		return dev_err_probe(m->dev, PTR_ERR(m->nfc_clkreq), "NFC clock request gpio\n");
-	if (!m->nfc_clkreq)
+	gpio = devm_gpiod_get_optional(m->dev, "mediatek,nfc-clkreq", GPIOD_IN);
+	if (IS_ERR(gpio)) {
+		ret = PTR_ERR(gpio);
+		goto err;
+	}
+	if (!gpio)
 		return 0;
 
-	irq = gpiod_to_irq(m->nfc_clkreq);
-	if (irq < 0)
-		return dev_err_probe(m->dev, irq, "no interrupt for the NFC clock request\n");
+	irq = gpiod_to_irq(gpio);
+	if (irq < 0) {
+		ret = irq;
+		goto err;
+	}
 
+	m->nfc_clkreq = gpio;
 	ret = devm_request_threaded_irq(m->dev, irq, NULL, mt6382_nfc_clkreq_thread,
-					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+					IRQF_TRIGGER_HIGH | IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					"mt6382-nfc-clkreq", m);
-	if (ret)
-		return dev_err_probe(m->dev, ret, "NFC clock request interrupt\n");
+	if (ret) {
+		m->nfc_clkreq = NULL;
+		goto err;
+	}
 
-	/* take over the current request */
+	/* take over the current request and set the polarity, then follow it */
 	mt6382_nfc_clkreq_thread(irq, m);
+	enable_irq(irq);
+	return 0;
+
+err:
+	if (ret == -EPROBE_DEFER)
+		return dev_err_probe(m->dev, ret, "NFC clock request\n");
+	dev_warn(m->dev, "NFC clock request not followed: %d\n", ret);
 	return 0;
 }
 
