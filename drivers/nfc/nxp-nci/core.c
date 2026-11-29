@@ -186,6 +186,13 @@ void nxp_nci_remove(struct nci_dev *ndev)
 		nxp_nci_fw_work_complete(info, -ESHUTDOWN);
 	cancel_work_sync(&info->fw_info.work);
 
+	/*
+	 * An open device is closed here: the NCI core resets the controller,
+	 * which has to be powered to answer, and then calls nxp_nci_close(),
+	 * which takes info_lock itself.
+	 */
+	nci_unregister_device(ndev);
+
 	mutex_lock(&info->info_lock);
 
 	if (info->phy_ops->set_mode)
@@ -194,11 +201,6 @@ void nxp_nci_remove(struct nci_dev *ndev)
 
 	mutex_unlock(&info->info_lock);
 
-	/*
-	 * An open device is closed here through nxp_nci_close(), which takes
-	 * info_lock itself.
-	 */
-	nci_unregister_device(ndev);
 	nci_free_device(ndev);
 }
 EXPORT_SYMBOL(nxp_nci_remove);
