@@ -49,6 +49,12 @@ properties:
   clock-output-names:
     maxItems: 1
 
+  mediatek,nfc-clkreq-gpios:
+    maxItems: 1
+    description:
+      Clock request output (CLK_REQ) of an NFC controller fed from the 26 MHz
+      clock output. The output runs while the request is asserted.
+
   "#address-cells":
     const: 1
 
