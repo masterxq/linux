@@ -30,6 +30,17 @@ unsigned long mtk_mipi_tx_pll_recalc_rate(struct clk_hw *hw,
 	return mipi_tx->data_rate;
 }
 
+static void mtk_mipi_tx_put_boot_ref(void *data)
+{
+	struct mtk_mipi_tx *mipi_tx = data;
+
+	if (!mipi_tx->boot_ref_clk)
+		return;
+
+	clk_disable_unprepare(mipi_tx->boot_ref_clk);
+	mipi_tx->boot_ref_clk = NULL;
+}
+
 static int mtk_mipi_tx_power_on(struct phy *phy)
 {
 	struct mtk_mipi_tx *mipi_tx = phy_get_drvdata(phy);
@@ -39,6 +50,9 @@ static int mtk_mipi_tx_power_on(struct phy *phy)
 	ret = clk_prepare_enable(mipi_tx->pll_hw.clk);
 	if (ret < 0)
 		return ret;
+
+	/* the PLL clock now holds the reference clock */
+	mtk_mipi_tx_put_boot_ref(mipi_tx);
 
 	/* Enable DSI Lane LDO outputs, disable pad tie low */
 	if (mipi_tx->boot_signal_on)
@@ -184,6 +198,21 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 	if (mipi_tx->driver_data->mipi_tx_read_boot_state &&
 	    of_property_read_bool(dev->of_node, "mediatek,inherit-boot-state"))
 		mipi_tx->driver_data->mipi_tx_read_boot_state(mipi_tx);
+
+	/*
+	 * A PLL left running stops with its reference clock. Nothing enables
+	 * the reference before the first power-on, so it would be switched
+	 * off as unused in between: keep it on until then.
+	 */
+	if (mipi_tx->boot_pll_on) {
+		ret = clk_prepare_enable(ref_clk);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to enable reference clock\n");
+		mipi_tx->boot_ref_clk = ref_clk;
+		ret = devm_add_action_or_reset(dev, mtk_mipi_tx_put_boot_ref, mipi_tx);
+		if (ret)
+			return ret;
+	}
 
 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &mipi_tx->pll_hw);
 }
