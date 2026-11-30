@@ -1,107 +1,612 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT6785 SPM firmware diagnostics through the vendor TF-A SiP interface.
+ * MT6785 system sleep through the SPM firmware of the vendor TF-A.
  *
- * The vendor TF-A loads the SPM PCM firmware from the spmfw partition, but the vendor kernel starts
- * it ("kick") from its SPM driver with the firmware index and the DRAM data rate. Mainline never
- * does, so system suspend through the TF-A and the SPM idle states have no running SPM firmware.
- * This driver only makes that state visible and, for debugging, lets the kick be issued by hand:
+ * The vendor TF-A loads the SPM PCM firmware from its partition but leaves it stopped until the
+ * kernel starts it with the SiP call SPM_ARGS(SPMFW_IDX_KICK, firmware index, DRAM data rate).
+ * The start also loads the SPM Vcore DVFS tables and runs the firmware with Vcore DVS and DRAM
+ * DFS disabled, so Vcore and the DRAM rate stay as the bootloader left them.
  *
- *   /sys/kernel/debug/lisbon-spm/fw_status  -1 not initialised, 0 not loaded,
- *                                            1 loaded, 2 loaded and kicked
- *   /sys/kernel/debug/lisbon-spm/kick       write 1: kick with spmfw_idx and
- *                                            dram_rate (needs allow_kick=1)
+ * The TF-A reports PSCI SYSTEM_SUSPEND, but implements it as a power down of the last cluster
+ * without the SPM sleep sequence. The SPM sleep (26 MHz clock and PLLs off, DRAM in self-refresh,
+ * Vcore at its sleep voltage, CPU bucks off) is entered on the last online CPU with
+ *   - SPM_ARGS(PCM_WDT, 1, 30): arm the PCM watchdog on the way into the TF-A,
+ *   - SPM_PWR_CTRL_ARGS(suspend, wake source, mask): the SPM wake-up events,
+ *   - SPM_SUSPEND_ARGS(pcm_flags, pcm_flags1, PCM timer, resource requests),
+ *   - PSCI CPU_SUSPEND with the power state 0x01010005 (cluster power down, state id 5).
+ * The TF-A arms the PCM watchdog to the PCM timer plus 30 s before the WFI. After the wake-up
+ * SPM_ARGS(PCM_WDT, 0, 0) disarms it again; the SPM reports the wake-up event, the sleep time
+ * and the time with the 26 MHz clock off in its software reserved registers.
  *
- * The SiP function IDs and the argument layout follow the vendor kernel (GPL-2.0); the DRAM data
- * rate default (4266) is the one the vendor kernel uses on this board.
+ * The SSPM keeps INFRA, VRF18 and DRAM requested until it gets the SPM_SUSPEND command through its
+ * mailbox; without it the SPM keeps the infra bus, VRF18 and the 26 MHz clock on. SPM_RESUME
+ * after the wake-up gives it back its normal operation. Without the SSPM node its SRAM has to
+ * stay on (DISABLE_SSPM_SRAM_SLEEP).
+ *
+ * The infra MTCMOS stays on (DISABLE_INFRA_PDN): powering it down loses the state of the infra
+ * peripherals, among them the USB device port, which does not come back.
+ *
+ * The SPM wake-up events of devices are derived from the interrupts Linux has enabled for wake-up:
+ * every wake-up interrupt is traced back to the GIC SPI that carries it (through chained interrupt
+ * controllers such as the EINT block or the PMIC), and the SPI selects the SPM event of its
+ * block. Interrupts of blocks without an SPM event cannot wake the system from this state. The
+ * other events keep the default of the firmware; among them is the event that wakes the CPU
+ * after the SPM resumed the system, without it the system does not come back.
+ *
+ * The SiP function IDs, argument layouts and flag values follow the vendor kernel (GPL-2.0).
  */
 
+#define pr_fmt(fmt) "mt6785-spm: " fmt
+
 #include <linux/arm-smccc.h>
+#include <linux/bits.h>
+#include <linux/cpumask.h>
 #include <linux/debugfs.h>
 #include <linux/init.h>
-#include <linux/kstrtox.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
+#include <linux/irqdomain.h>
+#include <linux/mfd/syscon.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_irq.h>
+#include <linux/psci.h>
+#include <linux/regmap.h>
+#include <linux/seq_file.h>
+#include <linux/suspend.h>
 
+#define MTK_SIP_SPM_SUSPEND_ARGS	0xc2000220
 #define MTK_SIP_SPM_FIRMWARE_STATUS	0xc2000221
+#define MTK_SIP_SPM_PWR_CTRL_ARGS	0xc2000224
 #define MTK_SIP_SPM_ARGS		0xc200022a
-#define SPM_ARGS_SPMFW_IDX_KICK		0
+#define MTK_SIP_SPM_GET_PWR_CTRL_ARGS	0xc200022b
 
-static bool allow_kick;
-module_param(allow_kick, bool, 0644);
-MODULE_PARM_DESC(allow_kick, "allow the SPM firmware kick through debugfs");
+/* SPM_ARGS commands */
+#define SPM_ARGS_SPMFW_IDX_KICK		0
+#define SPM_ARGS_PCM_WDT		8
+
+/* SPM_(GET_)PWR_CTRL_ARGS: scenario and field */
+#define SPM_PWR_CTRL_SUSPEND		17
+#define PW_WAKE_SRC			12
+
+/* SPM_FIRMWARE_STATUS */
+#define SPM_FW_LOADED			1
+#define SPM_FW_RUNNING			2
+
+/* PSCI power state of the SPM suspend: power down, affinity level 1, state id 5 */
+#define MT6785_SPM_SUSPEND_STATE	0x01010005
+
+/* pcm_flags */
+#define SPM_FLAG_DISABLE_INFRA_PDN	BIT(1)
+#define SPM_FLAG_DISABLE_VCORE_DVS	BIT(3)
+#define SPM_FLAG_DISABLE_VCORE_DFS	BIT(4)
+#define SPM_FLAG_DISABLE_SSPM_SRAM_SLEEP BIT(17)
+/* pcm_flags1 */
+#define SPM_FLAG1_ENABLE_BIG_BUCK_OFF	BIT(7)
+#define SPM_FLAG1_ENABLE_BIG_BUCK_ON	BIT(8)
+#define SPM_FLAG1_FORCE_CPU_BUCK_OFF	BIT(9)
+#define SPM_FLAG1_DISABLE_VS1_VOTER	BIT(22)
+#define SPM_FLAG1_DISABLE_VS2_VOTER	BIT(23)
+
+/* PCM timer: 32 kHz ticks; the PCM watchdog fires 30 s after the timer */
+#define PCM_32K_HZ			32768
+#define PCM_WDT_TIMEOUT			(30 * PCM_32K_HZ)
+#define PCM_TIMER_MAX			(U32_MAX - PCM_WDT_TIMEOUT)
+
+/* SPM wake-up events (PCM_REG12 bits) */
+#define WAKE_PCM_TIMER			BIT(0)
+#define WAKE_KP				BIT(2)
+#define WAKE_CONN2AP			BIT(5)
+#define WAKE_EINT			BIT(6)
+#define WAKE_CONN_WDT			BIT(7)
+#define WAKE_CCIF0			BIT(8)
+#define WAKE_SCP			BIT(11)
+#define WAKE_CCIF1			BIT(18)
+#define WAKE_MD2AP_PEER			BIT(23)
+#define WAKE_MD1_WDT			BIT(25)
+#define WAKE_AP2AP_PEER			BIT(26)
+
+/* events of blocks with a Linux interrupt; all others follow the firmware default */
+#define WAKE_DEVICE_EVENTS		(WAKE_KP | WAKE_CONN2AP | WAKE_EINT | WAKE_CONN_WDT | \
+					 WAKE_CCIF0 | WAKE_SCP | WAKE_CCIF1 | WAKE_MD2AP_PEER | \
+					 WAKE_MD1_WDT | WAKE_AP2AP_PEER)
+
+/* SPM registers */
+#define SPM_SRC_REQ			0x0b8
+#define SPM_PCM_REG13_DATA		0x110
+#define SPM_SRC_REQ_STA(n)		(0x114 + 4 * (n))
+#define SPM_WAKEUP_STA			0x140
+#define SPM_PWR_STATUS			0x160
+#define SPM_PC_STA			0x1a4
+#define SPM_SW_FLAG_0			0x600
+#define SPM_SW_RSV_0			0x608	/* wake-up events of the last sleep */
+#define SPM_SW_RSV_4			0x618	/* time with 26 MHz off, 32 kHz ticks */
+#define SPM_SW_RSV_5			0x61c	/* wake-up misc */
+#define SPM_SW_RSV_6			0x620	/* sleep time, 32 kHz ticks */
+#define SPM_DVFS_LEVEL			0x708
+#define SPM_DVFS_STA			0x70c
+#define SPM_PCM_WDT_LATCH_SPARE_0	0x89c	/* firmware debug flags */
+#define SPM_PCM_WDT_LATCH_SPARE_1	0x8a0
+
+/* SSPM mailbox 1: the SPM command pin uses slots 2..9 and interrupt bit 1 */
+#define SSPM_MBOX_IN_IRQ		0x0
+#define SSPM_MBOX_OUT_IRQ		0x4
+#define SSPM_SPM_SLOT			2
+#define SSPM_SPM_SLOTS			8
+#define SSPM_SPM_IRQ			BIT(1)
+#define SSPM_SPM_TAG			0x4d010708	/* 'M', send mailbox, pin 7, 8 slots */
+#define SSPM_CMD_SUSPEND		0
+#define SSPM_CMD_RESUME			1
+
+struct mt6785_spm_wake_irq {
+	u16 spi;
+	u32 events;
+};
+
+/* GIC SPI of a block -> its SPM wake-up events */
+static const struct mt6785_spm_wake_irq mt6785_spm_wake_irqs[] = {
+	{  75, WAKE_KP },				/* keypad */
+	{  77, WAKE_MD1_WDT | WAKE_MD2AP_PEER },	/* modem watchdog */
+	{  78, WAKE_CONN_WDT },				/* connsys watchdog */
+	{ 174, WAKE_CCIF0 },				/* AP CCIF, channel 0 */
+	{ 175, WAKE_CCIF1 },				/* AP CCIF, channel 1 */
+	{ 199, WAKE_AP2AP_PEER },			/* DPMAIF */
+	{ 201, WAKE_SCP },				/* SCP */
+	{ 204, WAKE_EINT },				/* EINT */
+	{ 321, WAKE_CONN2AP },				/* connsys BGF */
+	{ 322, WAKE_CONN2AP },				/* connsys WLAN */
+	{ 323, WAKE_CONN2AP },				/* connsys */
+};
+
+struct mt6785_spm_status {
+	u32 events;		/* SPM_SW_RSV_0 */
+	u32 misc;		/* SPM_SW_RSV_5 */
+	u32 sleep_ticks;	/* SPM_SW_RSV_6 */
+	u32 off26m_ticks;	/* SPM_SW_RSV_4 */
+	u32 debug0;
+	u32 debug1;
+	u32 reg13;
+	u32 req_sta[5];		/* resource requests at the wake-up */
+	u32 wake_src;		/* mask the sleep was entered with */
+	int ret;		/* CPU_SUSPEND result */
+	int sspm_suspend;	/* SSPM answers */
+	int sspm_resume;
+	bool valid;
+};
+
+static bool kick = true;
+module_param(kick, bool, 0444);
+MODULE_PARM_DESC(kick, "start the SPM firmware at boot (default=1)");
 
 static unsigned int spmfw_idx;
-module_param(spmfw_idx, uint, 0644);
-MODULE_PARM_DESC(spmfw_idx, "SPM firmware index for the kick");
+module_param(spmfw_idx, uint, 0444);
+MODULE_PARM_DESC(spmfw_idx, "SPM firmware index passed with the start (default=0)");
 
 static unsigned int dram_rate = 4266;
-module_param(dram_rate, uint, 0644);
-MODULE_PARM_DESC(dram_rate, "DRAM data rate passed with the kick");
+module_param(dram_rate, uint, 0444);
+MODULE_PARM_DESC(dram_rate, "DRAM data rate passed with the start (default=4266)");
 
-static struct dentry *lisbon_spm_dir;
+static unsigned int pcm_flags = SPM_FLAG_DISABLE_INFRA_PDN | SPM_FLAG_DISABLE_VCORE_DVS |
+				SPM_FLAG_DISABLE_VCORE_DFS;
+module_param(pcm_flags, uint, 0644);
+MODULE_PARM_DESC(pcm_flags, "SPM pcm_flags for system suspend");
 
-static int fw_status_show(struct seq_file *s, void *unused)
+static unsigned int pcm_flags1 = SPM_FLAG1_ENABLE_BIG_BUCK_OFF | SPM_FLAG1_ENABLE_BIG_BUCK_ON |
+				 SPM_FLAG1_FORCE_CPU_BUCK_OFF | SPM_FLAG1_DISABLE_VS1_VOTER |
+				 SPM_FLAG1_DISABLE_VS2_VOTER;
+module_param(pcm_flags1, uint, 0644);
+MODULE_PARM_DESC(pcm_flags1, "SPM pcm_flags1 for system suspend");
+
+static unsigned int wake_period = 4800;
+module_param(wake_period, uint, 0644);
+MODULE_PARM_DESC(wake_period, "wake up by the PCM timer after at most this many seconds (default=4800)");
+
+static unsigned int resources;
+module_param(resources, uint, 0644);
+MODULE_PARM_DESC(resources, "SPM resources kept on during system suspend (default=0: none)");
+
+static unsigned int suspend_state = MT6785_SPM_SUSPEND_STATE;
+module_param(suspend_state, uint, 0644);
+MODULE_PARM_DESC(suspend_state, "PSCI power state for system suspend (default=0x01010005)");
+
+static unsigned int wake_extra;
+module_param(wake_extra, uint, 0644);
+MODULE_PARM_DESC(wake_extra, "SPM wake-up events added to the ones derived from the wake-up interrupts");
+
+static void __iomem *sspm_mbox;
+static void __iomem *sspm_mbox_ctrl;
+static struct regmap *spm_regmap;
+static struct irq_domain *gic_domain;
+static struct device_node *gic_np;
+static struct mt6785_spm_status last;
+static u32 sleep_wake_src;
+static u32 fw_wake_src;		/* firmware default, read before the first change */
+static struct dentry *spm_dir;
+
+static unsigned long mt6785_spm_fw_status(void)
 {
 	struct arm_smccc_res res;
 
 	arm_smccc_smc(MTK_SIP_SPM_FIRMWARE_STATUS, 0, 0, 0, 0, 0, 0, 0, &res);
-	seq_printf(s, "%ld\n", (long)res.a0);
+	return res.a0;
+}
 
+static unsigned long mt6785_spm_args(unsigned long cmd, unsigned long a1, unsigned long a2)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_SPM_ARGS, cmd, a1, a2, 0, 0, 0, 0, &res);
+	return res.a0;
+}
+
+static u32 mt6785_spm_read(unsigned int reg)
+{
+	u32 val = 0;
+
+	regmap_read(spm_regmap, reg, &val);
+	return val;
+}
+
+static int mt6785_spm_sspm_cmd(u32 cmd)
+{
+	unsigned int i;
+	u32 val;
+	int ret;
+
+	if (!sspm_mbox)
+		return -ENODEV;
+	if (readl(sspm_mbox_ctrl + SSPM_MBOX_OUT_IRQ) & SSPM_SPM_IRQ)
+		return -EBUSY;
+
+	writel(cmd, sspm_mbox + SSPM_SPM_SLOT * 4);
+	for (i = 1; i < SSPM_SPM_SLOTS; i++)
+		writel(0, sspm_mbox + (SSPM_SPM_SLOT + i) * 4);
+	writel(SSPM_SPM_IRQ, sspm_mbox_ctrl + SSPM_MBOX_IN_IRQ);
+
+	ret = readl_poll_timeout_atomic(sspm_mbox_ctrl + SSPM_MBOX_OUT_IRQ, val,
+					val & SSPM_SPM_IRQ, 1, 200000);
+	if (ret)
+		return ret;
+	writel(SSPM_SPM_IRQ, sspm_mbox_ctrl + SSPM_MBOX_OUT_IRQ);
+
+	return (int)readl(sspm_mbox + SSPM_SPM_SLOT * 4);
+}
+
+static void mt6785_spm_sspm_init(void)
+{
+	struct device_node *np;
+	unsigned int i;
+	u32 tag;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6785-sspm");
+	if (!np || !of_device_is_available(np)) {
+		pr_info("no SSPM, its SRAM stays on in system suspend\n");
+		of_node_put(np);
+		return;
+	}
+	sspm_mbox = of_iomap(np, of_property_match_string(np, "reg-names", "mbox1"));
+	sspm_mbox_ctrl = of_iomap(np, of_property_match_string(np, "reg-names", "mbox1-ctrl"));
+	of_node_put(np);
+	if (!sspm_mbox || !sspm_mbox_ctrl)
+		goto err;
+
+	for (i = 0; i < SSPM_SPM_SLOTS; i++) {
+		tag = readl(sspm_mbox + (SSPM_SPM_SLOT + i) * 4);
+		if (tag != SSPM_SPM_TAG) {
+			pr_warn("SSPM mailbox slot %u: 0x%08x, no SSPM commands\n",
+				SSPM_SPM_SLOT + i, tag);
+			goto err;
+		}
+	}
+	pr_info("SSPM mailbox ready\n");
+	return;
+
+err:
+	if (sspm_mbox)
+		iounmap(sspm_mbox);
+	if (sspm_mbox_ctrl)
+		iounmap(sspm_mbox_ctrl);
+	sspm_mbox = NULL;
+	sspm_mbox_ctrl = NULL;
+}
+
+/* GIC SPI of the interrupt of a device tree node, following chained controllers */
+static int mt6785_spm_node_spi(struct device_node *np, int depth)
+{
+	struct of_phandle_args args;
+	int spi = -ENOENT;
+
+	if (depth > 4 || of_irq_parse_one(np, 0, &args))
+		return -ENOENT;
+
+	if (args.np == gic_np || of_device_is_compatible(args.np, "mediatek,mt6577-sysirq")) {
+		/* GIC binding: <type number flags>, type 0 is an SPI */
+		if (args.args_count == 3 && args.args[0] == 0)
+			spi = args.args[1];
+	} else {
+		spi = mt6785_spm_node_spi(args.np, depth + 1);
+	}
+	of_node_put(args.np);
+
+	return spi;
+}
+
+/* GIC SPI that carries a Linux interrupt */
+static int mt6785_spm_irq_spi(struct irq_data *d)
+{
+	struct device_node *np;
+
+	while (d->parent_data)
+		d = d->parent_data;
+
+	if (d->domain == gic_domain)
+		return d->hwirq >= 32 ? (int)d->hwirq - 32 : -ENOENT;
+
+	/* chained controller: the interrupt of the controller's own node */
+	np = d->domain ? irq_domain_get_of_node(d->domain) : NULL;
+	if (!np)
+		return -ENOENT;
+
+	return mt6785_spm_node_spi(np, 0);
+}
+
+static u32 mt6785_spm_spi_events(int spi)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(mt6785_spm_wake_irqs); i++)
+		if (mt6785_spm_wake_irqs[i].spi == spi)
+			return mt6785_spm_wake_irqs[i].events;
+
+	return 0;
+}
+
+static u32 mt6785_spm_wake_events(struct seq_file *s)
+{
+	struct irq_desc *desc;
+	unsigned int irq;
+	u32 events = 0;
+
+	for_each_irq_desc(irq, desc) {
+		struct irq_data *d = irq_desc_get_irq_data(desc);
+		u32 ev;
+		int spi;
+
+		if (!irqd_is_wakeup_set(d))
+			continue;
+
+		spi = mt6785_spm_irq_spi(d);
+		ev = spi >= 0 ? mt6785_spm_spi_events(spi) : 0;
+		events |= ev;
+		if (s)
+			seq_printf(s, "irq %u hwirq %lu spi %d events 0x%08x\n",
+				   irq, d->hwirq, spi, ev);
+	}
+
+	return events;
+}
+
+static int mt6785_spm_begin(suspend_state_t state)
+{
+	if (mt6785_spm_fw_status() != SPM_FW_RUNNING) {
+		pr_err("SPM firmware not running, no system suspend\n");
+		return -ENODEV;
+	}
+
+	return 0;
+}
+
+static int mt6785_spm_prepare_late(void)
+{
+	struct arm_smccc_res res;
+	u32 events;
+
+	events = mt6785_spm_wake_events(NULL) | READ_ONCE(wake_extra);
+	if (!events) {
+		pr_err("no wake-up source for system suspend\n");
+		return -EINVAL;
+	}
+	/*
+	 * The PCM timer always wakes the system: the PCM watchdog runs 30 s behind it
+	 * and must not fire while the system sleeps.
+	 */
+	events |= fw_wake_src & ~WAKE_DEVICE_EVENTS;
+	events |= WAKE_PCM_TIMER;
+
+	sleep_wake_src = events;
+	arm_smccc_smc(MTK_SIP_SPM_PWR_CTRL_ARGS, SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, events,
+		      0, 0, 0, 0, &res);
+
+	/* the PCM watchdog covers the way into the TF-A and the sleep itself */
+	mt6785_spm_args(SPM_ARGS_PCM_WDT, 1, 30);
+
+	return 0;
+}
+
+static int mt6785_spm_enter(suspend_state_t state)
+{
+	struct arm_smccc_res res;
+	unsigned int period = clamp(READ_ONCE(wake_period), 1U, PCM_TIMER_MAX / PCM_32K_HZ);
+	unsigned int i;
+	u32 timer, flags;
+	int ret;
+
+	if (num_online_cpus() != 1)
+		return -EBUSY;
+
+	flags = READ_ONCE(pcm_flags);
+	if (sspm_mbox)
+		last.sspm_suspend = mt6785_spm_sspm_cmd(SSPM_CMD_SUSPEND);
+	else
+		flags |= SPM_FLAG_DISABLE_SSPM_SRAM_SLEEP;
+
+	timer = period * PCM_32K_HZ;
+
+	arm_smccc_smc(MTK_SIP_SPM_SUSPEND_ARGS, flags, READ_ONCE(pcm_flags1),
+		      timer, READ_ONCE(resources), 0, 0, 0, &res);
+
+	pr_debug("enter 0x%08x: flags 0x%08x 0x%08x timer %u wake 0x%08x, PC_STA 0x%08x SW_FLAG_0 0x%08x\n",
+		 READ_ONCE(suspend_state), flags, READ_ONCE(pcm_flags1), timer,
+		 sleep_wake_src, mt6785_spm_read(SPM_PC_STA), mt6785_spm_read(SPM_SW_FLAG_0));
+
+	ret = psci_cpu_suspend_enter(READ_ONCE(suspend_state));
+
+	if (sspm_mbox)
+		last.sspm_resume = mt6785_spm_sspm_cmd(SSPM_CMD_RESUME);
+
+	last.events = mt6785_spm_read(SPM_SW_RSV_0);
+	last.misc = mt6785_spm_read(SPM_SW_RSV_5);
+	last.sleep_ticks = mt6785_spm_read(SPM_SW_RSV_6);
+	last.off26m_ticks = mt6785_spm_read(SPM_SW_RSV_4);
+	last.debug0 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_0);
+	last.debug1 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_1);
+	last.reg13 = mt6785_spm_read(SPM_PCM_REG13_DATA);
+	for (i = 0; i < ARRAY_SIZE(last.req_sta); i++)
+		last.req_sta[i] = mt6785_spm_read(SPM_SRC_REQ_STA(i));
+	last.wake_src = sleep_wake_src;
+	last.ret = ret;
+	last.valid = true;
+
+	return ret;
+}
+
+static void mt6785_spm_finish(void)
+{
+	u64 ms, off;
+
+	mt6785_spm_args(SPM_ARGS_PCM_WDT, 0, 0);
+
+	if (!last.valid)
+		return;
+	last.valid = false;
+
+	ms = div_u64((u64)last.sleep_ticks * 1000, PCM_32K_HZ);
+	off = last.sleep_ticks ? div_u64((u64)last.off26m_ticks * 100, last.sleep_ticks) : 0;
+	pr_info("suspend %d, wake-up events 0x%08x (misc 0x%08x, enabled 0x%08x), asleep %llu ms, 26 MHz off %llu%%\n",
+		last.ret, last.events, last.misc, last.wake_src, ms, off);
+	pr_info("debug 0x%08x 0x%08x, r13 0x%08x, requests 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x, SSPM %d %d\n",
+		last.debug0, last.debug1, last.reg13, last.req_sta[0], last.req_sta[1],
+		last.req_sta[2], last.req_sta[3], last.req_sta[4], last.sspm_suspend,
+		last.sspm_resume);
+}
+
+static const struct platform_suspend_ops mt6785_spm_suspend_ops = {
+	.valid = suspend_valid_only_mem,
+	.begin = mt6785_spm_begin,
+	.prepare_late = mt6785_spm_prepare_late,
+	.enter = mt6785_spm_enter,
+	.finish = mt6785_spm_finish,
+};
+
+static int fw_status_show(struct seq_file *s, void *unused)
+{
+	seq_printf(s, "%lu\n", mt6785_spm_fw_status());
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(fw_status);
 
-static ssize_t kick_write(struct file *file, const char __user *buf,
-			  size_t count, loff_t *ppos)
+static int wake_sources_show(struct seq_file *s, void *unused)
 {
 	struct arm_smccc_res res;
-	bool kick;
-	int ret;
+	u32 events = mt6785_spm_wake_events(s);
 
-	ret = kstrtobool_from_user(buf, count, &kick);
-	if (ret)
-		return ret;
-	if (!kick)
-		return count;
-	if (!READ_ONCE(allow_kick))
-		return -EPERM;
-
-	arm_smccc_smc(MTK_SIP_SPM_ARGS, SPM_ARGS_SPMFW_IDX_KICK, spmfw_idx,
-		      dram_rate, 0, 0, 0, 0, &res);
-	pr_info("lisbon-spm: firmware kick idx %u rate %u: %ld\n",
-		spmfw_idx, dram_rate, (long)res.a0);
-
-	return count;
+	arm_smccc_smc(MTK_SIP_SPM_GET_PWR_CTRL_ARGS, SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0,
+		      0, 0, 0, 0, &res);
+	seq_printf(s, "derived 0x%08x extra 0x%08x firmware default 0x%08x current 0x%08lx\n",
+		   events, READ_ONCE(wake_extra), fw_wake_src, res.a0);
+	return 0;
 }
+DEFINE_SHOW_ATTRIBUTE(wake_sources);
 
-static const struct file_operations kick_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = kick_write,
-	.llseek = noop_llseek,
-};
-
-static int __init lisbon_spm_init(void)
+static int registers_show(struct seq_file *s, void *unused)
 {
+	static const struct {
+		const char *name;
+		unsigned int reg;
+	} regs[] = {
+		{ "PC_STA", SPM_PC_STA },
+		{ "PWR_STATUS", SPM_PWR_STATUS },
+		{ "SW_FLAG_0", SPM_SW_FLAG_0 },
+		{ "SRC_REQ", SPM_SRC_REQ },
+		{ "SRC_REQ_STA_0", SPM_SRC_REQ_STA(0) },
+		{ "SRC_REQ_STA_1", SPM_SRC_REQ_STA(1) },
+		{ "SRC_REQ_STA_2", SPM_SRC_REQ_STA(2) },
+		{ "SRC_REQ_STA_3", SPM_SRC_REQ_STA(3) },
+		{ "SRC_REQ_STA_4", SPM_SRC_REQ_STA(4) },
+		{ "PCM_REG13_DATA", SPM_PCM_REG13_DATA },
+		{ "WAKEUP_STA", SPM_WAKEUP_STA },
+		{ "DVFS_LEVEL", SPM_DVFS_LEVEL },
+		{ "DVFS_STA", SPM_DVFS_STA },
+		{ "SW_RSV_0", SPM_SW_RSV_0 },
+		{ "SW_RSV_4", SPM_SW_RSV_4 },
+		{ "SW_RSV_5", SPM_SW_RSV_5 },
+		{ "SW_RSV_6", SPM_SW_RSV_6 },
+		{ "WDT_LATCH_SPARE_0", SPM_PCM_WDT_LATCH_SPARE_0 },
+		{ "WDT_LATCH_SPARE_1", SPM_PCM_WDT_LATCH_SPARE_1 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		seq_printf(s, "%-18s 0x%08x\n", regs[i].name, mt6785_spm_read(regs[i].reg));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(registers);
+
+static int __init mt6785_spm_init(void)
+{
+	struct arm_smccc_res res;
+	unsigned long status;
+
 	if (!of_machine_is_compatible("mediatek,mt6785"))
 		return -ENODEV;
 
-	lisbon_spm_dir = debugfs_create_dir("lisbon-spm", NULL);
-	debugfs_create_file("fw_status", 0444, lisbon_spm_dir, NULL,
-			    &fw_status_fops);
-	debugfs_create_file("kick", 0200, lisbon_spm_dir, NULL, &kick_fops);
+	spm_regmap = syscon_regmap_lookup_by_compatible("mediatek,mt6785-scpsys");
+	if (IS_ERR(spm_regmap)) {
+		pr_err("no SPM registers: %ld\n", PTR_ERR(spm_regmap));
+		return PTR_ERR(spm_regmap);
+	}
+
+	gic_np = of_find_compatible_node(NULL, NULL, "arm,gic-v3");
+	if (gic_np)
+		gic_domain = irq_find_matching_fwnode(of_fwnode_handle(gic_np), DOMAIN_BUS_ANY);
+	if (!gic_domain) {
+		pr_err("no GIC interrupt domain\n");
+		of_node_put(gic_np);
+		return -ENODEV;
+	}
+
+	arm_smccc_smc(MTK_SIP_SPM_GET_PWR_CTRL_ARGS, SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0,
+		      0, 0, 0, 0, &res);
+	fw_wake_src = res.a0;
+
+	mt6785_spm_sspm_init();
+
+	status = mt6785_spm_fw_status();
+	if (status == SPM_FW_LOADED && kick) {
+		mt6785_spm_args(SPM_ARGS_SPMFW_IDX_KICK, spmfw_idx, dram_rate);
+		status = mt6785_spm_fw_status();
+		pr_info("SPM firmware started (index %u, DRAM %u): status %lu\n",
+			spmfw_idx, dram_rate, status);
+	}
+
+	if (status == SPM_FW_RUNNING)
+		suspend_set_ops(&mt6785_spm_suspend_ops);
+	else
+		pr_warn("SPM firmware status %lu, keeping the PSCI system suspend\n", status);
+
+	spm_dir = debugfs_create_dir("mt6785-spm", NULL);
+	debugfs_create_file("fw_status", 0444, spm_dir, NULL, &fw_status_fops);
+	debugfs_create_file("wake_sources", 0444, spm_dir, NULL, &wake_sources_fops);
+	debugfs_create_file("registers", 0444, spm_dir, NULL, &registers_fops);
 
 	return 0;
 }
-module_init(lisbon_spm_init);
+late_initcall(mt6785_spm_init);
 
-static void __exit lisbon_spm_exit(void)
-{
-	debugfs_remove_recursive(lisbon_spm_dir);
-}
-module_exit(lisbon_spm_exit);
-
-MODULE_DESCRIPTION("MT6785 SPM firmware diagnostics (lisbon)");
+MODULE_DESCRIPTION("MT6785 system sleep through the SPM firmware");
 MODULE_LICENSE("GPL");
