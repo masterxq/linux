@@ -66,7 +66,13 @@ struct mtk_drm_private {
 	struct drm_atomic_commit *suspend_state;
 	unsigned int mbox_index;
 	struct mtk_drm_private **all_drm_private;
+	/* clocks of a path left running by the bootloader, held until its takeover */
+	struct clk **boot_clks;
+	unsigned int num_boot_clks;
+	unsigned int boot_output;
 };
+
+void mtk_drm_put_boot_path(struct mtk_drm_private *private, unsigned int output);
 
 extern struct platform_driver mtk_disp_aal_driver;
 extern struct platform_driver mtk_disp_ccorr_driver;

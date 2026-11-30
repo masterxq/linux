@@ -417,6 +417,7 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	struct drm_connector_list_iter conn_iter;
 	struct drm_device *dev = mtk_crtc->base.dev;
 	unsigned int width, height, vrefresh, bpc = MTK_MAX_BPC;
+	struct mtk_drm_private *priv;
 	ktime_t sync_start = 0;
 	int ret;
 	int i;
@@ -498,6 +499,13 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	if (sync_start)
 		drm_info(dev, "takeover: path re-programmed %lld us after the start of the blanking\n",
 			 ktime_us_delta(ktime_get(), sync_start));
+
+	/* the components hold their clocks now, drop the ones kept since boot */
+	priv = dev->dev_private;
+	for (i = 0; i < priv->data->mmsys_dev_num; i++)
+		if (priv->all_drm_private[i])
+			mtk_drm_put_boot_path(priv->all_drm_private[i],
+					      mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]->id);
 
 	/* Initially configure all planes */
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
