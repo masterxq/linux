@@ -20,6 +20,47 @@
 #define MT6359_BUCK_MODE_LP		2
 
 /*
+ * Besides the software enable, every buck and most LDOs can be controlled by
+ * the hardware request inputs SRCLKEN0..14 of the PMIC ("HWn" below):
+ *  - OP_EN: bit n hands control to HWn, bit 15 to the software enable
+ *  - OP_CFG (OP_EN + 6): HWn switches the regulator on/off (0) or between
+ *    normal and low-power mode (1)
+ *  - OP_MODE (bucks: own register, bit n; LDOs: CON0, bit 10 + n for HW0..2):
+ *    HWn acts as low-power request (1)
+ * The SoC power manager drops SRCLKEN0 while the system sleeps and raises it
+ * again before the system wakes up.
+ */
+#define MT6359_OP_CFG_OFFSET		0x6
+#define MT6359_OP_SRCLKEN0		BIT(0)
+#define MT6359_LDO_OP_MODE_SRCLKEN0	BIT(10)
+
+/*
+ * struct mt6359_hw_ctrl - hardware control registers of a regulator
+ * @op_en: OP_EN register, 0 if the regulator has none
+ * @op_mode: OP_MODE register (bucks) or CON0 register (LDOs)
+ * @op_mode_srclken0: SRCLKEN0 bit in @op_mode
+ */
+struct mt6359_hw_ctrl {
+	u16 op_en;
+	u16 op_mode;
+	u16 op_mode_srclken0;
+};
+
+#define MT6359_BUCK_HW_CTRL(_name)				\
+[MT6359_ID_##_name] = {						\
+	.op_en = MT6359_BUCK_##_name##_OP_EN,			\
+	.op_mode = MT6359_BUCK_##_name##_OP_MODE,		\
+	.op_mode_srclken0 = MT6359_OP_SRCLKEN0,			\
+}
+
+#define MT6359_LDO_HW_CTRL(_name)				\
+[MT6359_ID_##_name] = {						\
+	.op_en = MT6359_LDO_##_name##_OP_EN,			\
+	.op_mode = MT6359_LDO_##_name##_CON0,			\
+	.op_mode_srclken0 = MT6359_LDO_OP_MODE_SRCLKEN0,	\
+}
+
+/*
  * MT6359 regulators' information
  *
  * @desc: standard fields of regulator description.
@@ -89,6 +130,7 @@ struct mt6359_regulator_info {
 		.vsel_mask = _vsel_mask,			\
 		.enable_reg = _enable_reg,			\
 		.enable_mask = BIT(0),				\
+		.of_map_mode = mt6359_ldo_map_mode,	\
 	},							\
 	.status_reg = _status_reg,				\
 	.qi = BIT(0),						\
@@ -114,6 +156,7 @@ struct mt6359_regulator_info {
 		.enable_reg = _enable_reg,			\
 		.enable_mask = BIT(_enable_mask),		\
 		.enable_time = _en_delay,			\
+		.of_map_mode = mt6359_ldo_map_mode,	\
 	},							\
 	.status_reg = _status_reg,				\
 	.qi = BIT(0),						\
@@ -136,6 +179,7 @@ struct mt6359_regulator_info {
 		.enable_reg = _enable_reg,		\
 		.enable_mask = BIT(0),			\
 		.fixed_uV = (_fixed_volt),		\
+		.of_map_mode = mt6359_ldo_map_mode,	\
 	},						\
 	.status_reg = _status_reg,			\
 	.qi = BIT(0),					\
@@ -261,6 +305,18 @@ static inline unsigned int mt6359_map_mode(unsigned int mode)
 		return REGULATOR_MODE_NORMAL;
 	case MT6359_BUCK_MODE_FORCE_PWM:
 		return REGULATOR_MODE_FAST;
+	case MT6359_BUCK_MODE_LP:
+		return REGULATOR_MODE_IDLE;
+	default:
+		return REGULATOR_MODE_INVALID;
+	}
+}
+
+static inline unsigned int mt6359_ldo_map_mode(unsigned int mode)
+{
+	switch (mode) {
+	case MT6359_BUCK_MODE_NORMAL:
+		return REGULATOR_MODE_NORMAL;
 	case MT6359_BUCK_MODE_LP:
 		return REGULATOR_MODE_IDLE;
 	default:
@@ -723,6 +779,48 @@ static const struct mt6359_regulator_info mt6359_regulators[] = {
 	MT6359_LDO_NOOP("ldo_vcn33_2_wifi", VCN33_2_WIFI, "LDO_VCN33_2"),
 };
 
+/* The array is indexed by id(MT6359_ID_XXX) */
+static const struct mt6359_hw_ctrl mt6359_hw_ctrl[MT6359_MAX_REGULATOR] = {
+	MT6359_BUCK_HW_CTRL(VS1),
+	MT6359_BUCK_HW_CTRL(VGPU11),
+	MT6359_BUCK_HW_CTRL(VMODEM),
+	MT6359_BUCK_HW_CTRL(VPU),
+	MT6359_BUCK_HW_CTRL(VCORE),
+	MT6359_BUCK_HW_CTRL(VS2),
+	MT6359_BUCK_HW_CTRL(VPROC2),
+	MT6359_BUCK_HW_CTRL(VPROC1),
+	MT6359_LDO_HW_CTRL(VAUD18),
+	MT6359_LDO_HW_CTRL(VSIM1),
+	MT6359_LDO_HW_CTRL(VIBR),
+	MT6359_LDO_HW_CTRL(VRF12),
+	MT6359_LDO_HW_CTRL(VUSB),
+	MT6359_LDO_HW_CTRL(VSRAM_PROC2),
+	MT6359_LDO_HW_CTRL(VIO18),
+	MT6359_LDO_HW_CTRL(VCAMIO),
+	MT6359_LDO_HW_CTRL(VCN18),
+	MT6359_LDO_HW_CTRL(VFE28),
+	MT6359_LDO_HW_CTRL(VCN13),
+	MT6359_LDO_HW_CTRL(VCN33_1),
+	MT6359_LDO_HW_CTRL(VAUX18),
+	MT6359_LDO_HW_CTRL(VSRAM_OTHERS),
+	MT6359_LDO_HW_CTRL(VEFUSE),
+	MT6359_LDO_HW_CTRL(VXO22),
+	MT6359_LDO_HW_CTRL(VRFCK),
+	MT6359_LDO_HW_CTRL(VBIF28),
+	MT6359_LDO_HW_CTRL(VIO28),
+	MT6359_LDO_HW_CTRL(VEMC),
+	MT6359_LDO_HW_CTRL(VCN33_2),
+	MT6359_LDO_HW_CTRL(VA12),
+	MT6359_LDO_HW_CTRL(VA09),
+	MT6359_LDO_HW_CTRL(VRF18),
+	MT6359_LDO_HW_CTRL(VSRAM_MD),
+	MT6359_LDO_HW_CTRL(VUFS),
+	MT6359_LDO_HW_CTRL(VM18),
+	MT6359_LDO_HW_CTRL(VBBCK),
+	MT6359_LDO_HW_CTRL(VSRAM_PROC1),
+	MT6359_LDO_HW_CTRL(VSIM2),
+};
+
 static const struct mt6359_regulator_info mt6359p_regulators[] = {
 	MT6359_BUCK("buck_vs1", VS1, "vsys-vs1", 800000, 2200000, 12500,
 		    MT6359_RG_BUCK_VS1_EN_ADDR,
@@ -1035,12 +1133,54 @@ static int mt6359_sync_vcn33_setting(struct device *dev, unsigned int idx)
 	return 0;
 }
 
+/*
+ * A regulator with the suspend-to-RAM mode "low power" follows SRCLKEN0: it
+ * stays in normal mode while the SoC is awake and the PMIC moves it to its
+ * low-power mode while the SoC sleeps. "normal" removes the SRCLKEN0 control
+ * the bootloader may have set up.
+ */
+static int mt6359_set_sleep_mode(struct regulator_dev *rdev,
+				 const struct mt6359_hw_ctrl *hw)
+{
+	unsigned int mode = rdev->constraints->state_mem.mode;
+	struct regmap *regmap = rdev->regmap;
+	int ret;
+
+	if (!mode)
+		return 0;
+
+	if (!hw || !hw->op_en) {
+		dev_warn(&rdev->dev, "no hardware control for the suspend mode\n");
+		return 0;
+	}
+
+	switch (mode) {
+	case REGULATOR_MODE_IDLE:
+		ret = regmap_set_bits(regmap, hw->op_mode, hw->op_mode_srclken0);
+		if (ret)
+			return ret;
+
+		ret = regmap_set_bits(regmap, hw->op_en + MT6359_OP_CFG_OFFSET,
+				      MT6359_OP_SRCLKEN0);
+		if (ret)
+			return ret;
+
+		return regmap_set_bits(regmap, hw->op_en, MT6359_OP_SRCLKEN0);
+	case REGULATOR_MODE_NORMAL:
+		return regmap_clear_bits(regmap, hw->op_en, MT6359_OP_SRCLKEN0);
+	default:
+		dev_warn(&rdev->dev, "unsupported suspend mode %u\n", mode);
+		return 0;
+	}
+}
+
 static int mt6359_regulator_probe(struct platform_device *pdev)
 {
 	struct mt6397_chip *mt6397 = dev_get_drvdata(pdev->dev.parent);
 	struct regulator_config config = {};
 	struct regulator_dev *rdev;
 	const struct mt6359_regulator_info *mt6359_info;
+	const struct mt6359_hw_ctrl *hw_ctrl;
 	const char *vio18_name, *vcn33_1_name, *vcn33_2_name;
 	int i, hw_ver, ret;
 
@@ -1050,11 +1190,13 @@ static int mt6359_regulator_probe(struct platform_device *pdev)
 
 	if (hw_ver >= MT6359P_CHIP_VER) {
 		mt6359_info = mt6359p_regulators;
+		hw_ctrl = NULL;
 		ret = mt6359_sync_vcn33_setting(&pdev->dev, 1);
 		if (ret)
 			return ret;
 	} else {
 		mt6359_info = mt6359_regulators;
+		hw_ctrl = mt6359_hw_ctrl;
 		ret = mt6359_sync_vcn33_setting(&pdev->dev, 0);
 		if (ret)
 			return ret;
@@ -1113,6 +1255,12 @@ static int mt6359_regulator_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "failed to register %s\n", mt6359_info->desc.name);
 			return PTR_ERR(rdev);
 		}
+
+		ret = mt6359_set_sleep_mode(rdev, hw_ctrl ? &hw_ctrl[i] : NULL);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "failed to set the suspend mode of %s\n",
+					     mt6359_info->desc.name);
 
 		/* Save vio18 name for vbbck */
 		if (i == MT6359_ID_VIO18)
