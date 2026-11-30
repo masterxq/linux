@@ -573,6 +573,8 @@ int connac1_glue_probe(struct platform_device *pdev)
 	connac1_diag_probe(pdev);
 	dev_info(&pdev->dev, "consys EMI %pa size 0x%zx\n", &base, size);
 
+	/* WoWLAN: the WLAN interrupt reports system wakeups of this device */
+	device_init_wakeup(&pdev->dev, true);
 	pm_runtime_set_autosuspend_delay(&pdev->dev, CONNAC1_AUTOSUSPEND_MS);
 	pm_runtime_use_autosuspend(&pdev->dev);
 	WRITE_ONCE(connac1_dev, &pdev->dev);
@@ -628,6 +630,7 @@ void connac1_glue_remove(struct platform_device *pdev)
 	connac1_glue_func_off();
 	mutex_unlock(&connac1_sysfs_lock);
 	connac1_diag_remove();
+	device_init_wakeup(&pdev->dev, false);
 	connac1_put(connac1_cs);
 	connac1_cs = NULL;
 }
