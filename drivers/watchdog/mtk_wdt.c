@@ -68,6 +68,14 @@
 
 #define WDT_SWSYSRST_EN		0xfc
 
+/* reset requests from other blocks: enable and interrupt (instead of reset) mode */
+#define WDT_REQ_MODE		0x30
+#define WDT_REQ_MODE_KEY	0x33000000
+#define WDT_REQ_IRQ_EN		0x34
+#define WDT_REQ_IRQ_KEY		0x44000000
+#define WDT_REQ_KEY_MASK	GENMASK(31, 24)
+#define WDT_REQ_SPM_SCPSYS	BIT(1)	/* watchdog of the SPM PCM firmware */
+
 #define DRV_NAME		"mtk-wdt"
 #define DRV_VERSION		"1.0"
 
@@ -102,6 +110,8 @@ struct mtk_wdt_dev {
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
+	bool has_spm_req;
+	bool spm_req_on;
 	void __iomem *gpt_base;		/* sleep feed, NULL without one */
 	unsigned int gpt_ch;
 	bool gpt_running;
@@ -110,6 +120,7 @@ struct mtk_wdt_dev {
 struct mtk_wdt_data {
 	int toprgu_sw_rst_num;
 	bool has_swsysrst_en;
+	bool has_spm_req;
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -122,6 +133,7 @@ static const struct mtk_wdt_data mt6735_data = {
 
 static const struct mtk_wdt_data mt6785_data = {
 	.toprgu_sw_rst_num = MT6785_TOPRGU_RST_NUM,
+	.has_spm_req = true,
 };
 
 static const struct mtk_wdt_data mt6795_data = {
@@ -682,6 +694,7 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 			return err;
 
 		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
+		mtk_wdt->has_spm_req = wdt_data->has_spm_req;
 	}
 
 	return 0;
@@ -720,10 +733,33 @@ static void mtk_wdt_hang_test(unsigned int where)
 #endif
 
 /*
+ * Let the watchdog of the SPM firmware reset the system. In system sleep
+ * states other than suspend-to-idle the SPM firmware sleeps the SoC and arms
+ * its own PCM watchdog; the TOPRGU turns its request into a system reset only
+ * while the SPM request is enabled in reset mode.
+ */
+static void mtk_wdt_spm_req(struct mtk_wdt_dev *mtk_wdt, bool on)
+{
+	void __iomem *base = mtk_wdt->wdt_base;
+	u32 reg;
+
+	reg = readl(base + WDT_REQ_IRQ_EN) & ~(WDT_REQ_KEY_MASK | WDT_REQ_SPM_SCPSYS);
+	writel(reg | WDT_REQ_IRQ_KEY, base + WDT_REQ_IRQ_EN);
+
+	reg = readl(base + WDT_REQ_MODE) & ~(WDT_REQ_KEY_MASK | WDT_REQ_SPM_SCPSYS);
+	if (on)
+		reg |= WDT_REQ_SPM_SCPSYS;
+	writel(reg | WDT_REQ_MODE_KEY, base + WDT_REQ_MODE);
+
+	mtk_wdt->spm_req_on = on;
+}
+
+/*
  * Stop and restart the watchdog in the noirq phases: it then keeps counting
  * while the other devices suspend and resume, so a driver that hangs there
  * ends in a reset instead of a dead system. In suspend-to-idle with a sleep
  * timer it keeps running in between too, fed by mtk_wdt_sleep_feed_isr().
+ * In the other sleep states the PCM watchdog of the SPM firmware takes over.
  */
 static int mtk_wdt_suspend(struct device *dev)
 {
@@ -761,6 +797,9 @@ static int mtk_wdt_suspend(struct device *dev)
 		return 0;
 	}
 
+	if (mtk_wdt->has_spm_req && pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		mtk_wdt_spm_req(mtk_wdt, true);
+
 	mtk_wdt_stop(wdd);
 
 	return 0;
@@ -772,6 +811,9 @@ static int mtk_wdt_resume(struct device *dev)
 
 	if (mtk_wdt->gpt_running)
 		mtk_wdt_sleep_feed_stop(mtk_wdt);
+
+	if (mtk_wdt->spm_req_on)
+		mtk_wdt_spm_req(mtk_wdt, false);
 
 	if (watchdog_active(&mtk_wdt->wdt_dev)) {
 		mtk_wdt_start(&mtk_wdt->wdt_dev);
