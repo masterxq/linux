@@ -282,6 +282,7 @@ struct mt6382 {
 	bool tx_writes;				/* TX command queue may be written */
 	bool bridge_off;			/* reinit: bridge powered down, next enable inits */
 	bool recovering;			/* bridge writes of a re-initialisation */
+	bool bridge_lost;			/* path reset of a bridge that does not answer */
 
 	/* monitor of the running bridge and reset of the display path */
 	struct delayed_work monitor_work;
@@ -1279,6 +1280,7 @@ struct mt6382_seq_op {
 #define MT6382_PHYLDO1_LP_EN		BIT(29)
 #define MT6382_LDO_READY		0x300	/* LDO_STATUS bits set_LDO_on waits for */
 #define MT6382_TX_INTSTA_ULPS_POLL	0x2100c	/* power-off: timeout only warns, like the vendor */
+#define MT6382_POLL_MAX_MS		2000	/* time cap of one poll step */
 
 /*
  * Diagnostics of the last re-initialisation (debugfs mt6382/reinit_trace):
@@ -1462,6 +1464,7 @@ static int mt6382_seq_run(struct mt6382 *m, const struct mt6382_seq_op *ops,
 {
 	unsigned int i, t, hit = 0;
 	u32 v = 0, wr = 0;
+	ktime_t end;
 	int ret = 0;
 
 	mutex_lock(&m->lock);
@@ -1486,11 +1489,19 @@ static int mt6382_seq_run(struct mt6382 *m, const struct mt6382_seq_op *ops,
 			fsleep(o->delay_us);
 			break;
 		case MT6382_SEQ_POLL:
+			/*
+			 * The tries count like in the vendor driver; the time
+			 * cap only matters for a bridge that answers with
+			 * garbage, where every read takes its full time.
+			 */
+			end = ktime_add_ms(ktime_get(), MT6382_POLL_MAX_MS);
 			for (t = 0, hit = 0; t < o->tries; t++) {
 				ret = mt6382_read32_locked(m, o->addr, &v);
 				if (ret)
 					break;
 				if ((v & o->mask) == o->val && ++hit >= o->stable)
+					break;
+				if (ktime_after(ktime_get(), end))
 					break;
 				fsleep(o->delay_us);
 			}
@@ -1541,6 +1552,17 @@ static int mt6382_read32(struct mt6382 *m, u32 addr, u32 *val)
 	return ret;
 }
 
+/* the bridge answers over SPI with its chip ID (it may have lost its SPI set-up) */
+static bool mt6382_answers(struct mt6382 *m)
+{
+	int ret;
+
+	mutex_lock(&m->lock);
+	ret = mt6382_read_chip_id_locked(m);
+	mutex_unlock(&m->lock);
+	return !ret;
+}
+
 /* TX command queue writes, only while the TX is in command mode */
 static int mt6382_tx_write32(struct mt6382 *m, u32 addr, u32 val)
 {
@@ -1580,6 +1602,8 @@ static ssize_t mt6382_panel_host_transfer(struct mipi_dsi_host *host,
 
 	if (msg->rx_len)
 		return -EOPNOTSUPP;
+	if (m->bridge_lost)
+		return -ENODEV;
 	ret = mipi_dsi_create_packet(&pkt, msg);
 	if (ret)
 		return ret;
@@ -1778,8 +1802,11 @@ static int mt6382_reinit_once(struct mt6382 *m, bool *panel_touched)
 	*panel_touched = false;
 	mt6382_snapshot(m, "before power-off");
 	/* host lanes are in LP-11 now: CRTC enable powered the SoC DSI on */
-	if (MT6382_SEQ(m, power_off))
+	if (!mt6382_answers(m))
+		dev_warn(m->dev, "enable: bridge does not answer, power-off skipped, the reset follows\n");
+	else if (MT6382_SEQ(m, power_off))
 		dev_warn(m->dev, "enable: bridge power-off before the init incomplete\n");
+	m->bridge_lost = false;
 	mt6382_snapshot(m, "after power-off");
 	ret = mt6382_reinit_reset(m);
 	if (!ret) {
@@ -1838,12 +1865,10 @@ static void mt6382_monitor_work(struct work_struct *work)
 	unsigned int period = READ_ONCE(recover_check_ms);
 	unsigned int max = READ_ONCE(recover_max);
 	const char *why = NULL;
-	u32 id = 0;
 
 	if (m->bridge_off)
 		why = "bridge not initialised";
-	else if (mt6382_read32(m, MT6382_REG_CHIP_ID, &id) ||
-		 (id & MT6382_CHIP_ID_MASK) != MT6382_CHIP_ID_VAL)
+	else if (!mt6382_answers(m))
 		why = "no answer over SPI";
 	else if (!mt6382_tx_video_running(m))
 		why = "TX or RX not in video mode";
@@ -2001,7 +2026,10 @@ static void mt6382_bridge_disable(struct drm_bridge *bridge,
 		return;
 
 	m->recovering = true;
-	if (MT6382_SEQ(m, tx_command))
+	m->bridge_lost = path_reset && !mt6382_answers(m);
+	if (m->bridge_lost)
+		dev_warn(m->dev, "disable: bridge does not answer, panel off without commands\n");
+	else if (MT6382_SEQ(m, tx_command))
 		dev_warn(m->dev, "disable: TX stop failed, switching the panel off anyway\n");
 	m->tx_writes = true;
 	drm_panel_unprepare(m->panel);
