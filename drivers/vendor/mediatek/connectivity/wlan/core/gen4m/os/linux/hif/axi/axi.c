@@ -345,6 +345,13 @@ static irqreturn_t mtk_axi_interrupt(int irq, void *dev_instance)
 	}
 
 	connac1_diag_irq();
+	/*
+	 * lisbon: with WoWLAN the line wakes the system; report it as a wakeup
+	 * event of the device so that user space can tell why it woke up
+	 */
+	if (prGlueInfo->fgIsInSuspendMode && prGlueInfo->rHifInfo.fgIrqWake &&
+	    prGlueInfo->rHifInfo.pdev)
+		pm_wakeup_dev_event(&prGlueInfo->rHifInfo.pdev->dev, 0, false);
 	prGlueInfo->u8HifIntTime = sched_clock();
 	GLUE_INC_REF_CNT(prGlueInfo->prAdapter->rHifStats.u4HwIsrCount);
 	halDisableInterrupt(prGlueInfo->prAdapter);
