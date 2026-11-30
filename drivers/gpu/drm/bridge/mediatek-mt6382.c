@@ -16,11 +16,12 @@
  * By default the driver does not reset, power or clock the chip and normally only issues read
  * commands (CR/RD/RS). Everything that changes the state of the chip - register writes (CW/WD), the
  * "write status" and "config type" commands - is refused unless the module parameter "allow_writes"
- * is set. There are two exceptions. "init_on_cfg_error": if the read-only chip ID read fails in the
- * config phase, the driver runs exactly the vendor spislv_init() sequence once (CT, SPISLV_CTRL,
- * DRV_CFG0) and reads again. And the 26 MHz clock output for an NFC controller: with
+ * is set. There are three exceptions. "init_on_cfg_error": if the read-only chip ID read fails in
+ * the config phase, the driver runs exactly the vendor spislv_init() sequence once (CT,
+ * SPISLV_CTRL, DRV_CFG0) and reads again. The 26 MHz clock output for an NFC controller: with
  * "mediatek,nfc-clkreq-gpios" the output follows the clock request line of that controller (bit
- * NFC_CK_OUT_EN in CKBUF_CTRL, read-modify-write), independent of the display path.
+ * NFC_CK_OUT_EN in CKBUF_CTRL, read-modify-write), independent of the display path. And the
+ * recovery ("recover", see there): a reset of the display path re-initialises bridge and panel.
  *
  * The driver stays bound even when the bridge does not answer, so that the SPI parameters can be
  * varied through debugfs.
@@ -65,9 +66,12 @@
 #include <linux/workqueue.h>
 
 #include <drm/drm_atomic_state_helper.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_bridge.h>
+#include <drm/drm_bridge_helper.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
 #include <video/mipi_display.h>
@@ -277,6 +281,12 @@ struct mt6382 {
 	bool takeover_pending;			/* first enable keeps the bridge as it is */
 	bool tx_writes;				/* TX command queue may be written */
 	bool bridge_off;			/* reinit: bridge powered down, next enable inits */
+	bool recovering;			/* bridge writes of a re-initialisation */
+
+	/* monitor of the running bridge and reset of the display path */
+	struct delayed_work monitor_work;
+	struct work_struct reset_work;
+	unsigned int resets;			/* resets in a row without a good check */
 
 	/* reinit: RESETB (GPIO32), requested at the first re-initialisation only */
 	struct gpio_desc *reset_gpio;
@@ -311,7 +321,8 @@ static void mt6382_decode_status(u8 s, char *buf, size_t len)
 static bool mt6382_may_write(struct mt6382 *m, const char *what, u32 addr,
 			     bool init_ok)
 {
-	if (READ_ONCE(allow_writes) || (init_ok && m->init_running) || m->scoped_write)
+	if (READ_ONCE(allow_writes) || (init_ok && m->init_running) || m->scoped_write ||
+	    m->recovering)
 		return true;
 
 	m->refused++;
@@ -1077,6 +1088,50 @@ static int mt6382_set_init(void *data, u64 val)
 }
 DEFINE_DEBUGFS_ATTRIBUTE(mt6382_init_fops, NULL, mt6382_set_init, "%llu\n");
 
+/* RESETB (GPIO32) is requested at its first use only: the takeover leaves the pin alone */
+static int mt6382_get_reset_gpio(struct mt6382 *m)
+{
+	struct gpio_desc *g;
+
+	if (m->reset_gpio_tried)
+		return 0;
+	m->reset_gpio_tried = true;
+	/* "as is": requesting switches the pin to GPIO mode (vendor pinmux 0x2000: mode 0) */
+	g = devm_gpiod_get_optional(m->dev, "reset", GPIOD_ASIS);
+	if (IS_ERR(g))
+		return dev_err_probe(m->dev, PTR_ERR(g), "reset gpio\n");
+	m->reset_gpio = g;
+	return 0;
+}
+
+/*
+ * Fault injection for the recovery (allow_writes only): writing 1 pulses
+ * RESETB, the bridge loses its whole state like after a supply dip.
+ */
+static int mt6382_set_inject(void *data, u64 val)
+{
+	struct mt6382 *m = data;
+	int ret;
+
+	if (!READ_ONCE(allow_writes))
+		return -EPERM;
+	if (val != 1)
+		return -EINVAL;
+	ret = mt6382_get_reset_gpio(m);
+	if (ret)
+		return ret;
+	if (!m->reset_gpio)
+		return -ENODEV;
+	ret = gpiod_direction_output(m->reset_gpio, 1);
+	if (ret)
+		return ret;
+	usleep_range(100, 200);
+	gpiod_set_value_cansleep(m->reset_gpio, 0);
+	dev_warn(m->dev, "debugfs: RESETB pulsed (fault injection)\n");
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(mt6382_inject_fops, NULL, mt6382_set_inject, "%llu\n");
+
 static void mt6382_debugfs_init(struct mt6382 *m)
 {
 	struct dentry *d = debugfs_create_dir("mt6382", NULL);
@@ -1101,6 +1156,7 @@ static void mt6382_debugfs_init(struct mt6382 *m)
 	debugfs_create_file_unsafe("ct", 0200, d, m, &mt6382_ct_fops);
 	debugfs_create_file_unsafe("ws", 0200, d, m, &mt6382_ws_fops);
 	debugfs_create_file_unsafe("init", 0200, d, m, &mt6382_init_fops);
+	debugfs_create_file_unsafe("inject", 0200, d, m, &mt6382_inject_fops);
 }
 
 /* ---------------------------------------------------------------------- DRM */
@@ -1160,6 +1216,30 @@ static uint reinit_retries = 1;
 module_param(reinit_retries, uint, 0644);
 MODULE_PARM_DESC(reinit_retries,
 		 "Further complete attempts (power-off, reset, bring-up) if the bridge part fails before the panel init (default: 1)");
+
+/*
+ * Recovery ("recover", default on, independent of allow_writes): a modeset
+ * that keeps the CRTC active is a reset of the display path (requested by the
+ * bridge monitor below or by the CRTC when its output link stalls). Then the
+ * disable/enable pair switches bridge and panel off and brings them up again
+ * as with reinit, instead of keeping their state; the bridge is written for
+ * that only. The monitor checks the running bridge every recover_check_ms,
+ * read-only: SPI answer with the chip ID, TX started in video mode, RX in IPI
+ * mode. A bridge that lost its state (reset, supply dip) fails the check and
+ * the path is reset, at most recover_max times in a row without a good check.
+ */
+static bool recover = true;
+module_param(recover, bool, 0644);
+MODULE_PARM_DESC(recover,
+		 "Re-initialise bridge and panel when the display path is reset or the bridge monitor finds the bridge broken (default: on)");
+
+static uint recover_check_ms = 2000;
+module_param(recover_check_ms, uint, 0644);
+MODULE_PARM_DESC(recover_check_ms, "Bridge monitor period while the display is on (ms), 0 = off (default: 2000)");
+
+static uint recover_max = 3;
+module_param(recover_max, uint, 0644);
+MODULE_PARM_DESC(recover_max, "Path resets in a row without a good check before the monitor gives up (default: 3)");
 
 enum mt6382_seq_type {
 	MT6382_SEQ_W,
@@ -1640,16 +1720,9 @@ static int mt6382_reinit_reset(struct mt6382 *m)
 		dev_info(m->dev, "reinit: no reset pulse (reinit_reset=0)\n");
 		return 0;
 	}
-	if (!m->reset_gpio_tried) {
-		struct gpio_desc *g;
-
-		m->reset_gpio_tried = true;
-		/* "as is": requesting switches the pin to GPIO mode (vendor pinmux 0x2000: mode 0) */
-		g = devm_gpiod_get_optional(m->dev, "reset", GPIOD_ASIS);
-		if (IS_ERR(g))
-			return dev_err_probe(m->dev, PTR_ERR(g), "reinit: reset gpio\n");
-		m->reset_gpio = g;
-	}
+	ret = mt6382_get_reset_gpio(m);
+	if (ret)
+		return ret;
 	if (!m->reset_gpio) {
 		dev_warn(m->dev, "reinit: no reset-gpios in DT, bring-up without reset\n");
 		return 0;
@@ -1735,6 +1808,80 @@ static int mt6382_reinit_once(struct mt6382 *m, bool *panel_touched)
 	return ret;
 }
 
+static void mt6382_reset_work(struct work_struct *work)
+{
+	struct mt6382 *m = container_of(work, struct mt6382, reset_work);
+	struct drm_modeset_acquire_ctx ctx;
+	int ret, idx;
+
+	if (!drm_bridge_enter(&m->bridge, &idx))
+		return;
+
+	drm_modeset_acquire_init(&ctx, 0);
+retry:
+	ret = drm_bridge_helper_reset_crtc(&m->bridge, &ctx);
+	if (ret == -EDEADLK) {
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	if (ret)
+		dev_err(m->dev, "monitor: resetting the display path failed: %d\n", ret);
+
+	drm_bridge_exit(idx);
+}
+
+static void mt6382_monitor_work(struct work_struct *work)
+{
+	struct mt6382 *m = container_of(to_delayed_work(work), struct mt6382, monitor_work);
+	unsigned int period = READ_ONCE(recover_check_ms);
+	unsigned int max = READ_ONCE(recover_max);
+	const char *why = NULL;
+	u32 id = 0;
+
+	if (m->bridge_off)
+		why = "bridge not initialised";
+	else if (mt6382_read32(m, MT6382_REG_CHIP_ID, &id) ||
+		 (id & MT6382_CHIP_ID_MASK) != MT6382_CHIP_ID_VAL)
+		why = "no answer over SPI";
+	else if (!mt6382_tx_video_running(m))
+		why = "TX or RX not in video mode";
+
+	if (!why) {
+		m->resets = 0;
+		if (period)
+			queue_delayed_work(system_freezable_wq, &m->monitor_work,
+					   msecs_to_jiffies(period));
+		return;
+	}
+
+	if (!READ_ONCE(recover))
+		return;
+	if (m->resets >= max) {
+		dev_err(m->dev, "monitor: %s after %u path resets, giving up\n", why, m->resets);
+		return;
+	}
+	m->resets++;
+	dev_warn(m->dev, "monitor: %s, resetting the display path (%u of %u)\n",
+		 why, m->resets, max);
+	queue_work(system_freezable_wq, &m->reset_work);
+}
+
+static void mt6382_monitor_start(struct mt6382 *m)
+{
+	unsigned int period = READ_ONCE(recover_check_ms);
+
+	if (READ_ONCE(recover) && period)
+		queue_delayed_work(system_freezable_wq, &m->monitor_work,
+				   msecs_to_jiffies(period));
+}
+
+static void mt6382_monitor_stop(struct mt6382 *m)
+{
+	cancel_delayed_work_sync(&m->monitor_work);
+}
+
 static void mt6382_bridge_pre_enable(struct drm_bridge *bridge,
 				     struct drm_atomic_commit *state)
 {
@@ -1760,6 +1907,7 @@ static void mt6382_bridge_pre_enable(struct drm_bridge *bridge,
 			memset(m->trace, 0, sizeof(*m->trace));
 			m->trace->run = run;
 		}
+		m->recovering = true;
 		for (attempt = 0; attempt <= retries; attempt++) {
 			if (attempt)
 				dev_warn(m->dev, "enable: re-initialisation attempt %u of %u\n",
@@ -1768,6 +1916,7 @@ static void mt6382_bridge_pre_enable(struct drm_bridge *bridge,
 			if (!ret || panel_touched)
 				break;
 		}
+		m->recovering = false;
 		if (m->trace)
 			m->trace->result = ret;
 		if (ret) {
@@ -1793,11 +1942,12 @@ static void mt6382_bridge_enable(struct drm_bridge *bridge,
 	struct mt6382 *m = bridge_to_mt6382(bridge);
 
 	m->takeover_pending = false;
+	mt6382_monitor_start(m);
 	if (m->bridge_off) {
 		/*
 		 * The re-initialisation failed: do not power and reset the panel
 		 * half-way (that also resets the touch part of the TDDI chip)
-		 * and keep the backlight off.
+		 * and keep the backlight off. The monitor tries again.
 		 */
 		dev_warn(m->dev, "enable: bridge not initialised, panel and backlight stay off\n");
 		return;
@@ -1812,10 +1962,28 @@ static void mt6382_bridge_enable(struct drm_bridge *bridge,
 	drm_panel_enable(m->panel);
 }
 
+/* a modeset that keeps the CRTC active: a reset of the display path */
+static bool mt6382_path_reset(struct mt6382 *m, struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *conn_state;
+	struct drm_connector *conn;
+	struct drm_crtc_state *crtc_state;
+
+	conn = drm_atomic_get_old_connector_for_encoder(state, m->bridge.encoder);
+	if (!conn)
+		return false;
+	conn_state = drm_atomic_get_old_connector_state(state, conn);
+	if (!conn_state || !conn_state->crtc)
+		return false;
+	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+	return crtc_state && crtc_state->active;
+}
+
 static void mt6382_bridge_disable(struct drm_bridge *bridge,
 				  struct drm_atomic_commit *state)
 {
 	struct mt6382 *m = bridge_to_mt6382(bridge);
+	bool path_reset = READ_ONCE(recover) && mt6382_path_reset(m, state);
 
 	/*
 	 * Without reinit, "off" is the backlight only: panel and bridge stay
@@ -1827,17 +1995,21 @@ static void mt6382_bridge_disable(struct drm_bridge *bridge,
 	 * host lanes are known to be in LP-11 (the CRTC is disabled after the
 	 * bridge chain, there is no later bridge hook).
 	 */
+	mt6382_monitor_stop(m);
 	drm_panel_disable(m->panel);
-	if (!READ_ONCE(reinit) || !READ_ONCE(allow_writes))
+	if (!path_reset && (!READ_ONCE(reinit) || !READ_ONCE(allow_writes)))
 		return;
 
+	m->recovering = true;
 	if (MT6382_SEQ(m, tx_command))
 		dev_warn(m->dev, "disable: TX stop failed, switching the panel off anyway\n");
 	m->tx_writes = true;
 	drm_panel_unprepare(m->panel);
 	m->tx_writes = false;
+	m->recovering = false;
 	m->bridge_off = true;
-	dev_info(m->dev, "disable: TX stopped, panel off (reinit)\n");
+	dev_info(m->dev, "disable: TX stopped, panel off (%s)\n",
+		 path_reset ? "path reset, bridge and panel are set up again" : "reinit");
 }
 
 static const struct drm_bridge_funcs mt6382_bridge_funcs = {
@@ -1878,9 +2050,9 @@ static void mt6382_drm_work(struct work_struct *work)
 		m->tx_running = mt6382_tx_video_running(m);
 		if (m->tx_running) {
 			m->takeover_pending = true;
-		} else if (READ_ONCE(reinit) && READ_ONCE(allow_writes)) {
+		} else if (READ_ONCE(recover) || (READ_ONCE(reinit) && READ_ONCE(allow_writes))) {
 			/* e.g. the MM power domain was cycled: full bring-up at the first enable */
-			dev_info(dev, "drm: bridge not running as lk leaves it, first enable re-initialises it (reinit)\n");
+			dev_info(dev, "drm: bridge not running as lk leaves it, first enable re-initialises it\n");
 			m->bridge_off = true;
 		} else {
 			dev_err(dev, "drm: bridge TX/RX not running as lk leaves it; takeover impossible, not starting\n");
@@ -1964,6 +2136,8 @@ static int mt6382_drm_init(struct mt6382 *m)
 	struct device_node *np = m->dev->of_node;
 
 	INIT_DELAYED_WORK(&m->drm_work, mt6382_drm_work);
+	INIT_DELAYED_WORK(&m->monitor_work, mt6382_monitor_work);
+	INIT_WORK(&m->reset_work, mt6382_reset_work);
 
 	m->soc_host_node = of_graph_get_remote_node(np, 0, -1);
 	m->panel_node = of_get_child_by_name(np, "panel");
@@ -1998,6 +2172,8 @@ static void mt6382_drm_remove(void *data)
 	/* the trace buffer is devm memory freed right after this action */
 	debugfs_lookup_and_remove("reinit_trace", m->debugfs);
 	cancel_delayed_work_sync(&m->drm_work);
+	cancel_delayed_work_sync(&m->monitor_work);
+	cancel_work_sync(&m->reset_work);
 	if (m->dsi) {
 		mipi_dsi_detach(m->dsi);
 		mipi_dsi_device_unregister(m->dsi);
