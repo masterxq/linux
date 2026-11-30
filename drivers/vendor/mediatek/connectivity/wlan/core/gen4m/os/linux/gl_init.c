@@ -10266,6 +10266,14 @@ wlanNotifyFwSuspend(struct GLUE_INFO *prGlueInfo,
 		DBGLOG(REQ, WARN, "%s: unexpected prGlueInfo(0x%p)!\n",
 			   __func__, prNetDevPrivate->prGlueInfo);
 
+	/*
+	 * Without WoW and advanced power save none of the branches below
+	 * applies; the firmware then got the listen interval and the WoW flag
+	 * from the stack. Default to the plain suspend mode.
+	 */
+	kalMemZero(&rSuspendCmd, sizeof(rSuspendCmd));
+	rSuspendCmd.ucMdtim = 1;
+	rSuspendCmd.ucWowSuspend = FALSE;
 	rSuspendCmd.ucBssIndex = prNetDevPrivate->ucBssIdx;
 	rSuspendCmd.ucEnableSuspendMode = fgSuspend;
 
