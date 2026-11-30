@@ -3960,6 +3960,20 @@ static int wlanStop(struct net_device *prDev)
 				DBGLOG(REQ, ERROR,
 				"wlanoidAbortScan fail 0x%x\n", rStatus);
 		}
+
+		/*
+		 * nl80211 rejects SET/DEL/FLUSH_PMKSA while the interface is
+		 * down, so entries the supplicant drops in that time would
+		 * stay in the cache and be offered at the next association
+		 * without a matching PMK in the supplicant. Start empty; the
+		 * supplicant adds entries again after the next authentication.
+		 */
+		rStatus = kalIoctlByBssIdx(prGlueInfo, wlanoidFlushPmkid,
+					   NULL, 0, &u4SetInfoLen,
+					   wlanGetBssIdx(prDev));
+		if (rStatus != WLAN_STATUS_SUCCESS)
+			DBGLOG(REQ, WARN, "wlanoidFlushPmkid fail 0x%x\n",
+			       rStatus);
 	}
 
 	netif_tx_stop_all_queues(prDev);
