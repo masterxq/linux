@@ -29,6 +29,11 @@ properties:
       Register window of one CSI port; on MT6785 the 0x4000 window with the
       analog halves A and B and the D-PHY top block.
 
+  clocks:
+    maxItems: 1
+    description:
+      MT6785 only. 26 MHz reference of the analog receiver.
+
   num-lanes:
     enum: [2, 3, 4]
 
