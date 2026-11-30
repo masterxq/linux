@@ -75,6 +75,19 @@
 	};
 };
 
+/*
+ * The bootloader starts the modem; it runs from VMODEM and VSRAM_MD before the modem driver (a
+ * module) takes the supplies, possibly later than the regulator core switches off unused supplies.
+ * The modem driver never switches them off either.
+ */
+&mt6359_vmodem_buck_reg {
+	regulator-always-on;
+};
+
+&mt6359_vsram_md_ldo_reg {
+	regulator-always-on;
+};
+
 &mt6359_vsim1_ldo_reg {
 	status = "disabled";
 };
