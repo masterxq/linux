@@ -57,6 +57,9 @@ properties:
       - description: BTIF RX
       - description: AP DMA BTIF TX channel
       - description: AP DMA BTIF RX channel
+      - description:
+          BGF wake-up request of the consys (conn2ap_btif0_wakeup), asserted while the
+          sleeping consys has data for the host
 
   interrupt-names:
     minItems: 1
@@ -64,6 +67,7 @@ properties:
       - const: btif
       - const: btif-tx-dma
       - const: btif-rx-dma
+      - const: bgf-wakeup
 
   clocks:
     minItems: 2
@@ -185,8 +189,9 @@ examples:
                         "afe", "top-misc-on", "pccif4", "btif", "btif-tx-dma", "btif-rx-dma";
             interrupts = <GIC_SPI 138 IRQ_TYPE_LEVEL_LOW>,
                          <GIC_SPI 155 IRQ_TYPE_LEVEL_LOW>,
-                         <GIC_SPI 154 IRQ_TYPE_LEVEL_LOW>;
-            interrupt-names = "btif", "btif-tx-dma", "btif-rx-dma";
+                         <GIC_SPI 154 IRQ_TYPE_LEVEL_LOW>,
+                         <GIC_SPI 321 IRQ_TYPE_LEVEL_LOW>;
+            interrupt-names = "btif", "btif-tx-dma", "btif-rx-dma", "bgf-wakeup";
             clocks = <&infracfg CLK_INFRA_CCIF4_AP>, <&infracfg CLK_INFRA_BTIF>,
                      <&infracfg CLK_INFRA_AP_DMA>;
             clock-names = "ccif", "btif", "apdma";
