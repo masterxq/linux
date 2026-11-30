@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: (GPL-2.0 OR MIT)
 /*
- * Motorola Moto G60s (lisbon): wake-up sources for system suspend.
+ * Motorola Moto G60s (lisbon): wake-up sources and PMIC low-power modes for system suspend.
  *
  * The RTC alarm of the MT6359 wakes the system without DT help (mt6397-rtc marks itself wakeup
  * capable; the PMIC interrupt EINT is a wake IRQ). The power key becomes a wake-up source here; it
  * only takes effect while mtk-pmic-keys is bound.
+ *
+ * Mode 2 in regulator-state-mem puts a regulator into its low-power mode while the SoC power
+ * manager holds SRCLKEN0 low in deep sleep (the PMIC switches it, the SoC is not running then):
+ * Vcore with its SRAM supply, the modem buck, the VS1/VS2 bucks that feed the LDOs, and the analog,
+ * auxiliary, crystal oscillator and USB LDOs. Rails that carry I/O, DRAM or storage loads in sleep
+ * (VIO18, VIO28, VM18, VUFS, VSRAM_MD) stay in normal mode.
  */
 
 &pmic {
@@ -12,5 +18,65 @@
 		power-key {
 			wakeup-source;
 		};
+	};
+};
+
+&mt6359_vcore_buck_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_vsram_others_ldo_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_vmodem_buck_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_vs1_buck_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_vs2_buck_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_va09_ldo_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_va12_ldo_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_vaux18_ldo_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_vxo22_ldo_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
+	};
+};
+
+&mt6359_vusb_ldo_reg {
+	regulator-state-mem {
+		regulator-mode = <2>;
 	};
 };
