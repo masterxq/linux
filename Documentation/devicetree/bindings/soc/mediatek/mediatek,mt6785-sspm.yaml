@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6785-sspm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6785 secure system power manager (SSPM)
+
+maintainers:
+  - masterxq <masterxq@users.noreply.github.com>
+
+description: |
+  The SSPM is a microcontroller next to the SPM that runs its own firmware, loaded and
+  started by the bootloader. It takes part in the system power states: it keeps its own
+  INFRA, VRF18 and DRAM requests to the SPM until the AP announces a system suspend.
+  The AP talks to it through five mailboxes. Each mailbox is a block of 32-bit slots
+  shared with the SSPM and a control block with the IN_IRQ (AP to SSPM, offset 0x0)
+  and OUT_IRQ (SSPM to AP, offset 0x4) registers; one interrupt bit belongs to one
+  communication pin.
+
+properties:
+  compatible:
+    const: mediatek,mt6785-sspm
+
+  reg:
+    items:
+      - description: SSPM SRAM
+      - description: SSPM configuration registers
+      - description: mailbox 0 slots
+      - description: mailbox 0 control
+      - description: mailbox 1 slots
+      - description: mailbox 1 control
+      - description: mailbox 2 slots
+      - description: mailbox 2 control
+      - description: mailbox 3 slots
+      - description: mailbox 3 control
+      - description: mailbox 4 slots
+      - description: mailbox 4 control
+
+  reg-names:
+    items:
+      - const: sram
+      - const: cfg
+      - const: mbox0
+      - const: mbox0-ctrl
+      - const: mbox1
+      - const: mbox1-ctrl
+      - const: mbox2
+      - const: mbox2-ctrl
+      - const: mbox3
+      - const: mbox3-ctrl
+      - const: mbox4
+      - const: mbox4-ctrl
+
+  interrupts:
+    items:
+      - description: SSPM to AP inter-processor interrupt
+      - description: mailbox 0
+      - description: mailbox 1
+      - description: mailbox 2
+      - description: mailbox 3
+      - description: mailbox 4
+
+  interrupt-names:
+    items:
+      - const: ipc
+      - const: mbox0
+      - const: mbox1
+      - const: mbox2
+      - const: mbox3
+      - const: mbox4
+
+required:
+  - compatible
+  - reg
+  - reg-names
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        sspm@10400000 {
+            compatible = "mediatek,mt6785-sspm";
+            reg = <0 0x10400000 0 0x28000>,
+                  <0 0x10440000 0 0x10000>,
+                  <0 0x10450000 0 0x100>,
+                  <0 0x10451000 0 0x8>,
+                  <0 0x10460000 0 0x100>,
+                  <0 0x10461000 0 0x8>,
+                  <0 0x10470000 0 0x100>,
+                  <0 0x10471000 0 0x8>,
+                  <0 0x10480000 0 0x100>,
+                  <0 0x10481000 0 0x8>,
+                  <0 0x10490000 0 0x100>,
+                  <0 0x10491000 0 0x8>;
+            reg-names = "sram", "cfg", "mbox0", "mbox0-ctrl", "mbox1", "mbox1-ctrl",
+                        "mbox2", "mbox2-ctrl", "mbox3", "mbox3-ctrl", "mbox4", "mbox4-ctrl";
+            interrupts = <GIC_SPI 232 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 235 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 236 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 237 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 238 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH>;
+            interrupt-names = "ipc", "mbox0", "mbox1", "mbox2", "mbox3", "mbox4";
+        };
+    };
