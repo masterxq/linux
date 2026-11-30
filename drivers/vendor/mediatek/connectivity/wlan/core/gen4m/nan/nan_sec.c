@@ -281,7 +281,6 @@ nan_sec_wlanSetAddKey(struct ADAPTER *prAdapter, void *pvSetBuffer,
 	       prCmdKey->ucKeyType, prCmdKey->ucIsAuthenticator);
 	DBGLOG(NAN, INFO, "cipher = %d keyid = %d keylen = %d\n",
 	       prCmdKey->ucAlgorithmId, prCmdKey->ucKeyId, prCmdKey->ucKeyLen);
-	DBGLOG_MEM8(RSN, INFO, prCmdKey->aucKeyMaterial, prCmdKey->ucKeyLen);
 
 	DBGLOG(NAN, INFO, "wepkeyUsed = %d\n",
 	       prBssInfo->wepkeyUsed[prCmdKey->ucKeyId]);
