@@ -1124,6 +1124,33 @@
 			#mbox-cells = <2>;
 		};
 
+		sspm: sspm@10400000 {
+			compatible = "mediatek,mt6785-sspm";
+			reg = <0 0x10400000 0 0x28000>,
+			      <0 0x10440000 0 0x10000>,
+			      <0 0x10450000 0 0x100>,
+			      <0 0x10451000 0 0x8>,
+			      <0 0x10460000 0 0x100>,
+			      <0 0x10461000 0 0x8>,
+			      <0 0x10470000 0 0x100>,
+			      <0 0x10471000 0 0x8>,
+			      <0 0x10480000 0 0x100>,
+			      <0 0x10481000 0 0x8>,
+			      <0 0x10490000 0 0x100>,
+			      <0 0x10491000 0 0x8>;
+			reg-names = "sram", "cfg",
+				    "mbox0", "mbox0-ctrl", "mbox1", "mbox1-ctrl",
+				    "mbox2", "mbox2-ctrl", "mbox3", "mbox3-ctrl",
+				    "mbox4", "mbox4-ctrl";
+			interrupts = <GIC_SPI 232 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 235 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 236 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 237 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 238 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "ipc", "mbox0", "mbox1", "mbox2", "mbox3", "mbox4";
+		};
+
 		auxadc: adc@11001000 {
 			compatible = "mediatek,mt6785-auxadc",
 				     "mediatek,mt6765-auxadc";
