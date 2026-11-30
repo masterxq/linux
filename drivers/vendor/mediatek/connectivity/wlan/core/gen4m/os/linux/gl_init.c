@@ -188,6 +188,11 @@ module_param_named(ap, gprifnameap, charp, 0000);
 char *gprifnamenvram = "";
 module_param_named(nvram, gprifnamenvram, charp, 0000);
 
+/* lisbon: driver log classes at load (DBG_CLASS_* bits); the vendor default adds INFO, which floods the kernel log */
+static uint dbg_level = DBG_CLASS_ERROR | DBG_CLASS_WARN | DBG_CLASS_STATE | DBG_CLASS_EVENT;
+module_param(dbg_level, uint, 0444);
+MODULE_PARM_DESC(dbg_level, "Log classes at load: bit 0 error, 1 warn, 2 state, 3 event, 4 trace, 5 info, 6 loud (default 0xf)");
+
 #if CFG_SUPPORT_XONVRAM
 char *gprifnamexonv = "";
 module_param_named(xonvram, gprifnamexonv, charp, 0000);
@@ -3696,13 +3701,8 @@ void wlanDebugInit(void)
 	/* enable all */
 	wlanSetDriverDbgLevel(DBG_ALL_MODULE_IDX, DBG_CLASS_MASK);
 #else
-#ifdef CFG_DEFAULT_DBG_LEVEL
 	wlanSetDriverDbgLevel(DBG_ALL_MODULE_IDX,
-			      CFG_DEFAULT_DBG_LEVEL);
-#else
-	wlanSetDriverDbgLevel(DBG_ALL_MODULE_IDX,
-			      DBG_LOG_LEVEL_DEFAULT);
-#endif
+			      dbg_level & DBG_CLASS_MASK);
 #endif /* DBG */
 
 	LOG_FUNC("Reset ALL DBG module log level to DEFAULT!");
