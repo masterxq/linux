@@ -38,6 +38,8 @@ struct mtk_mipi_tx {
 	bool boot_signal_on;
 	u32 boot_pcw;
 	u32 boot_posdiv;
+	/* reference clock kept on for a running boot PLL until the first power-on */
+	struct clk *boot_ref_clk;
 	const struct mtk_mipitx_data *driver_data;
 	struct clk_hw pll_hw;
 };
