@@ -2413,8 +2413,6 @@ wlanSetAddKeyImpl(struct ADAPTER *prAdapter, void *pvSetBuffer,
 		prNewKey->u4Length, MAC2STR(prNewKey->arBSSID),
 		prNewKey->u4KeyIndex, prNewKey->u4KeyLength,
 		prNewKey->ucCipher);
-	DBGLOG_MEM8(RSN, TRACE, prNewKey->aucKeyMaterial,
-		    prNewKey->u4KeyLength);
 	DBGLOG(RSN, TRACE, "Key RSC:\n");
 	DBGLOG_MEM8(RSN, TRACE, &prNewKey->rKeyRSC, sizeof(uint64_t));
 
@@ -2852,7 +2850,6 @@ wlanSetAddKeyImpl(struct ADAPTER *prAdapter, void *pvSetBuffer,
 		       prCmdKey->ucKeyType, prCmdKey->ucIsAuthenticator,
 		       prCmdKey->ucAlgorithmId, prCmdKey->ucKeyId,
 		       prCmdKey->ucKeyLen);
-	DBGLOG_MEM8(RSN, TRACE, prCmdKey->aucKeyMaterial, prCmdKey->ucKeyLen);
 	if (prCmdKey->ucKeyId < MAX_KEY_NUM) {
 		DBGLOG_LIMITED(RSN, INFO, "wepkeyUsed=%d,wepkeyWlanIdx=%d\n",
 		       prBssInfo->wepkeyUsed[prCmdKey->ucKeyId],
@@ -2939,8 +2936,6 @@ wlanSetAddKey(struct ADAPTER *prAdapter, void *pvSetBuffer,
 		prNewKey->u4Length, MAC2STR(prNewKey->arBSSID),
 		prNewKey->u4KeyIndex, prNewKey->u4KeyLength,
 		prNewKey->ucCipher);
-	DBGLOG_MEM8(RSN, TRACE, prNewKey->aucKeyMaterial,
-		    prNewKey->u4KeyLength);
 	DBGLOG(RSN, TRACE, "Key RSC:\n");
 	DBGLOG_MEM8(RSN, TRACE, &prNewKey->rKeyRSC, sizeof(uint64_t));
 
@@ -11679,14 +11674,10 @@ wlanoidSetWapiKey(struct ADAPTER *prAdapter,
 	DBGLOG_MEM8(REQ, TRACE, prNewKey->aucAddrIndex, 12);
 	prNewKey->u4LenWPIEK = 16;
 
-	DBGLOG_MEM8(REQ, TRACE, (uint8_t *) prNewKey->aucWPIEK,
-		    (uint8_t) prNewKey->u4LenWPIEK);
 	prNewKey->u4LenWPICK = 16;
 
 	DBGLOG(REQ, TRACE, "CK Key(%d):\r\n",
 	       (uint8_t) prNewKey->u4LenWPICK);
-	DBGLOG_MEM8(REQ, TRACE, (uint8_t *) prNewKey->aucWPICK,
-		    (uint8_t) prNewKey->u4LenWPICK);
 	DBGLOG(REQ, TRACE, "PN:\r\n");
 	if (prNewKey->eKeyType == 0) {
 		prNewKey->aucPN[0] = 0x5c;

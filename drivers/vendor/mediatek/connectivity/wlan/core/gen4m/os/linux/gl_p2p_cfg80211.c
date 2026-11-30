@@ -982,7 +982,6 @@ int mtk_p2p_cfg80211_add_key(struct wiphy *wiphy,
 		pairwise ? MAC2STR(mac_addr) : MAC2STR(aucZeroMacAddr),
 		params->cipher);
 #if BUILD_QA_DBG
-	DBGLOG_MEM8(RSN, TRACE, params->key, params->key_len);
 #endif
 
 	kalMemZero(&rKey, sizeof(struct P2P_PARAM_KEY));

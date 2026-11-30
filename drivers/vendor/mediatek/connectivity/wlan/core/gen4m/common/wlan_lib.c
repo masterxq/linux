@@ -13419,11 +13419,7 @@ wlanSuspendRekeyOffload(struct GLUE_INFO *prGlueInfo, uint8_t ucRekeyMode)
 
 	if (ucRekeyMode == GTK_REKEY_CMD_MODE_OFFLOAD_ON) {
 		DBGLOG(RSN, INFO, "kek\n");
-		DBGLOG_MEM8(RSN, INFO, (uint8_t *)prWpaInfo->aucKek,
-			NL80211_KEK_LEN);
 		DBGLOG(RSN, INFO, "kck\n");
-		DBGLOG_MEM8(RSN, INFO, (uint8_t *)prWpaInfo->aucKck,
-			NL80211_KCK_LEN);
 		DBGLOG(RSN, INFO, "replay count\n");
 		DBGLOG_MEM8(RSN, INFO,
 			(uint8_t *)prWpaInfo->aucReplayCtr,

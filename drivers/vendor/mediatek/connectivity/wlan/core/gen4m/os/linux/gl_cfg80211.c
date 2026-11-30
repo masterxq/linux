@@ -201,7 +201,6 @@ mtk_cfg80211_add_key(struct wiphy *wiphy,
 		       key_index, pairwise);
 	}
 	DBGLOG(RSN, INFO, "Cipher = %x\n", params->cipher);
-	DBGLOG_MEM8(RSN, INFO, params->key, params->key_len);
 #endif
 
 	kalMemZero(&rKey, sizeof(struct PARAM_KEY));
@@ -2671,11 +2670,7 @@ int mtk_cfg80211_set_rekey_data(struct wiphy *wiphy,
 		(uint32_t) sizeof(struct cfg80211_gtk_rekey_data));
 
 	DBGLOG(RSN, TRACE, "kek\n");
-	DBGLOG_MEM8(RSN, TRACE, (uint8_t *)data->kek,
-		    NL80211_KEK_LEN);
 	DBGLOG(RSN, TRACE, "kck\n");
-	DBGLOG_MEM8(RSN, TRACE, (uint8_t *)data->kck,
-		    NL80211_KCK_LEN);
 	DBGLOG(RSN, TRACE, "replay count\n");
 	DBGLOG_MEM8(RSN, TRACE, (uint8_t *)data->replay_ctr,
 		    NL80211_REPLAY_CTR_LEN);

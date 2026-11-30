@@ -3661,7 +3661,6 @@ uint8_t rsnCheckBipGmac(struct ADAPTER *prAdapter,
 	DBGLOG_MEM8(RSN, INFO, aad_gmac, 48);
 
 	DBGLOG(RSN, INFO, "Dump IGTK for GMAC");
-	DBGLOG_MEM8(RSN, INFO, prAisSpecBssInfo->aucIGTK, 32);
 
 	if (aes_gcm_ad_impl(aad_gmac, sizeof(aad_gmac),
 		prAisSpecBssInfo->aucIGTK,
