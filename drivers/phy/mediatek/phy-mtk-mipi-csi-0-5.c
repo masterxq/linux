@@ -8,6 +8,7 @@
 
 #include <dt-bindings/phy/phy.h>
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -95,6 +96,7 @@ struct mtk_mipi_cdphy_port {
 	u32 efuse_shift[2];	/* MT6785: bit position of the codes in each word */
 	u64 lane_rate;	/* MT6785: bit/s per lane from phy_configure(), 0 = unknown */
 	u32 lanes;	/* MT6785: data lanes from phy_configure(), 0 = num_lanes */
+	struct clk *ref_clk;	/* MT6785: 26 MHz reference of the analog receiver */
 };
 
 enum PHY_TYPE {
@@ -439,6 +441,11 @@ static int mtk_mipi_phy_mt6785_power_on(struct phy *phy)
 	void __iomem *b = port->base + CSIXB_OFFSET;
 	void __iomem *top = port->base + MT6785_DPHY_TOP_OFFSET;
 	unsigned int i;
+	int ret;
+
+	ret = clk_prepare_enable(port->ref_clk);
+	if (ret)
+		return ret;
 
 	mtk_mipi_phy_mt6785_ana_init(a);
 	if (!half_a)
@@ -492,6 +499,7 @@ static int mtk_mipi_phy_mt6785_power_off(struct phy *phy)
 			   MT6785_DPHY_RX_LC1_EN);
 	mtk_mipi_phy_mt6785_ana_off(port->base);
 	mtk_mipi_phy_mt6785_ana_off(port->base + CSIXB_OFFSET);
+	clk_disable_unprepare(port->ref_clk);
 
 	return 0;
 }
@@ -656,6 +664,15 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 		ret = mtk_mipi_phy_mt6785_read_efuse(port);
 		if (ret)
 			return ret;
+
+		/*
+		 * Without the 26 MHz reference the offset calibration of the
+		 * analog receiver never completes and no data is received.
+		 */
+		port->ref_clk = devm_clk_get_optional(dev, NULL);
+		if (IS_ERR(port->ref_clk))
+			return dev_err_probe(dev, PTR_ERR(port->ref_clk),
+					     "failed to get the reference clock\n");
 	}
 
 	phy = devm_phy_create(dev, NULL, device_get_match_data(dev) ?: &mtk_cdphy_ops);
