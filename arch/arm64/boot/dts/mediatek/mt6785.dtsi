@@ -1632,6 +1632,7 @@
 		csi0_rx: phy@11c80000 {
 			compatible = "mediatek,mt6785-csi-rx";
 			reg = <0 0x11c80000 0 0x4000>;
+			clocks = <&apmixedsys CLK_APMIXED_MIPIC0>;
 			num-lanes = <4>;
 			phy-type = <PHY_TYPE_DPHY>;
 			#phy-cells = <0>;
@@ -1644,6 +1645,7 @@
 		csi1_rx: phy@11c84000 {
 			compatible = "mediatek,mt6785-csi-rx";
 			reg = <0 0x11c84000 0 0x4000>;
+			clocks = <&apmixedsys CLK_APMIXED_MIPIC0>;
 			num-lanes = <4>;
 			phy-type = <PHY_TYPE_DPHY>;
 			#phy-cells = <0>;
@@ -1655,6 +1657,7 @@
 		csi2_rx: phy@11c88000 {
 			compatible = "mediatek,mt6785-csi-rx";
 			reg = <0 0x11c88000 0 0x4000>;
+			clocks = <&apmixedsys CLK_APMIXED_MIPIC0>;
 			num-lanes = <4>;
 			phy-type = <PHY_TYPE_DPHY>;
 			#phy-cells = <0>;
