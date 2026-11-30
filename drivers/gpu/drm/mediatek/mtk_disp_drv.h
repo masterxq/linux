@@ -50,6 +50,7 @@ unsigned int mtk_dpi_encoder_index(struct device *dev);
 void mtk_dsi_ddp_start(struct device *dev);
 void mtk_dsi_ddp_stop(struct device *dev);
 int mtk_dsi_ddp_wait_blanking(struct device *dev);
+int mtk_dsi_ddp_check_link(struct device *dev);
 void mtk_dsi_ddp_register_vblank_cb(struct device *dev,
 				    void (*vblank_cb)(void *),
 				    void *vblank_cb_data);
