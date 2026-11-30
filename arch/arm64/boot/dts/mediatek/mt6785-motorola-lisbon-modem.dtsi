@@ -18,6 +18,8 @@
  *  - SWTP (transmit power switch): GPIO13, debounce 512 ms; low means "plug in", hence active low
  *  - VSIM1/VSIM2: the modem switches the SIM supplies itself; without constraints Linux leaves them
  *    alone (disabling them as unused cuts the SIM until the modem powers it again)
+ *  - VRF18, VFE28, VPA: RF front-end supplies the modem controls through its clock request
+ *    (SRCLKEN1); no Linux consumer, so they are left alone like the SIM supplies
  * Not here: the md_auxadc channel, SIM hot plug and the GPIO usage table (the bootloader fills them
  * into /lk-dtbo-sink from its overlay, the driver reads them there).
  * The modem driver is an external module; without it nothing touches the hardware described here.
@@ -93,5 +95,17 @@
 };
 
 &mt6359_vsim2_ldo_reg {
+	status = "disabled";
+};
+
+&mt6359_vrf18_ldo_reg {
+	status = "disabled";
+};
+
+&mt6359_vfe28_ldo_reg {
+	status = "disabled";
+};
+
+&mt6359_vpa_buck_reg {
 	status = "disabled";
 };
