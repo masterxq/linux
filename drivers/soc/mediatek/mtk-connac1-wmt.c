@@ -25,6 +25,14 @@
  * stp_chrdev_gps.c with GPS_TASK_INDX 2: one frame per write, received frames appended to a byte
  * stream). The payload is opaque here; the positioning engine runs in user space.
  *
+ * Power saving (vendor psm_core.c, wmt_lib_ps_handler()): after psm_idle_ms without STP traffic the
+ * consys is told to sleep (WMT SLEEP) and drops its request for the 26 MHz clock. Before the host
+ * sends anything it raises the BTIF wake-up signal and waits for the WAKEUP event; when the
+ * sleeping consys has something for the host it pulls the BGF wake-up line (conn2ap_btif0_wakeup),
+ * which is armed only while the consys sleeps, and the host answers with WMT HOST_AWAKE. A system
+ * suspend puts the consys to sleep at once and keeps the line as a wakeup source. WLAN has its own
+ * low power handshake (gen4m, CONN_HIF_ON_LPCTL) and works the same with the consys asleep.
+ *
  * Diagnostics (debugfs <dev>/btif_trace, <dev>/status): a ring of the last BTIF transfers with time
  * stamps and their first bytes, per-step byte counters, and on a failure the BTIF/DMA registers and
  * the CONN MCU state, captured before the consys is switched off.
@@ -39,8 +47,10 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/moduleparam.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -216,6 +226,12 @@ MODULE_PARM_DESC(stp_switch_ms, "pause after switching STP to full mode, ms (ven
 static unsigned int stp_retx_ms = 180;
 module_param(stp_retx_ms, uint, 0644);
 MODULE_PARM_DESC(stp_retx_ms, "STP retransmission timeout, ms (vendor MTKSTP_TX_TIMEOUT 180, 20..2000)");
+static unsigned int psm_idle_ms = 30;
+module_param(psm_idle_ms, uint, 0644);
+MODULE_PARM_DESC(psm_idle_ms, "put the consys to sleep after this long without STP traffic, ms (vendor STP_PSM_IDLE_TIME_SLEEP 30; 0 = never)");
+
+#define PSM_ARMED		0	/* bit in psm_flags */
+#define PSM_RETRY_MS		1000	/* next sleep attempt after a failed one */
 
 static inline u32 btif_rd(struct consys_wmt *w, u32 off)
 {
@@ -857,11 +873,25 @@ err:
 	return ret;
 }
 
+static int psm_wake_locked(struct consys *cs);
+static void psm_disarm(struct consys_wmt *w);
+static void psm_kick(struct consys_wmt *w);
+
 void consys_wmt_close(struct consys *cs)
 {
 	struct consys_wmt *w = &cs->wmt;
 
 	WRITE_ONCE(w->async, false);
+	/* like the vendor power-off (wmt_lib_ps_disable()): the MCU is awake when the power goes */
+	if (w->irq_on && w->asleep) {
+		mutex_lock(&w->stp_lock);
+		if (psm_wake_locked(cs))
+			dev_warn(cs->dev, "consys did not wake up before power-off\n");
+		mutex_unlock(&w->stp_lock);
+	}
+	cancel_delayed_work_sync(&w->psm_work);
+	cancel_work_sync(&w->awake_work);
+	psm_disarm(w);
 	if (w->irq_on) {
 		btif_clr(w, BTIF_IER, BTIF_IER_RXFEN);
 		free_irq(w->irq, w);
@@ -1346,7 +1376,8 @@ static int wmt_wait_evt(struct consys *cs, const char *name, u8 opcode, const u8
 		wmt_unsolicited(cs, w->evt, len);
 	}
 	w->evt_len = len;
-	consys_wmt_step(cs, name);
+	if (!w->quiet)
+		consys_wmt_step(cs, name);
 	if (len < evt_len)
 		goto mismatch;
 	for (i = 0; i < evt_len && i < 32; i++)
@@ -1355,7 +1386,11 @@ static int wmt_wait_evt(struct consys *cs, const char *name, u8 opcode, const u8
 	ret = stp_wait_acked(cs, name);
 	if (ret)
 		return ret;
-	dev_info(cs->dev, "WMT %s: ok, event %*ph\n", name, (int)min_t(size_t, len, 16), w->evt);
+	if (w->quiet)
+		dev_dbg(cs->dev, "WMT %s: ok\n", name);
+	else
+		dev_info(cs->dev, "WMT %s: ok, event %*ph\n", name, (int)min_t(size_t, len, 16),
+			 w->evt);
 	return 0;
 mismatch:
 	dev_err(cs->dev, "WMT %s: unexpected event (%zu bytes) %*ph\n", name, len,
@@ -1363,13 +1398,13 @@ mismatch:
 	return -EPROTO;
 }
 
-static int wmt_cmd(struct consys *cs, const char *name, const u8 *cmd, size_t cmd_len,
-		   const u8 *evt, size_t evt_len, u32 skip, unsigned int timeout_ms)
+/* one WMT command and its event; stp_lock held */
+static int wmt_xfer(struct consys *cs, const char *name, const u8 *cmd, size_t cmd_len,
+		    const u8 *evt, size_t evt_len, u32 skip, unsigned int timeout_ms)
 {
 	struct consys_wmt *w = &cs->wmt;
 	int ret;
 
-	mutex_lock(&w->stp_lock);
 	w->err_step = name;
 	wmt_trc(w, 'M', name, NULL, 0, 0);
 	/* BT or GNSS data may fill the STP window */
@@ -1381,6 +1416,20 @@ static int wmt_cmd(struct consys *cs, const char *name, const u8 *cmd, size_t cm
 	else
 		ret = wmt_wait_evt(cs, name, cmd[1], evt, evt_len, skip,
 				   jiffies + msecs_to_jiffies(timeout_ms));
+	return ret;
+}
+
+static int wmt_cmd(struct consys *cs, const char *name, const u8 *cmd, size_t cmd_len,
+		   const u8 *evt, size_t evt_len, u32 skip, unsigned int timeout_ms)
+{
+	struct consys_wmt *w = &cs->wmt;
+	int ret;
+
+	mutex_lock(&w->stp_lock);
+	ret = psm_wake_locked(cs);
+	if (!ret)
+		ret = wmt_xfer(cs, name, cmd, cmd_len, evt, evt_len, skip, timeout_ms);
+	psm_kick(w);
 	mutex_unlock(&w->stp_lock);
 	return ret;
 }
@@ -1742,7 +1791,7 @@ int consys_wmt_start(struct consys *cs)
 	w->rx_oos = w->rx_stale_ack = w->retx_rounds = w->retx_frames = w->ack_waits = 0;
 	w->full = false;
 	w->unsol_len = 0;
-	w->psm_sleeps = w->psm_wakeups = 0;
+	w->psm_sleeps = w->psm_wakeups = w->psm_host_awakes = w->psm_fails = 0;
 	w->bt_rx_frames = w->bt_rx_bytes = w->bt_tx_frames = w->bt_tx_bytes = w->bt_tx_errors = 0;
 	w->gps_rx_frames = 0;
 	w->gps_rx_bytes = 0;
@@ -1779,6 +1828,9 @@ int consys_wmt_start(struct consys *cs)
 	WRITE_ONCE(w->async, true);
 	/* anything that came in after the last event */
 	schedule_work(&w->rx_work);
+	mutex_lock(&w->stp_lock);
+	psm_kick(w);
+	mutex_unlock(&w->stp_lock);
 	dev_info(cs->dev, "WMT start-up done in %lld us (tx %u, rx %u bytes)\n",
 		 ktime_us_delta(ktime_get(), w->t_start), w->tx_bytes, w->rx_bytes);
 	return 0;
@@ -1792,53 +1844,212 @@ static const u8 c_host_awake[] = { 0x01, 0x03, 0x01, 0x00, 0x02 };
 static const u8 e_host_awake[] = { 0x02, 0x03, 0x02, 0x00, 0x00, 0x02 };
 static const u8 e_wakeup[] = { 0x02, 0x03, 0x02, 0x00, 0x00, 0x03 };
 
+/* the BGF wake-up line is enabled exactly while PSM_ARMED is set */
+static void psm_arm(struct consys_wmt *w)
+{
+	if (w->bgf_irq > 0 && !test_and_set_bit(PSM_ARMED, &w->psm_flags))
+		enable_irq(w->bgf_irq);
+}
+
+static void psm_disarm(struct consys_wmt *w)
+{
+	if (w->bgf_irq > 0 && test_and_clear_bit(PSM_ARMED, &w->psm_flags))
+		disable_irq(w->bgf_irq);
+}
+
+/* (re)start the idle monitor; it keeps itself running until the consys sleeps */
+static void psm_kick(struct consys_wmt *w)
+{
+	if (w->bgf_irq > 0 && psm_idle_ms && READ_ONCE(w->async) && !w->asleep)
+		queue_delayed_work(system_wq, &w->psm_work, msecs_to_jiffies(psm_idle_ms));
+}
+
 /*
- * Vendor opfunc_pwr_sv(): SLEEP = WMT 03/01; WAKEUP over BTIF (fullset mode) = BTIF_WAK pulse,
- * then the consys reports 03/03 without a command; HOST_AWAKE = WMT 03/02 (answer to a wake-up
- * the consys started). The driver itself never puts the consys to sleep (no idle timer and no
- * BGF wake-up interrupt yet); these are for tests and for callers that need it awake.
+ * Vendor opfunc_pwr_sv() SLEEP: WMT 03/01; from the event on the consys may drop its clock
+ * request, and it calls the host through the BGF wake-up line. stp_lock held.
  */
-int consys_wmt_psm(struct consys *cs, enum consys_psm op)
+static int psm_sleep_locked(struct consys *cs)
 {
 	struct consys_wmt *w = &cs->wmt;
 	int ret;
 
-	if (!w->ready)
-		return -ENODEV;
-	switch (op) {
-	case CONSYS_PSM_SLEEP:
-		if (w->asleep)
-			return 0;
-		/* nothing wakes the consys for BT/GNSS traffic yet (no BGF wake-up interrupt) */
-		if (w->bt_ops || w->gps_ops)
-			return -EBUSY;
-		ret = WMT("sleep", c_sleep, e_sleep, 0, wmt_evt_timeout());
-		if (!ret) {
-			w->asleep = true;
-			w->psm_sleeps++;
-		}
-		return ret;
-	case CONSYS_PSM_WAKEUP:
-		if (!w->asleep)
-			return 0;
-		mutex_lock(&w->stp_lock);
-		w->err_step = "wakeup";
-		btif_wak_pulse(w);
-		ret = wmt_wait_evt(cs, "wakeup", 0x03, e_wakeup, sizeof(e_wakeup), 0,
-				   jiffies + msecs_to_jiffies(wmt_evt_timeout()));
-		mutex_unlock(&w->stp_lock);
-		if (!ret) {
-			w->asleep = false;
-			w->psm_wakeups++;
-		}
-		return ret;
-	case CONSYS_PSM_HOST_AWAKE:
-		ret = WMT("host awake", c_host_awake, e_host_awake, 0, wmt_evt_timeout());
-		if (!ret)
-			w->asleep = false;
+	if (w->asleep)
+		return 0;
+	if (w->bgf_irq <= 0)
+		return -EOPNOTSUPP;
+	w->quiet = true;
+	ret = wmt_xfer(cs, "sleep", c_sleep, sizeof(c_sleep), e_sleep, sizeof(e_sleep), 0,
+		       wmt_evt_timeout());
+	w->quiet = false;
+	if (ret) {
+		w->psm_fails++;
 		return ret;
 	}
-	return -EINVAL;
+	w->asleep = true;
+	w->psm_sleeps++;
+	psm_arm(w);
+	return 0;
+}
+
+/*
+ * Vendor WAKEUP over BTIF (fullset mode): BTIF_WAK pulse, then the consys reports 03/03 without a
+ * command. If the consys has called the host at the same time, it may wait for HOST_AWAKE
+ * instead; that is tried once when the WAKEUP event does not come. stp_lock held.
+ */
+static int psm_wake_locked(struct consys *cs)
+{
+	struct consys_wmt *w = &cs->wmt;
+	int ret;
+
+	if (!w->asleep)
+		return 0;
+	psm_disarm(w);
+	w->quiet = true;
+	w->err_step = "wakeup";
+	btif_wak_pulse(w);
+	/* the last byte (3 = wake-up done, 2 = host awake) is not checked */
+	ret = wmt_wait_evt(cs, "wakeup", 0x03, e_wakeup, sizeof(e_wakeup), BIT(5),
+			   jiffies + msecs_to_jiffies(wmt_evt_timeout()));
+	if (ret == -ETIMEDOUT)
+		ret = wmt_xfer(cs, "host awake", c_host_awake, sizeof(c_host_awake),
+			       e_host_awake, sizeof(e_host_awake), 0, wmt_evt_timeout());
+	w->quiet = false;
+	if (ret) {
+		w->psm_fails++;
+		dev_err(cs->dev, "consys does not wake up: %d\n", ret);
+		return ret;
+	}
+	w->asleep = false;
+	w->psm_wakeups++;
+	psm_kick(w);
+	return 0;
+}
+
+/* vendor HOST_AWAKE: answer to the wake-up request of the consys (BGF line) */
+static void psm_awake_work(struct work_struct *work)
+{
+	struct consys_wmt *w = container_of(work, struct consys_wmt, awake_work);
+	struct consys *cs = container_of(w, struct consys, wmt);
+	int ret;
+
+	mutex_lock(&w->stp_lock);
+	if (READ_ONCE(w->async) && w->asleep) {
+		w->quiet = true;
+		ret = wmt_xfer(cs, "host awake", c_host_awake, sizeof(c_host_awake), e_host_awake,
+			       sizeof(e_host_awake), 0, wmt_evt_timeout());
+		w->quiet = false;
+		if (ret) {
+			/* the line stays disarmed; the next own frame tries the wake-up */
+			w->psm_fails++;
+			dev_err(cs->dev, "host awake failed: %d\n", ret);
+		} else {
+			w->asleep = false;
+			w->psm_host_awakes++;
+			psm_kick(w);
+		}
+	}
+	mutex_unlock(&w->stp_lock);
+}
+
+static irqreturn_t psm_bgf_irq(int irq, void *data)
+{
+	struct consys *cs = data;
+	struct consys_wmt *w = &cs->wmt;
+
+	/* level triggered: off until the consys sleeps again */
+	if (test_and_clear_bit(PSM_ARMED, &w->psm_flags))
+		disable_irq_nosync(irq);
+	if (READ_ONCE(w->suspended))
+		pm_wakeup_hard_event(cs->dev);
+	schedule_work(&w->awake_work);
+	return IRQ_HANDLED;
+}
+
+/* idle monitor (vendor _stp_psm_stp_is_idle()): sleep once the link was quiet for psm_idle_ms */
+static void psm_idle_work(struct work_struct *work)
+{
+	struct consys_wmt *w = container_of(to_delayed_work(work), struct consys_wmt, psm_work);
+	struct consys *cs = container_of(w, struct consys, wmt);
+	unsigned int idle = psm_idle_ms;
+	u32 traffic;
+
+	mutex_lock(&w->stp_lock);
+	if (!READ_ONCE(w->async) || !w->full || w->asleep || !idle)
+		goto out;
+	traffic = w->tx_bytes + w->rx_bytes;
+	if (traffic != w->psm_traffic || stp_unacked(w) || rx_count(w)) {
+		w->psm_traffic = traffic;
+		queue_delayed_work(system_wq, &w->psm_work, msecs_to_jiffies(idle));
+		goto out;
+	}
+	if (psm_sleep_locked(cs))
+		queue_delayed_work(system_wq, &w->psm_work, msecs_to_jiffies(PSM_RETRY_MS));
+out:
+	mutex_unlock(&w->stp_lock);
+}
+
+/*
+ * System suspend: the consys goes to sleep now (no wakelock as in the vendor driver: nothing
+ * holds a suspend back), and its wake-up request becomes a wakeup source of the system.
+ */
+void consys_wmt_suspend(struct consys *cs)
+{
+	struct consys_wmt *w = &cs->wmt;
+	int ret = 0;
+
+	if (!w->ready || w->bgf_irq <= 0)
+		return;
+	mutex_lock(&w->stp_lock);
+	if (READ_ONCE(w->async) && psm_idle_ms && !w->asleep) {
+		ret = stp_unacked(w) ? -EBUSY : psm_sleep_locked(cs);
+		if (ret)
+			dev_warn(cs->dev, "consys stays awake in the system sleep: %d\n", ret);
+	}
+	WRITE_ONCE(w->suspended, true);
+	mutex_unlock(&w->stp_lock);
+	if (device_may_wakeup(cs->dev) && !enable_irq_wake(w->bgf_irq))
+		w->bgf_wake = true;
+}
+
+void consys_wmt_resume(struct consys *cs)
+{
+	struct consys_wmt *w = &cs->wmt;
+
+	if (w->bgf_wake) {
+		disable_irq_wake(w->bgf_irq);
+		w->bgf_wake = false;
+	}
+	WRITE_ONCE(w->suspended, false);
+}
+
+/* debugfs psm: "sleep", "wakeup" (host side) and "awake" (answer as to a consys request) */
+int consys_wmt_psm(struct consys *cs, enum consys_psm op)
+{
+	struct consys_wmt *w = &cs->wmt;
+	int ret = -EINVAL;
+
+	if (!w->ready)
+		return -ENODEV;
+	mutex_lock(&w->stp_lock);
+	switch (op) {
+	case CONSYS_PSM_SLEEP:
+		ret = psm_sleep_locked(cs);
+		break;
+	case CONSYS_PSM_WAKEUP:
+		ret = psm_wake_locked(cs);
+		break;
+	case CONSYS_PSM_HOST_AWAKE:
+		if (!w->asleep) {
+			ret = 0;
+			break;
+		}
+		psm_disarm(w);
+		mutex_unlock(&w->stp_lock);
+		psm_awake_work(&w->awake_work);
+		return w->asleep ? -EIO : 0;
+	}
+	mutex_unlock(&w->stp_lock);
+	return ret;
 }
 
 /* ---------------------------------------------------------------- function control */
@@ -1955,7 +2166,9 @@ int connac1_bt_send(struct consys *cs, u8 pkt_type, const u8 *data, size_t len)
 		ret = -ENODEV;
 		goto out;
 	}
-	ret = stp_wait_room(cs, jiffies + msecs_to_jiffies(wmt_evt_timeout()));
+	ret = psm_wake_locked(cs);
+	if (!ret)
+		ret = stp_wait_room(cs, jiffies + msecs_to_jiffies(wmt_evt_timeout()));
 	if (!ret)
 		ret = stp_send_frame(w, STP_TYPE_BT, pkt_type, data, len);
 	if (ret) {
@@ -1993,7 +2206,9 @@ int connac1_gps_send(struct consys *cs, const u8 *data, size_t len)
 		ret = -ENODEV;
 		goto out;
 	}
-	ret = stp_wait_room(cs, jiffies + msecs_to_jiffies(wmt_evt_timeout()));
+	ret = psm_wake_locked(cs);
+	if (!ret)
+		ret = stp_wait_room(cs, jiffies + msecs_to_jiffies(wmt_evt_timeout()));
 	if (!ret)
 		ret = stp_send_frame(w, STP_TYPE_GPS, -1, data, len);
 	if (ret) {
@@ -2075,9 +2290,12 @@ void consys_wmt_show(struct consys *cs, struct seq_file *s)
 	seq_printf(s, "  BTIF tx %u rx %u bytes (%u polled), rx overflow %u junk %u bad hdr %u bad crc %u acks %u other %u\n",
 		   w->tx_bytes, w->rx_bytes, w->rx_polled, w->rx_overflow, w->rx_junk, w->rx_bad_hdr,
 		   w->rx_bad_crc, w->rx_acks, w->rx_other);
-	seq_printf(s, "  STP frames %u, repeated %u; unsolicited WMT events %u; PSM %s, sleeps %u wakeups %u; wifi users %d\n",
-		   w->rx_frames, w->rx_dup, w->unsol, w->asleep ? "asleep" : "awake", w->psm_sleeps,
-		   w->psm_wakeups, w->wifi_users);
+	seq_printf(s, "  STP frames %u, repeated %u; unsolicited WMT events %u; wifi users %d\n",
+		   w->rx_frames, w->rx_dup, w->unsol, w->wifi_users);
+	seq_printf(s, "  PSM %s (idle %u ms, BGF line irq %d %s): sleeps %u, wake-ups %u by the host, %u by the consys, failures %u\n",
+		   w->asleep ? "asleep" : "awake", psm_idle_ms, w->bgf_irq,
+		   test_bit(PSM_ARMED, &w->psm_flags) ? "armed" : "off", w->psm_sleeps,
+		   w->psm_wakeups, w->psm_host_awakes, w->psm_fails);
 	seq_printf(s, "  BT: %s, rx %u frames %u bytes, tx %u frames %u bytes, tx errors %u\n",
 		   w->bt_on ? "on" : (w->bt_ops ? "switching" : "off"), w->bt_rx_frames, w->bt_rx_bytes,
 		   w->bt_tx_frames, w->bt_tx_bytes, w->bt_tx_errors);
@@ -2146,6 +2364,8 @@ int consys_wmt_init(struct consys *cs, struct platform_device *pdev)
 	mutex_init(&w->stp_lock);
 	INIT_WORK(&w->rx_work, wmt_rx_work);
 	INIT_DELAYED_WORK(&w->retx_work, stp_retx_work);
+	INIT_DELAYED_WORK(&w->psm_work, psm_idle_work);
+	INIT_WORK(&w->awake_work, psm_awake_work);
 	init_waitqueue_head(&w->rx_wq);
 	w->btif = devm_platform_ioremap_resource_byname(pdev, "btif");
 	if (IS_ERR(w->btif))
@@ -2156,6 +2376,19 @@ int consys_wmt_init(struct consys *cs, struct platform_device *pdev)
 	w->irq = platform_get_irq_byname(pdev, "btif");
 	if (w->irq < 0)
 		return w->irq;
+
+	/* optional: without the BGF wake-up line the consys never sleeps */
+	w->bgf_irq = platform_get_irq_byname_optional(pdev, "bgf-wakeup");
+	if (w->bgf_irq > 0) {
+		int ret;
+
+		irq_set_status_flags(w->bgf_irq, IRQ_DISABLE_UNLAZY);
+		ret = devm_request_irq(dev, w->bgf_irq, psm_bgf_irq, IRQF_NO_AUTOEN,
+				       "mtk-connac1-bgf", cs);
+		if (ret)
+			return dev_err_probe(dev, ret, "BGF wake-up interrupt\n");
+		device_init_wakeup(dev, true);
+	}
 	w->trc = devm_kcalloc(dev, CONSYS_TRC_N, sizeof(*w->trc), GFP_KERNEL);
 	if (!w->trc)
 		return -ENOMEM;
