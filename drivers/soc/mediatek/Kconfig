@@ -77,13 +77,17 @@ config MTK_INFRACFG
 	  directly associated to any device.
 
 config MTK_LISBON_SPM
-	tristate "MT6785 SPM firmware diagnostics (lisbon)"
-	depends on ARCH_MEDIATEK && ARM64 && DEBUG_FS
-	depends on HAVE_ARM_SMCCC
+	bool "MT6785 system sleep through the SPM firmware"
+	depends on ARCH_MEDIATEK && ARM64 && SUSPEND
+	depends on HAVE_ARM_SMCCC && ARM_PSCI_FW
+	select MFD_SYSCON
 	help
-	  Shows in debugfs whether the vendor TF-A on MT6785 has the SPM
-	  firmware loaded and started, and allows starting the SPM firmware
-	  ("kick") by hand. Debugging aid for system suspend; say N if unsure.
+	  Starts the SPM firmware of the vendor TF-A on MT6785 and enters
+	  system suspend (mem/deep) through the SPM sleep sequence, which
+	  turns off the 26 MHz clock, puts the DRAM into self-refresh and
+	  lowers Vcore. The SPM wake-up events follow the interrupts enabled
+	  for wake-up. Debugfs shows the firmware state, the wake-up sources
+	  and the SPM status registers.
 
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"
