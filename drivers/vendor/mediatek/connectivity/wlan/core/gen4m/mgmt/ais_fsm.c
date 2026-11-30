@@ -3991,6 +3991,36 @@ void aisFsmRunEventAbort(struct ADAPTER *prAdapter,
 			MEDIA_STATE_TO_BE_INDICATED;
 }				/* end of aisFsmRunEventAbort() */
 
+/*
+ * A PMKSA cached in the driver is offered in the (re)association request
+ * with open system authentication. If the link goes away before a pairwise
+ * key was installed, the 4-way handshake based on that PMKSA failed (e.g. the
+ * supplicant no longer holds the PMK). Mark the entry invalid so the next
+ * join does a full authentication instead of offering the PMKID again.
+ */
+static void aisFsmInvalidateFailedPmkid(struct ADAPTER *prAdapter,
+					struct BSS_INFO *prAisBssInfo)
+{
+	struct STA_RECORD *prStaRec = prAisBssInfo->prStaRecOfAP;
+	struct PMKID_ENTRY *entry;
+
+	if (prAisBssInfo->eConnectionState != MEDIA_STATE_CONNECTED ||
+	    !prStaRec || prStaRec->fgTransmitKeyExist ||
+	    prStaRec->ucAuthAlgNum != AUTH_ALGORITHM_NUM_OPEN_SYSTEM)
+		return;
+
+	entry = rsnSearchPmkidEntry(prAdapter,
+				    cnmStaRecAuthAddr(prAdapter, prStaRec),
+				    prAisBssInfo->ucBssIndex);
+	if (!entry || entry->u2StatusCode != STATUS_CODE_SUCCESSFUL)
+		return;
+
+	DBGLOG(RSN, INFO,
+	       "[%d] PMKID of " MACSTR " invalid, no pairwise key after join\n",
+	       prAisBssInfo->ucBssIndex, MAC2STR(entry->rBssidInfo.arBSSID));
+	entry->u2StatusCode = STATUS_INVALID_PMKID;
+}
+
 /*----------------------------------------------------------------------------*/
 /*!
  * \brief        This function handles AIS-FSM abort event/command
@@ -4032,6 +4062,7 @@ void aisFsmStateAbort(struct ADAPTER *prAdapter,
 
 	/* 4 <1> Save information of Abort Message and then free memory. */
 	prAisFsmInfo->ucReasonOfDisconnect = ucReasonOfDisconnect;
+	aisFsmInvalidateFailedPmkid(prAdapter, prAisBssInfo);
 	if (prAisBssInfo->eConnectionState == MEDIA_STATE_CONNECTED &&
 	    prAisFsmInfo->eCurrentState != AIS_STATE_DISCONNECTING &&
 	    ucReasonOfDisconnect != DISCONNECT_REASON_CODE_REASSOCIATION &&
