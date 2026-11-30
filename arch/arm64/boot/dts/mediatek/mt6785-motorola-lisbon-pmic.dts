@@ -61,6 +61,18 @@
 	regulator-max-microvolt = <2800000>;
 };
 
+/*
+ * VCORE and VSRAM_OTHERS supply the SoC core logic and its SRAMs and have no consumer in Linux;
+ * they must never be switched off as unused.
+ */
+&mt6359_vcore_buck_reg {
+	regulator-always-on;
+};
+
+&mt6359_vsram_others_ldo_reg {
+	regulator-always-on;
+};
+
 &ssusb {
 	vusb33-supply = <&mt6359_vusb_ldo_reg>;
 };
