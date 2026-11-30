@@ -5,6 +5,7 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -1062,6 +1063,96 @@ static int mtk_drm_of_ddp_path_build(struct device *dev, struct device_node *nod
 	return 0;
 }
 
+/*
+ * A path the bootloader left scanning out runs on the clocks of its
+ * components, but no driver holds them before the CRTC is enabled for the
+ * first time: they would be gated as unused under the running path. When the
+ * output of the main path inherits the boot state, keep these clocks on from
+ * probe until that first enable. A DSI output keeps its engine and digital
+ * clocks only; the D-PHY PLL ("hs") stays with the PHY, its rate is set at
+ * the first enable.
+ */
+static int mtk_drm_hold_boot_path(struct device *dev, struct mtk_drm_private *private)
+{
+	static const char * const dsi_clks[] = { "engine", "digital" };
+	const unsigned int *path = private->data->main_path;
+	unsigned int len = private->data->main_len;
+	enum mtk_ddp_comp_type type;
+	struct device_node *node;
+	unsigned int i, max = 0;
+	struct clk *clk;
+	int ret, n, j;
+
+	if (!path || !len || !private->comp_node[path[len - 1]])
+		return 0;
+	node = private->comp_node[path[len - 1]];
+	if (!of_property_read_bool(node, "mediatek,inherit-boot-state"))
+		return 0;
+
+	for (i = 0; i < len; i++) {
+		if (!private->comp_node[path[i]])
+			return 0;
+		ret = of_count_phandle_with_args(private->comp_node[path[i]], "clocks",
+						 "#clock-cells");
+		if (ret > 0)
+			max += ret;
+	}
+
+	private->boot_clks = devm_kcalloc(dev, max, sizeof(*private->boot_clks), GFP_KERNEL);
+	if (!private->boot_clks)
+		return -ENOMEM;
+	private->boot_output = path[len - 1];
+
+	for (i = 0; i < len; i++) {
+		node = private->comp_node[path[i]];
+		if (mtk_drm_of_get_ddp_comp_type(node, &type))
+			continue;
+		if (type == MTK_DSI)
+			n = ARRAY_SIZE(dsi_clks);
+		else
+			n = of_count_phandle_with_args(node, "clocks", "#clock-cells");
+
+		for (j = 0; j < n; j++) {
+			if (type == MTK_DSI)
+				clk = of_clk_get_by_name(node, dsi_clks[j]);
+			else
+				clk = of_clk_get(node, j);
+			if (IS_ERR(clk)) {
+				ret = PTR_ERR(clk);
+				goto err_put;
+			}
+			ret = clk_prepare_enable(clk);
+			if (ret) {
+				clk_put(clk);
+				goto err_put;
+			}
+			private->boot_clks[private->num_boot_clks++] = clk;
+		}
+	}
+	dev_info(dev, "keeping %u clocks of the boot display path on until its takeover\n",
+		 private->num_boot_clks);
+
+	return 0;
+
+err_put:
+	mtk_drm_put_boot_path(private, private->boot_output);
+	return dev_err_probe(dev, ret, "Failed to keep the boot display path clocks on\n");
+}
+
+/* The first enable of the path through @output has taken its own clocks. */
+void mtk_drm_put_boot_path(struct mtk_drm_private *private, unsigned int output)
+{
+	if (!private->num_boot_clks || private->boot_output != output)
+		return;
+
+	while (private->num_boot_clks) {
+		struct clk *clk = private->boot_clks[--private->num_boot_clks];
+
+		clk_disable_unprepare(clk);
+		clk_put(clk);
+	}
+}
+
 static int mtk_drm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1206,6 +1297,10 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		goto err_node;
 	}
 
+	ret = mtk_drm_hold_boot_path(dev, private);
+	if (ret)
+		goto err_node;
+
 	pm_runtime_enable(dev);
 
 	platform_set_drvdata(pdev, private);
@@ -1218,6 +1313,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 
 err_pm:
 	pm_runtime_disable(dev);
+	mtk_drm_put_boot_path(private, private->boot_output);
 err_node:
 	if (ovl_adaptor)
 		platform_device_unregister(ovl_adaptor);
@@ -1237,6 +1333,7 @@ static void mtk_drm_remove(struct platform_device *pdev)
 		private->ddp_comp[DDP_COMPONENT_DRM_OVL_ADAPTOR].dev;
 
 	component_master_del(&pdev->dev, &mtk_drm_ops);
+	mtk_drm_put_boot_path(private, private->boot_output);
 	if (ovl_adaptor_dev)
 		platform_device_unregister(to_platform_device(ovl_adaptor_dev));
 	pm_runtime_disable(&pdev->dev);
