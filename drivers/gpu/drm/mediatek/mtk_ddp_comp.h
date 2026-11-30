@@ -76,6 +76,7 @@ struct mtk_ddp_comp_funcs {
 	void (*gamma_set)(struct device *dev,
 			  struct drm_crtc_state *state);
 	int (*wait_blanking)(struct device *dev);
+	int (*check_link)(struct device *dev);
 	void (*bgclr_in_on)(struct device *dev);
 	void (*bgclr_in_off)(struct device *dev);
 	void (*ctm_set)(struct device *dev,
@@ -252,6 +253,13 @@ static inline int mtk_ddp_comp_wait_blanking(struct mtk_ddp_comp *comp)
 {
 	if (comp->funcs && comp->funcs->wait_blanking)
 		return comp->funcs->wait_blanking(comp->dev);
+	return -EOPNOTSUPP;
+}
+
+static inline int mtk_ddp_comp_check_link(struct mtk_ddp_comp *comp)
+{
+	if (comp->funcs && comp->funcs->check_link)
+		return comp->funcs->check_link(comp->dev);
 	return -EOPNOTSUPP;
 }
 

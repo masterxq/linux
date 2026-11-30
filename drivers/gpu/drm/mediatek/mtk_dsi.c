@@ -1171,6 +1171,32 @@ int mtk_dsi_ddp_wait_blanking(struct device *dev)
 	return ret;
 }
 
+/*
+ * Link check while the output is enabled in video mode: a running link
+ * enters the vertical front porch once per frame. Without the front porch
+ * interrupt in use the status flag is free: clear it and wait for it again.
+ * Returns 0 for a running link, -ETIMEDOUT for a stalled one and
+ * -EOPNOTSUPP when the check does not apply.
+ */
+int mtk_dsi_ddp_check_link(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+	u32 val;
+	int ret;
+
+	if (!dsi->enabled || !dsi->refcount || !(dsi->mode_flags & MIPI_DSI_MODE_VIDEO) ||
+	    READ_ONCE(dsi->vblank_en))
+		return -EOPNOTSUPP;
+
+	mtk_dsi_mask(dsi, DSI_INTSTA, VM_VFP_STR_INT_FLAG, 0);
+	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+				 val & VM_VFP_STR_INT_FLAG, 100, 50000);
+	if (ret)
+		dev_warn(dev, "link check: no vertical front porch within 50 ms (INTSTA 0x%08x)\n",
+			 val);
+	return ret;
+}
+
 void mtk_dsi_ddp_stop(struct device *dev)
 {
 	struct mtk_dsi *dsi = dev_get_drvdata(dev);

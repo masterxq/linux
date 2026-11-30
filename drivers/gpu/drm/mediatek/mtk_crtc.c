@@ -23,6 +23,8 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -101,6 +103,17 @@ struct mtk_crtc {
 	int				vbl_hits_enable;
 	struct delayed_work		vbl_watch;
 
+	/*
+	 * Link watch: an output link that stalls (or that was found stopped
+	 * when the path was taken over from the bootloader) is reset with a
+	 * modeset that keeps the CRTC active, which sets the whole path up
+	 * again, the components behind the output included.
+	 */
+	struct delayed_work		link_watch;
+	struct work_struct		link_reset;
+	bool				link_failed;
+	unsigned int			link_resets;
+
 	/* lisbon diagnostics (debugfs): hw_ready = clocks on, path set up */
 	struct mutex			dbg_lock;
 	bool				dbg_hw_ready;
@@ -170,6 +183,8 @@ static void mtk_crtc_destroy(struct drm_crtc *crtc)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
 
+	cancel_delayed_work_sync(&mtk_crtc->link_watch);
+	cancel_work_sync(&mtk_crtc->link_reset);
 	mtk_mutex_put(mtk_crtc->mutex);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	if (mtk_crtc->cmdq_client.chan) {
@@ -441,9 +456,15 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_mutex_unprepare;
 	}
 
-	if (takeover_sync &&
-	    !mtk_ddp_comp_wait_blanking(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]))
-		sync_start = ktime_get();
+	mtk_crtc->link_failed = false;
+	if (takeover_sync) {
+		int sync = mtk_ddp_comp_wait_blanking(mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]);
+
+		if (!sync)
+			sync_start = ktime_get();
+		else if (sync == -ETIMEDOUT)
+			mtk_crtc->link_failed = true;
+	}
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
 		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
@@ -809,6 +830,73 @@ static void mtk_crtc_vbl_watch(struct work_struct *work)
 	mutex_unlock(&mtk_crtc->dbg_lock);
 }
 
+static unsigned int link_check_ms = 2000;
+module_param(link_check_ms, uint, 0644);
+MODULE_PARM_DESC(link_check_ms, "Check the output link this often while enabled and reset a stalled path (ms), 0 = never");
+
+static unsigned int link_resets_max = 3;
+module_param(link_resets_max, uint, 0644);
+MODULE_PARM_DESC(link_resets_max, "Path resets in a row without a working link before the link watch gives up");
+
+static void mtk_crtc_link_reset(struct work_struct *work)
+{
+	struct mtk_crtc *mtk_crtc = container_of(work, struct mtk_crtc, link_reset);
+	struct drm_device *dev = mtk_crtc->base.dev;
+	struct drm_modeset_acquire_ctx ctx;
+	int ret, idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return;
+
+	drm_modeset_acquire_init(&ctx, 0);
+retry:
+	ret = drm_atomic_helper_reset_crtc(&mtk_crtc->base, &ctx);
+	if (ret == -EDEADLK) {
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	if (ret)
+		drm_err(dev, "link: resetting the display path failed: %d\n", ret);
+
+	drm_dev_exit(idx);
+}
+
+static void mtk_crtc_link_watch(struct work_struct *work)
+{
+	struct mtk_crtc *mtk_crtc = container_of(to_delayed_work(work),
+						 struct mtk_crtc, link_watch);
+	struct mtk_ddp_comp *out = mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1];
+	struct drm_device *dev = mtk_crtc->base.dev;
+	unsigned int period = READ_ONCE(link_check_ms);
+	unsigned int max = READ_ONCE(link_resets_max);
+	int ret;
+
+	if (!mtk_crtc->link_failed) {
+		ret = mtk_ddp_comp_check_link(out);
+		if (ret != -ETIMEDOUT) {
+			if (!ret)
+				mtk_crtc->link_resets = 0;
+			if (period)
+				queue_delayed_work(system_freezable_wq, &mtk_crtc->link_watch,
+						   msecs_to_jiffies(period));
+			return;
+		}
+	}
+
+	if (mtk_crtc->link_resets >= max) {
+		drm_err(dev, "link: still stalled after %u path resets, giving up\n",
+			mtk_crtc->link_resets);
+		return;
+	}
+	mtk_crtc->link_resets++;
+	drm_warn(dev, "link: %s, resetting the display path (%u of %u)\n",
+		 mtk_crtc->link_failed ? "stopped when it was taken over" : "stalled",
+		 mtk_crtc->link_resets, max);
+	queue_work(system_freezable_wq, &mtk_crtc->link_reset);
+}
+
 static int mtk_crtc_enable_vblank(struct drm_crtc *crtc)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
@@ -1015,6 +1103,11 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	fallback_ms = READ_ONCE(vblank_fallback_ms);
 	if (fallback_ms && src != MTK_VBL_SRC_TIMER)
 		schedule_delayed_work(&mtk_crtc->vbl_watch, msecs_to_jiffies(fallback_ms));
+
+	if (mtk_crtc->link_failed || READ_ONCE(link_check_ms))
+		queue_delayed_work(system_freezable_wq, &mtk_crtc->link_watch,
+				   mtk_crtc->link_failed ? 0 :
+				   msecs_to_jiffies(READ_ONCE(link_check_ms)));
 }
 
 static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -1031,6 +1124,7 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	/* no diagnostics on the path from here on (clocks go off below) */
 	cancel_delayed_work_sync(&mtk_crtc->vbl_watch);
+	cancel_delayed_work_sync(&mtk_crtc->link_watch);
 	mutex_lock(&mtk_crtc->dbg_lock);
 	mtk_crtc->dbg_hw_ready = false;
 	mutex_unlock(&mtk_crtc->dbg_lock);
@@ -1197,6 +1291,9 @@ static int mtk_crtc_dbg_status_show(struct seq_file *m, void *unused)
 		   mtk_crtc->config_updating);
 	seq_printf(m, "params: vblank_src %d vblank_fallback_ms %u reg_writes %d\n",
 		   READ_ONCE(vblank_src), READ_ONCE(vblank_fallback_ms), READ_ONCE(reg_writes));
+	seq_printf(m, "link: check every %u ms, takeover failed %d, resets in a row %u (max %u)\n",
+		   READ_ONCE(link_check_ms), mtk_crtc->link_failed, mtk_crtc->link_resets,
+		   READ_ONCE(link_resets_max));
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
 
@@ -1622,6 +1719,10 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	 * dma_dev_get function to get representative dma dev.
 	 */
 	mtk_crtc->dma_dev = mtk_ddp_comp_dma_dev_get(&priv->ddp_comp[path[0]]);
+
+	/* before the CRTC exists: mtk_crtc_destroy() cancels them */
+	INIT_DELAYED_WORK(&mtk_crtc->link_watch, mtk_crtc_link_watch);
+	INIT_WORK(&mtk_crtc->link_reset, mtk_crtc_link_reset);
 
 	ret = mtk_crtc_init(drm_dev, mtk_crtc, crtc_i);
 	if (ret < 0)
