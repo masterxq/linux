@@ -72,7 +72,7 @@ properties:
       - const: dpmaif
 
   clocks:
-    minItems: 7
+    minItems: 8
     items:
       - description: CCIF0 AP side
       - description: CCIF0 MD side
@@ -81,9 +81,10 @@ properties:
       - description: CCIF2 AP side
       - description: CCIF2 MD side
       - description: CCIF4 MD side
+      - description: AES engine, needed by the modem while it runs
       - description: DPMAIF
   clock-names:
-    minItems: 7
+    minItems: 8
     items:
       - const: ccif-ap
       - const: ccif-md
@@ -92,6 +93,7 @@ properties:
       - const: ccif2-ap
       - const: ccif2-md
       - const: ccif4-md
+      - const: aes
       - const: dpmaif
 
   resets:
@@ -199,9 +201,10 @@ examples:
                      <&infracfg CLK_INFRA_CCIF2_AP>,
                      <&infracfg CLK_INFRA_CCIF2_MD>,
                      <&infracfg CLK_INFRA_CCIF4_MD>,
+                     <&infracfg CLK_INFRA_AES>,
                      <&infracfg CLK_INFRA_DPMAIF>;
             clock-names = "ccif-ap", "ccif-md", "ccif1-ap", "ccif1-md",
-                          "ccif2-ap", "ccif2-md", "ccif4-md", "dpmaif";
+                          "ccif2-ap", "ccif2-md", "ccif4-md", "aes", "dpmaif";
             resets = <&infracfg MT6785_INFRA_CCIF0_RST>,
                      <&infracfg MT6785_INFRA_DPMAIF_AO_RST>,
                      <&infracfg MT6785_INFRA_DPMAIF_PD_RST>;
