@@ -2323,8 +2323,9 @@
 				    "afe", "top-misc-on", "pccif4", "btif", "btif-tx-dma", "btif-rx-dma";
 			interrupts = <GIC_SPI 138 IRQ_TYPE_LEVEL_LOW>,
 				     <GIC_SPI 155 IRQ_TYPE_LEVEL_LOW>,
-				     <GIC_SPI 154 IRQ_TYPE_LEVEL_LOW>;
-			interrupt-names = "btif", "btif-tx-dma", "btif-rx-dma";
+				     <GIC_SPI 154 IRQ_TYPE_LEVEL_LOW>,
+				     <GIC_SPI 321 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "btif", "btif-tx-dma", "btif-rx-dma", "bgf-wakeup";
 			clocks = <&infracfg CLK_INFRA_CCIF4_AP>,
 				 <&infracfg CLK_INFRA_BTIF>,
 				 <&infracfg CLK_INFRA_AP_DMA>;
