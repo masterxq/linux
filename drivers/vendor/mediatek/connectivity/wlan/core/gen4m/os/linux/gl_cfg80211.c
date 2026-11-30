@@ -6310,7 +6310,8 @@ static u_int8_t mtkCfg80211CmdsIdle(struct GLUE_INFO *prGlueInfo)
 {
 	struct ADAPTER *prAdapter = prGlueInfo->prAdapter;
 
-	return QUEUE_IS_EMPTY(&prGlueInfo->rCmdQueue) &&
+	return GLUE_GET_REF_CNT(prGlueInfo->i4TxPendingFrameNum) == 0 &&
+	       QUEUE_IS_EMPTY(&prGlueInfo->rCmdQueue) &&
 	       QUEUE_IS_EMPTY(&prAdapter->rTxCmdQueue) &&
 	       QUEUE_IS_EMPTY(&prAdapter->rTxCmdDoneQueue) &&
 	       QUEUE_IS_EMPTY(&prAdapter->rPendingCmdQueue);
@@ -6358,6 +6359,11 @@ static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
 
 	if (fgWake && !prGlueInfo->fgIsInSuspendMode) {
 		DBGLOG(REQ, INFO, "WoWLAN: firmware suspend mode for sleep\n");
+		/*
+		 * Frames still sent by the network stack would come back as
+		 * TX done events, i.e. as interrupts in sleep.
+		 */
+		netif_tx_stop_all_queues(prGlueInfo->prDevHandler);
 		/* the packet filter reads the glue flag, set it first */
 		prGlueInfo->fgIsInSuspendMode = TRUE;
 		wlanSetSuspendMode(prGlueInfo, TRUE);
@@ -6376,6 +6382,7 @@ static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 		fgSleepSuspendMode = FALSE;
 		prGlueInfo->fgIsInSuspendMode = FALSE;
 		wlanSetSuspendMode(prGlueInfo, FALSE);
+		netif_tx_wake_all_queues(prGlueInfo->prDevHandler);
 	}
 }
 #endif
