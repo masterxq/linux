@@ -6319,27 +6319,35 @@ static u_int8_t mtkCfg80211CmdsIdle(struct GLUE_INFO *prGlueInfo)
 /*
  * The firmware answers the suspend mode commands asynchronously, and once it
  * is idle it asks for the power control back (EVENT_ID_SLEEPY_INFO, then the
- * driver sets FW own). Either arrives as a WLAN interrupt, which is a wakeup
- * source after this callback, and would end the system sleep right away.
- * Wait until every command has been answered and the firmware owns the power
- * control again (twice in a row 5 ms apart, as a command moves between the
- * queues), at most 500 ms.
+ * driver sets FW own); further events may follow shortly. Each of them
+ * arrives as a WLAN interrupt, which is a wakeup source after this callback,
+ * and would end the system sleep right away. Wait until every command has
+ * been answered, the firmware owns the power control again and no WLAN
+ * interrupt came for 50 ms, at most 500 ms.
  */
 static void mtkCfg80211SleepDrain(struct GLUE_INFO *prGlueInfo)
 {
+	struct ADAPTER *prAdapter = prGlueInfo->prAdapter;
 	unsigned long timeout = jiffies + msecs_to_jiffies(500);
+	uint32_t u4Isr = READ_ONCE(prAdapter->rHifStats.u4HwIsrCount);
 	int idle = 0;
 
 	while (time_before(jiffies, timeout)) {
-		idle = mtkCfg80211CmdsIdle(prGlueInfo) &&
-		       prGlueInfo->prAdapter->fgIsFwOwn ? idle + 1 : 0;
-		if (idle >= 2)
+		uint32_t u4Now = READ_ONCE(prAdapter->rHifStats.u4HwIsrCount);
+
+		if (u4Now == u4Isr && mtkCfg80211CmdsIdle(prGlueInfo) &&
+		    prAdapter->fgIsFwOwn)
+			idle++;
+		else
+			idle = 0;
+		u4Isr = u4Now;
+		if (idle >= 10)
 			return;
 		kalMsleep(5);
 	}
 	DBGLOG(REQ, WARN, "suspend mode: commands %s, %s own\n",
 	       mtkCfg80211CmdsIdle(prGlueInfo) ? "answered" : "pending",
-	       prGlueInfo->prAdapter->fgIsFwOwn ? "FW" : "driver");
+	       prAdapter->fgIsFwOwn ? "FW" : "driver");
 }
 
 static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
