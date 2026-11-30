@@ -16,6 +16,8 @@
  *  - VMODEM/VSRAM_MD: the driver restores the boot value of VMODEM and sets VSRAM_MD to 993750 uV;
  *    the regulator constraints stay as in mt6359.dtsi
  *  - SWTP (transmit power switch): GPIO13, debounce 512 ms; low means "plug in", hence active low
+ *  - VSIM1/VSIM2: the modem switches the SIM supplies itself; without constraints Linux leaves them
+ *    alone (disabling them as unused cuts the SIM until the modem powers it again)
  * Not here: the md_auxadc channel, SIM hot plug and the GPIO usage table (the bootloader fills them
  * into /lk-dtbo-sink from its overlay, the driver reads them there).
  * The modem driver is an external module; without it nothing touches the hardware described here.
@@ -71,4 +73,12 @@
 		vsram-md-supply = <&mt6359_vsram_md_ldo_reg>;
 		mediatek,swtp-gpios = <&pio 13 GPIO_ACTIVE_LOW>;
 	};
+};
+
+&mt6359_vsim1_ldo_reg {
+	status = "disabled";
+};
+
+&mt6359_vsim2_ldo_reg {
+	status = "disabled";
 };
