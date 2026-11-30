@@ -120,8 +120,24 @@ struct consys_wmt {
 	u8 unsol_evt[32];
 	size_t unsol_len;
 	u8 abuf[1024];			/* frames taken by rx_work */
-	u32 psm_sleeps, psm_wakeups;
 	int wifi_users;
+
+	/*
+	 * STP power saving (vendor psm_core): after psm_idle_ms without STP traffic the consys is
+	 * told to sleep (WMT SLEEP) and releases its clock request. The host wakes it before
+	 * sending (BTIF_WAK pulse, WMT WAKEUP event); the consys asks for the host through the
+	 * BGF wake-up line, which is armed only while it sleeps (WMT HOST_AWAKE). asleep and the
+	 * WMT exchanges are protected by stp_lock.
+	 */
+	int bgf_irq;			/* BGF wake-up line; <= 0: no power saving */
+	unsigned long psm_flags;	/* PSM_ARMED: bgf_irq enabled */
+	bool quiet;			/* power saving exchange: no log line per event */
+	bool suspended;			/* system suspend: a wake-up request aborts it */
+	bool bgf_wake;			/* enable_irq_wake() done for the system suspend */
+	struct delayed_work psm_work;	/* idle monitor */
+	struct work_struct awake_work;	/* answers a wake-up request of the consys */
+	u32 psm_traffic;		/* tx_bytes + rx_bytes when the idle monitor last looked */
+	u32 psm_sleeps, psm_wakeups, psm_host_awakes, psm_fails;
 
 	/*
 	 * Bluetooth function (connac1_bt_on): STP frames of type BT go to bt_ops->recv (stp_lock
@@ -253,6 +269,8 @@ enum consys_psm { CONSYS_PSM_SLEEP, CONSYS_PSM_WAKEUP, CONSYS_PSM_HOST_AWAKE };
 
 /* mtk-connac1-wmt.c */
 int consys_wmt_psm(struct consys *cs, enum consys_psm op);
+void consys_wmt_suspend(struct consys *cs);
+void consys_wmt_resume(struct consys *cs);
 int consys_wmt_bt(struct consys *cs, bool on, const struct connac1_bt_ops *ops, void *priv);
 int consys_wmt_gps(struct consys *cs, bool on, const struct connac1_gps_ops *ops, void *priv);
 int consys_wmt_init(struct consys *cs, struct platform_device *pdev);

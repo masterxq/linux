@@ -1036,7 +1036,9 @@ static int consys_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "ccif4 clock: %d, CONN MTCMOS: %d, undo mask 0x%02x\n",
 		   !!(cs->on & ON_CCIF), !!(cs->on & ON_MTCMOS), cs->on);
 
-	if (cs->state == CONSYS_ON) {
+	if (cs->state == CONSYS_ON && cs->wmt.asleep) {
+		seq_puts(s, "CONN registers: not read, the consys sleeps\n");
+	} else if (cs->state == CONSYS_ON) {
 		seq_puts(s, "CONN registers (live):\n");
 		for (i = 0; i < ARRAY_SIZE(consys_dump_regs); i++)
 			seq_printf(s, "  0x%08llx %-28s = 0x%08x\n",
@@ -1518,6 +1520,8 @@ static void consys_shutdown(struct platform_device *pdev)
  * matter whether the device is runtime active, and the functions would then talk to a consys
  * without firmware (no STP acknowledge after the resume). Put the device on the awake path
  * while the consys is on; the CONN domain is GENPD_FLAG_ACTIVE_WAKEUP and stays on then.
+ * The consys itself is told to sleep, so that it requests the 26 MHz clock only while it
+ * works.
  */
 static int consys_suspend(struct device *dev)
 {
@@ -1526,11 +1530,22 @@ static int consys_suspend(struct device *dev)
 	mutex_lock(&cs->lock);
 	if (cs->genpd && cs->state == CONSYS_ON)
 		device_set_awake_path(dev);
+	consys_wmt_suspend(cs);
 	mutex_unlock(&cs->lock);
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(consys_pm_ops, consys_suspend, NULL);
+static int consys_resume(struct device *dev)
+{
+	struct consys *cs = dev_get_drvdata(dev);
+
+	mutex_lock(&cs->lock);
+	consys_wmt_resume(cs);
+	mutex_unlock(&cs->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(consys_pm_ops, consys_suspend, consys_resume);
 
 static const struct of_device_id consys_of_match[] = {
 	{ .compatible = "mediatek,mt6785-consys" },
