@@ -46,13 +46,11 @@
  *     estimate shows at least 90 %,
  *   - downwards when the battery voltage shows less than 10 % while the
  *     counter still shows more (two polls in a row).
- * The reference is kept in the two spare registers RG_SYSTEM_INFO_CON1/2 of
- * the gauge, which keep their contents as long as the PMIC is powered, like
- * the counter itself. As CAR keeps counting while the kernel does not run
- * (reboot, charging in the bootloader, power off), the capacity stays right
- * across all of these. The stored reference is ignored when the counters were
- * reset during this boot or when it differs from the voltage estimate by more
- * than 20 %.
+ * The reference and learned full charge are kept in two spare registers
+ * RG_SYSTEM_INFO_CON1/2, which retain their contents while the PMIC is powered.
+ * An uninterrupted discharge from full to a verified low point provides a new
+ * estimate of the usable full charge. When the counter has reset, the driver
+ * starts over with the design capacity and the voltage estimate.
  *
  * Across system suspend the driver logs the charge drawn between its noirq
  * suspend and noirq resume, i.e. the average battery current while asleep.
@@ -60,7 +58,7 @@
  */
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
-#include <linux/devm-helpers.h>
+#include <linux/fixp-arith.h>
 #include <linux/iio/consumer.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
@@ -94,17 +92,27 @@
 #define FG_LATCHDATA_ST			BIT(15)
 #define FG_NTER_29_16			GENMASK(13, 0)
 
-/* stored reference: CON1 = bits 15:0, CON2 = magic and bits 27:16 */
+/* CON1 holds the low 16 bits and CON2 the high 16 bits of the record. */
+#define FG_STATE_MAGIC_MASK		GENMASK(31, 28)
+#define FG_STATE_MAGIC			0xb
+#define FG_STATE_SCALE_MASK		GENMASK(27, 21)
+#define FG_STATE_REF_MASK		GENMASK(20, 0)
+#define FG_STATE_REF_SHIFT		11
+#define FG_STATE_SCALE_MIN		500	/* permille of the design charge */
+#define FG_STATE_SCALE_STEP		5
+#define FG_STATE_SCALE_DESIGN		1000
+#define FG_STATE_SCALE_MAX		1100
+
+/* Legacy record: magic plus a signed, unscaled 28-bit reference. */
 #define FG_REF_MAGIC_MASK		GENMASK(15, 12)
 #define FG_REF_MAGIC			0xa
-#define FG_REF_HI_MASK			GENMASK(11, 0)
 #define FG_REF_BITS			28
-#define FG_REF_LIMIT			((s64)BIT_ULL(FG_REF_BITS - 1))
 
 /* LSBs at the reference sense resistor */
 #define FG_REF_SHUNT_UOHM		5000
 #define FG_CUR_LSB_NA			610352LL	/* 610.352 uA */
 #define FG_TICK_MS			500		/* NTER */
+#define FG_NTER_MASK			GENMASK(29, 0)
 #define FG_CAR_LSB_NAS			(FG_CUR_LSB_NA * FG_TICK_MS / 1000)
 
 #define FG_POLL_MS			30000
@@ -117,6 +125,8 @@
 #define FG_LOW_DIFF			500		/* 0.01 % */
 /* "full" from the charger needs at least this from the voltage estimate */
 #define FG_FULL_CAP			9000		/* 0.01 % */
+#define FG_LEARN_MIN_TEMP		150		/* 0.1 C */
+#define FG_LEARN_MAX_TEMP		400		/* 0.1 C */
 
 struct mt6359_gauge_sample {
 	s16 cur;		/* FG_CURRENT_OUT, short term sample */
@@ -136,15 +146,25 @@ struct mt6359_gauge {
 	struct mutex lock;		/* latch handshake and the state below */
 	u32 shunt_uohm;
 	bool fg_on;
+	bool ready;
 	int status;
+	int full_scale;
+	int full_uah;
 	s64 full_lsb;			/* full charge in CAR LSB */
-	s64 car_zero;			/* CAR at 0 % */
+	s32 car_zero;			/* CAR at 0 % */
 	int last_cap;			/* last capacity reported, % */
-	int low_count;
-	s64 win_car;			/* CAR and time at the last poll */
+	bool full_checked;
+	bool learn_active;
+	s32 learn_full_car;
+	bool low_pending;
+	bool low_learn;
+	u32 low_nter;
+	s32 win_car;			/* CAR and time at the last poll */
+	u32 win_nter;
 	ktime_t win_t;
 	int avg_ua;			/* mean current between the last two polls */
-	s64 sleep_car;
+	s32 sleep_car;
+	u32 sleep_nter;
 	ktime_t sleep_t;
 	bool sleep_valid;
 	struct dentry *debugfs;
@@ -216,8 +236,22 @@ static s64 mt6359_gauge_uah(struct mt6359_gauge *g, s64 car)
 
 static s64 mt6359_gauge_uah_to_lsb(struct mt6359_gauge *g, s64 uah)
 {
-	return div64_s64(uah * g->shunt_uohm * 3600 * 1000,
-			 FG_CAR_LSB_NAS * FG_REF_SHUNT_UOHM);
+	return mul_u64_u64_div_u64(uah, (u64)g->shunt_uohm * 3600 * 1000,
+				   FG_CAR_LSB_NAS * FG_REF_SHUNT_UOHM);
+}
+
+/* CAR wraps at 32 bits. A battery's worth of charge is well below half that. */
+static s32 mt6359_gauge_car_delta(s32 car, s32 old_car)
+{
+	return (s32)((u32)car - (u32)old_car);
+}
+
+static bool mt6359_gauge_counter_running(u32 nter, u32 old_nter, s64 ms)
+{
+	u32 ticks = (nter - old_nter) & FG_NTER_MASK;
+
+	/* Allow clock skew and sampling time, including a tick at either end. */
+	return abs((s64)ticks * FG_TICK_MS - ms) <= 2 * FG_TICK_MS + ms / 100;
 }
 
 static int mt6359_gauge_voltage(struct mt6359_gauge *g, int *uv)
@@ -245,79 +279,144 @@ static int mt6359_gauge_temp(struct mt6359_gauge *g, int *temp)
 }
 
 /* capacity in 0.01 % at counter value car, not clamped; lock held */
-static s64 mt6359_gauge_cap(struct mt6359_gauge *g, s64 car)
+static s64 mt6359_gauge_cap(struct mt6359_gauge *g, s32 car)
 {
-	return div64_s64((car - g->car_zero) * 10000, g->full_lsb);
+	return div64_s64((s64)mt6359_gauge_car_delta(car, g->car_zero) * 10000,
+			 g->full_lsb);
 }
 
-static int mt6359_gauge_cap_clamped(struct mt6359_gauge *g, s64 car)
+static int mt6359_gauge_cap_clamped(struct mt6359_gauge *g, s32 car)
 {
 	return clamp_t(s64, mt6359_gauge_cap(g, car), 0, 10000);
 }
 
+static int mt6359_gauge_ocv_to_cap(const struct power_supply_battery_info *info,
+				   int uv, int temp)
+{
+	int i, lower = -1, upper = -1;
+	int lower_cap, upper_cap;
+
+	/* Use both neighbouring curves so crossing a temperature step is smooth. */
+	for (i = 0; i < POWER_SUPPLY_OCV_TEMP_MAX && info->ocv_table[i]; i++) {
+		int t = info->ocv_temp[i] * 10;
+
+		if (t <= temp && (lower < 0 || info->ocv_temp[i] > info->ocv_temp[lower]))
+			lower = i;
+		if (t >= temp && (upper < 0 || info->ocv_temp[i] < info->ocv_temp[upper]))
+			upper = i;
+	}
+	if (lower < 0)
+		lower = upper;
+	if (upper < 0)
+		upper = lower;
+	lower_cap = power_supply_ocv2cap_simple(info->ocv_table[lower],
+						info->ocv_table_size[lower], uv);
+	upper_cap = power_supply_ocv2cap_simple(info->ocv_table[upper],
+						info->ocv_table_size[upper], uv);
+	return fixp_linear_interpolate(info->ocv_temp[lower] * 10, lower_cap * 100,
+				       info->ocv_temp[upper] * 10, upper_cap * 100,
+				       temp);
+}
+
 /* capacity in 0.01 % from the open circuit voltage estimate now */
 static int mt6359_gauge_ocv_cap(struct mt6359_gauge *g,
-				const struct mt6359_gauge_sample *s, bool log)
+				const struct mt6359_gauge_sample *s, bool log,
+				int *measured_temp)
 {
-	int ua, uv, temp = 250, cap, ret;
+	int ua, uv, temp, cap, ret;
+	int resistance = max(g->info->factory_internal_resistance_uohm, 0);
 
 	ret = mt6359_gauge_voltage(g, &uv);
 	if (ret)
 		return ret;
-	mt6359_gauge_temp(g, &temp);
+	ret = mt6359_gauge_temp(g, &temp);
+	if (measured_temp)
+		*measured_temp = ret ? INT_MIN : temp;
+	if (ret)
+		temp = 250;
+	if (power_supply_supports_temp2ri(g->info)) {
+		int percent = power_supply_temp2resist_simple(g->info->resist_table,
+							      g->info->resist_table_size,
+							      DIV_ROUND_CLOSEST(temp, 10));
+
+		resistance = div_s64((s64)resistance * percent, 100);
+	}
 	ua = mt6359_gauge_ua(g, s->cic2);
 	/* terminal voltage = OCV + I * R, I positive while charging */
-	uv -= div_s64((s64)ua * g->info->factory_internal_resistance_uohm,
-		      1000000);
-	cap = power_supply_batinfo_ocv2cap(g->info, uv, temp / 10);
-	if (cap < 0)
-		return cap;
+	uv -= div_s64((s64)ua * resistance, 1000000);
+	cap = mt6359_gauge_ocv_to_cap(g->info, uv, temp);
 	if (log)
 		dev_info(g->dev, "OCV estimate %d mV at %d mA, %d.%d C: %d %%\n",
-			 uv / 1000, ua / 1000, temp / 10, abs(temp % 10), cap);
-	return cap * 100;
+			 uv / 1000, ua / 1000, temp / 10, abs(temp % 10), cap / 100);
+	return cap;
+}
+
+static void mt6359_gauge_set_full(struct mt6359_gauge *g, int scale)
+{
+	g->full_scale = scale;
+	g->full_uah = div_s64((s64)g->info->charge_full_design_uah * scale, 1000);
+	g->full_lsb = mt6359_gauge_uah_to_lsb(g, g->full_uah);
 }
 
 static void mt6359_gauge_store_ref(struct mt6359_gauge *g)
 {
-	u32 v = (u32)g->car_zero;
+	u32 ref = (u32)g->car_zero >> FG_STATE_REF_SHIFT;
+	u32 scale = (g->full_scale - FG_STATE_SCALE_MIN) / FG_STATE_SCALE_STEP;
+	u32 state;
 	int ret;
 
-	if (g->car_zero >= FG_REF_LIMIT || g->car_zero < -FG_REF_LIMIT) {
-		dev_warn(g->dev, "reference %lld out of range, not stored\n",
-			 g->car_zero);
-		return;
-	}
-	ret = regmap_write(g->regmap, MT6359_SYSTEM_INFO_CON1, v & 0xffff);
+	/* Keep the original format readable until there is a learned capacity. */
+	if (g->full_scale == FG_STATE_SCALE_DESIGN &&
+	    sign_extend32(g->car_zero, FG_REF_BITS - 1) == g->car_zero)
+		state = FIELD_PREP(FG_STATE_MAGIC_MASK, FG_REF_MAGIC) |
+			((u32)g->car_zero & GENMASK(27, 0));
+	else
+		state = FIELD_PREP(FG_STATE_MAGIC_MASK, FG_STATE_MAGIC) |
+			FIELD_PREP(FG_STATE_SCALE_MASK, scale) |
+			FIELD_PREP(FG_STATE_REF_MASK, ref);
+
+	/* Publish the magic last so a partial update cannot look valid. */
+	ret = regmap_write(g->regmap, MT6359_SYSTEM_INFO_CON2, 0);
 	if (!ret)
-		ret = regmap_write(g->regmap, MT6359_SYSTEM_INFO_CON2,
-				   FIELD_PREP(FG_REF_MAGIC_MASK, FG_REF_MAGIC) |
-				   FIELD_PREP(FG_REF_HI_MASK, v >> 16));
+		ret = regmap_write(g->regmap, MT6359_SYSTEM_INFO_CON1, state & 0xffff);
+	if (!ret)
+		ret = regmap_write(g->regmap, MT6359_SYSTEM_INFO_CON2, state >> 16);
 	if (ret)
 		dev_warn(g->dev, "cannot store the reference: %d\n", ret);
 }
 
-static int mt6359_gauge_load_ref(struct mt6359_gauge *g, s64 *car_zero)
+static int mt6359_gauge_load_ref(struct mt6359_gauge *g)
 {
-	unsigned int lo, hi;
-	int ret;
+	unsigned int lo, hi, state;
+	int ret, scale;
 
 	ret = regmap_read(g->regmap, MT6359_SYSTEM_INFO_CON1, &lo);
 	if (!ret)
 		ret = regmap_read(g->regmap, MT6359_SYSTEM_INFO_CON2, &hi);
 	if (ret)
 		return ret;
-	if (FIELD_GET(FG_REF_MAGIC_MASK, hi) != FG_REF_MAGIC)
+	state = (hi << 16) | (lo & 0xffff);
+	if (FIELD_GET(FG_REF_MAGIC_MASK, hi) == FG_REF_MAGIC) {
+		g->car_zero = sign_extend32(state, FG_REF_BITS - 1);
+		return 0;
+	}
+	if (FIELD_GET(FG_STATE_MAGIC_MASK, state) != FG_STATE_MAGIC)
 		return -ENOENT;
-	*car_zero = sign_extend32(FIELD_GET(FG_REF_HI_MASK, hi) << 16 |
-				  (lo & 0xffff), FG_REF_BITS - 1);
+	scale = FG_STATE_SCALE_MIN + FIELD_GET(FG_STATE_SCALE_MASK, state) *
+		FG_STATE_SCALE_STEP;
+	if (scale > FG_STATE_SCALE_MAX)
+		return -EINVAL;
+	mt6359_gauge_set_full(g, scale);
+	g->car_zero = (u32)FIELD_GET(FG_STATE_REF_MASK, state) << FG_STATE_REF_SHIFT;
 	return 0;
 }
 
 /* set the reference so that the capacity at counter value car is cap; lock held */
-static void mt6359_gauge_anchor(struct mt6359_gauge *g, s64 car, int cap)
+static void mt6359_gauge_anchor(struct mt6359_gauge *g, s32 car, int cap)
 {
-	g->car_zero = car - div_s64(g->full_lsb * cap, 10000);
+	s64 used = div_s64(g->full_lsb * cap, 10000);
+
+	g->car_zero = (u32)car - (u32)used;
 	mt6359_gauge_store_ref(g);
 }
 
@@ -325,32 +424,33 @@ static void mt6359_gauge_anchor(struct mt6359_gauge *g, s64 car, int cap)
 static int mt6359_gauge_init_ref(struct mt6359_gauge *g)
 {
 	struct mt6359_gauge_sample s;
-	s64 car_zero, uptime_s;
-	int ocv_cap, ref_cap, ret;
+	s64 ref_cap, uptime_s;
+	int ocv_cap, ret;
 	const char *why;
 
 	ret = mt6359_gauge_latch(g, &s, NULL);
 	if (ret)
 		return ret;
 	g->win_car = s.car;
+	g->win_nter = s.nter;
 	g->win_t = ktime_get_boottime();
-	ocv_cap = mt6359_gauge_ocv_cap(g, &s, true);
+	g->avg_ua = mt6359_gauge_ua(g, s.cic2);
+	ocv_cap = mt6359_gauge_ocv_cap(g, &s, true, NULL);
 
 	uptime_s = ktime_divns(g->win_t, NSEC_PER_SEC);
-	ret = mt6359_gauge_load_ref(g, &car_zero);
-	if (ret) {
-		why = "no stored reference";
-	} else if ((s64)s.nter * FG_TICK_MS / 1000 < uptime_s + FG_RESET_MARGIN_S) {
+	if ((s64)s.nter * FG_TICK_MS / 1000 < uptime_s + FG_RESET_MARGIN_S) {
 		why = "counters were reset during this boot";
+	} else if (mt6359_gauge_load_ref(g)) {
+		why = "no stored reference";
 	} else {
-		g->car_zero = car_zero;
 		ref_cap = mt6359_gauge_cap(g, s.car);
-		if (ocv_cap >= 0 && abs(ref_cap - ocv_cap) > FG_REF_MAX_DIFF) {
-			dev_info(g->dev, "stored reference gives %d %%, OCV %d %%\n",
+		if (ref_cap < -FG_REF_MAX_DIFF || ref_cap > 10000 + FG_REF_MAX_DIFF ||
+		    (ocv_cap >= 0 && abs(ref_cap - ocv_cap) > FG_REF_MAX_DIFF)) {
+			dev_info(g->dev, "stored reference gives %lld %%, OCV %d %%\n",
 				 ref_cap / 100, ocv_cap / 100);
 			why = "stored reference implausible";
 		} else {
-			dev_info(g->dev, "capacity %d.%02d %% from the stored reference (counters running for %u s)\n",
+			dev_info(g->dev, "capacity %lld.%02lld %% from the stored reference (counters running for %u s)\n",
 				 ref_cap / 100, abs(ref_cap % 100),
 				 s.nter * FG_TICK_MS / 1000);
 			return 0;
@@ -368,7 +468,7 @@ static int mt6359_gauge_get_status(struct mt6359_gauge *g)
 {
 	union power_supply_propval val;
 
-	if (!power_supply_am_i_supplied(g->psy))
+	if (power_supply_am_i_supplied(g->psy) <= 0)
 		return POWER_SUPPLY_STATUS_DISCHARGING;
 	if (power_supply_get_property_from_supplier(g->psy, POWER_SUPPLY_PROP_STATUS,
 						    &val))
@@ -384,7 +484,7 @@ static int mt6359_gauge_get_status(struct mt6359_gauge *g)
 }
 
 /* capacity in % as reported to user space; lock held */
-static int mt6359_gauge_ui_cap(struct mt6359_gauge *g, s64 car)
+static int mt6359_gauge_ui_cap(struct mt6359_gauge *g, s32 car)
 {
 	int cap = DIV_ROUND_CLOSEST(mt6359_gauge_cap_clamped(g, car), 100);
 
@@ -394,30 +494,74 @@ static int mt6359_gauge_ui_cap(struct mt6359_gauge *g, s64 car)
 	return cap;
 }
 
-/* low battery: follow the voltage when it shows clearly less; lock held */
+static bool mt6359_gauge_learning_temp(int temp)
+{
+	return temp >= FG_LEARN_MIN_TEMP && temp <= FG_LEARN_MAX_TEMP;
+}
+
+static bool mt6359_gauge_learn(struct mt6359_gauge *g, s32 car, int cap)
+{
+	int design = g->info->charge_full_design_uah;
+	s32 discharged = mt6359_gauge_car_delta(g->learn_full_car, car);
+	s64 charge, scale;
+
+	g->learn_active = false;
+	if (discharged <= 0)
+		return false;
+	charge = mt6359_gauge_uah(g, discharged);
+	scale = div64_s64(charge * 10000000, (s64)design * (10000 - cap));
+	if (scale < FG_STATE_SCALE_MIN || scale > FG_STATE_SCALE_MAX)
+		return false;
+
+	/* Use one quarter of the measured change per qualified cycle. */
+	scale = DIV_ROUND_CLOSEST(g->full_scale * 3 + (int)scale,
+				  4 * FG_STATE_SCALE_STEP) * FG_STATE_SCALE_STEP;
+	if (scale == g->full_scale)
+		return false;
+	mt6359_gauge_set_full(g, scale);
+	dev_info(g->dev, "learned full charge %d uAh\n", g->full_uah);
+	return true;
+}
+
+/* Low battery: correct the reference and learn from a qualified discharge. */
 static void mt6359_gauge_check_low(struct mt6359_gauge *g,
 				   const struct mt6359_gauge_sample *s)
 {
 	int cap = mt6359_gauge_cap_clamped(g, s->car);
-	int vcap;
+	int vcap, temp;
+	bool correct, learn;
 
-	/* also "not charging" with the input switched off or too weak */
 	if (g->status == POWER_SUPPLY_STATUS_CHARGING ||
-	    g->status == POWER_SUPPLY_STATUS_FULL || s->cic2 >= 0) {
-		g->low_count = 0;
+	    g->status == POWER_SUPPLY_STATUS_FULL || s->cic2 >= 0)
+		goto clear;
+	vcap = mt6359_gauge_ocv_cap(g, s, false, &temp);
+	if (vcap < 0 || vcap >= FG_LOW_CAP)
+		goto clear;
+	correct = cap - vcap > FG_LOW_DIFF;
+	learn = g->learn_active && g->status == POWER_SUPPLY_STATUS_DISCHARGING &&
+		mt6359_gauge_learning_temp(temp) &&
+		-mt6359_gauge_ua(g, s->cic2) <= g->info->charge_full_design_uah / 10;
+	if (!correct && !learn)
+		goto clear;
+	if (!g->low_pending || (learn && !g->low_learn && !correct)) {
+		g->low_pending = true;
+		g->low_learn = learn;
+		g->low_nter = s->nter;
 		return;
 	}
-	vcap = mt6359_gauge_ocv_cap(g, s, false);
-	if (vcap < 0 || vcap >= FG_LOW_CAP || cap - vcap <= FG_LOW_DIFF) {
-		g->low_count = 0;
+	if (((s->nter - g->low_nter) & FG_NTER_MASK) < FG_POLL_MS / FG_TICK_MS)
 		return;
-	}
-	if (++g->low_count < 2)
-		return;
-	dev_info(g->dev, "battery voltage shows %d %%, counter %d %%: following the voltage\n",
-		 vcap / 100, cap / 100);
-	mt6359_gauge_anchor(g, s->car, vcap);
-	g->low_count = 0;
+	if (correct)
+		dev_info(g->dev, "battery voltage shows %d %%, counter %d %%: following the voltage\n",
+			 vcap / 100, cap / 100);
+	if (learn && g->low_learn)
+		learn = mt6359_gauge_learn(g, s->car, vcap);
+	else
+		learn = false;
+	if (correct || learn)
+		mt6359_gauge_anchor(g, s->car, vcap);
+clear:
+	g->low_pending = false;
 }
 
 /*
@@ -430,10 +574,17 @@ static void mt6359_gauge_check_low(struct mt6359_gauge *g,
 static void mt6359_gauge_check_full(struct mt6359_gauge *g,
 				    const struct mt6359_gauge_sample *s)
 {
-	int vcap = mt6359_gauge_ocv_cap(g, s, false);
+	int temp;
+	int vcap = mt6359_gauge_ocv_cap(g, s, false, &temp);
 
+	if (vcap < 0)
+		return;
+	g->full_checked = true;
+	g->learn_active = false;
 	if (vcap >= FG_FULL_CAP) {
 		mt6359_gauge_anchor(g, s->car, 10000);
+		g->learn_active = mt6359_gauge_learning_temp(temp);
+		g->learn_full_car = s->car;
 		dev_info(g->dev, "charger reports full: capacity 100 %%\n");
 	} else {
 		dev_info(g->dev, "charger reports full, but the voltage shows %d %%: capacity stays %d %%\n",
@@ -446,35 +597,47 @@ static void mt6359_gauge_work(struct work_struct *work)
 	struct mt6359_gauge *g = container_of(to_delayed_work(work),
 					      struct mt6359_gauge, work);
 	struct mt6359_gauge_sample s;
-	bool changed = false, full = false;
-	int status, cap;
+	bool changed = false;
+	int status, cap, full_uah;
 	ktime_t t;
 	s64 ms;
 
 	status = mt6359_gauge_get_status(g);
 
 	mutex_lock(&g->lock);
-	if (status != g->status) {
-		full = status == POWER_SUPPLY_STATUS_FULL;
-		g->status = status;
+	if (status != READ_ONCE(g->status)) {
+		WRITE_ONCE(g->status, status);
+		g->full_checked = false;
 		changed = true;
 	}
+	if (status == POWER_SUPPLY_STATUS_CHARGING)
+		g->learn_active = false;
 	if (g->fg_on && !mt6359_gauge_latch(g, &s, NULL)) {
-		if (full)
-			mt6359_gauge_check_full(g, &s);
-		mt6359_gauge_check_low(g, &s);
-
 		t = ktime_get_boottime();
 		ms = ktime_ms_delta(t, g->win_t);
 		if (ms >= 1000) {
-			g->avg_ua = div64_s64(mt6359_gauge_uah(g, s.car - g->win_car) *
-					      3600 * 1000, ms);
+			if (mt6359_gauge_counter_running(s.nter, g->win_nter, ms)) {
+				s32 delta = mt6359_gauge_car_delta(s.car, g->win_car);
+
+				g->avg_ua = div64_s64(mt6359_gauge_uah(g, delta) * 3600 * 1000,
+						      ms);
+			} else {
+				g->avg_ua = mt6359_gauge_ua(g, s.cic2);
+				g->learn_active = false;
+				g->low_pending = false;
+			}
 			g->win_car = s.car;
+			g->win_nter = s.nter;
 			g->win_t = t;
 		}
 
+		full_uah = g->full_uah;
+		if (status == POWER_SUPPLY_STATUS_FULL && !g->full_checked)
+			mt6359_gauge_check_full(g, &s);
+		mt6359_gauge_check_low(g, &s);
+
 		cap = mt6359_gauge_ui_cap(g, s.car);
-		if (cap != g->last_cap) {
+		if (cap != g->last_cap || full_uah != g->full_uah) {
 			g->last_cap = cap;
 			changed = true;
 		}
@@ -491,7 +654,16 @@ static void mt6359_gauge_external_power_changed(struct power_supply *psy)
 {
 	struct mt6359_gauge *g = power_supply_get_drvdata(psy);
 
-	mod_delayed_work(system_freezable_power_efficient_wq, &g->work, 0);
+	/* The supply can notify us before probe has initialized the gauge. */
+	if (smp_load_acquire(&g->ready))
+		mod_delayed_work(system_freezable_power_efficient_wq, &g->work, 0);
+}
+
+static void mt6359_gauge_disable_work(void *data)
+{
+	struct mt6359_gauge *g = data;
+
+	disable_delayed_work_sync(&g->work);
 }
 
 static const enum power_supply_property mt6359_gauge_props[] = {
@@ -503,14 +675,28 @@ static const enum power_supply_property mt6359_gauge_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,
+	POWER_SUPPLY_PROP_POWER_NOW,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CHARGE_NOW,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
+	POWER_SUPPLY_PROP_ENERGY_FULL,
+	POWER_SUPPLY_PROP_ENERGY_NOW,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 };
+
+/* Estimate energy using the mean voltage of the rated discharge curve. */
+static int mt6359_gauge_energy(struct mt6359_gauge *g, int cap)
+{
+	if (g->info->energy_full_design_uwh <= 0)
+		return -ENODATA;
+
+	return div64_s64((s64)g->info->energy_full_design_uwh * g->full_scale * cap,
+			 1000 * 10000);
+}
 
 static int mt6359_gauge_get_property(struct power_supply *psy,
 				     enum power_supply_property psp,
@@ -518,11 +704,15 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 {
 	struct mt6359_gauge *g = power_supply_get_drvdata(psy);
 	struct mt6359_gauge_sample s;
-	int ret = 0;
+	int ret = 0, uv;
+
+	/* User space can read properties as soon as the supply is registered. */
+	if (!smp_load_acquire(&g->ready))
+		return -EAGAIN;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		val->intval = g->status;
+		val->intval = READ_ONCE(g->status);
 		return 0;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
@@ -531,23 +721,33 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		return mt6359_gauge_voltage(g, &val->intval);
 	case POWER_SUPPLY_PROP_TEMP:
 		return mt6359_gauge_temp(g, &val->intval);
-	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		val->intval = g->info->charge_full_design_uah;
-		return 0;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		return power_supply_battery_info_get_prop(g->info, psp, val);
 	default:
 		break;
 	}
 
-	if (!g->fg_on)
-		return -ENODATA;
-
 	mutex_lock(&g->lock);
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = g->full_uah;
+		goto out;
+	case POWER_SUPPLY_PROP_ENERGY_FULL:
+		val->intval = mt6359_gauge_energy(g, 10000);
+		ret = min(val->intval, 0);
+		goto out;
+	default:
+		break;
+	}
+	if (!g->fg_on) {
+		ret = -ENODATA;
+		goto out;
+	}
 	if (psp == POWER_SUPPLY_PROP_CURRENT_AVG) {
 		val->intval = g->avg_ua;
 		goto out;
@@ -559,13 +759,22 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		val->intval = mt6359_gauge_ua(g, s.cic2);
 		break;
+	case POWER_SUPPLY_PROP_POWER_NOW:
+		ret = mt6359_gauge_voltage(g, &uv);
+		if (!ret)
+			val->intval = div_s64((s64)uv * mt6359_gauge_ua(g, s.cic2), 1000000);
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 		/* the hardware counter, continuous across reboots and sleep */
 		val->intval = mt6359_gauge_uah(g, s.car);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		val->intval = div_s64((s64)mt6359_gauge_cap_clamped(g, s.car) *
-				      g->info->charge_full_design_uah, 10000);
+				      g->full_uah, 10000);
+		break;
+	case POWER_SUPPLY_PROP_ENERGY_NOW:
+		val->intval = mt6359_gauge_energy(g, mt6359_gauge_cap_clamped(g, s.car));
+		ret = min(val->intval, 0);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		val->intval = mt6359_gauge_ui_cap(g, s.car);
@@ -592,18 +801,21 @@ static int mt6359_gauge_raw_show(struct seq_file *sf, void *data)
 	struct mt6359_gauge *g = dev_get_drvdata(sf->private);
 	struct mt6359_gauge_sample s;
 	unsigned int con0;
-	int offset, ret;
+	int offset, ret, full_uah;
+	s32 car_zero;
 
 	mutex_lock(&g->lock);
 	ret = regmap_read(g->regmap, MT6359_FGADC_CON0, &con0);
 	if (!ret)
 		ret = mt6359_gauge_latch(g, &s, &offset);
+	car_zero = g->car_zero;
+	full_uah = g->full_uah;
 	mutex_unlock(&g->lock);
 	if (ret)
 		return ret;
-	seq_printf(sf, "time %lld con0 0x%04x car %d nter %u cur %d cic2 %d offset %d car_zero %lld\n",
+	seq_printf(sf, "time %lld con0 0x%04x car %d nter %u cur %d cic2 %d offset %d car_zero %d full_uah %d\n",
 		   ktime_to_ms(ktime_get_boottime()), con0, s.car, s.nter, s.cur,
-		   s.cic2, offset, g->car_zero);
+		   s.cic2, offset, car_zero, full_uah);
 	return 0;
 }
 
@@ -659,9 +871,7 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 		dev_warn(dev, "gauge not enabled by the bootloader (FGADC_CON0 0x%04x): no current, charge or capacity\n",
 			 con0);
 
-	ret = devm_delayed_work_autocancel(dev, &g->work, mt6359_gauge_work);
-	if (ret)
-		return ret;
+	INIT_DELAYED_WORK(&g->work, mt6359_gauge_work);
 
 	cfg.drv_data = g;
 	cfg.fwnode = dev_fwnode(dev);
@@ -669,17 +879,17 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 	if (IS_ERR(g->psy))
 		return dev_err_probe(dev, PTR_ERR(g->psy), "cannot register the power supply\n");
 
-	ret = power_supply_get_battery_info(g->psy, &g->info);
+	ret = devm_add_action_or_reset(dev, mt6359_gauge_disable_work, g);
 	if (ret)
-		return dev_err_probe(dev, ret, "no monitored battery\n");
-	if (!power_supply_battery_info_has_prop(g->info,
-						POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN) ||
+		return ret;
+	g->info = g->psy->battery_info;
+	if (!g->info || g->info->charge_full_design_uah <= 0 ||
 	    !g->info->ocv_table_size[0])
 		return dev_err_probe(dev, -EINVAL,
 				     "battery needs a design capacity and an OCV table\n");
-	if (g->info->factory_internal_resistance_uohm < 0)
-		g->info->factory_internal_resistance_uohm = 0;
-	g->full_lsb = mt6359_gauge_uah_to_lsb(g, g->info->charge_full_design_uah);
+	mt6359_gauge_set_full(g, FG_STATE_SCALE_DESIGN);
+	if (g->full_lsb < (1 << FG_STATE_REF_SHIFT) || g->full_lsb > S32_MAX / 2)
+		return dev_err_probe(dev, -EINVAL, "design charge out of counter range\n");
 
 	if (g->fg_on) {
 		mutex_lock(&g->lock);
@@ -697,6 +907,9 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 			return ret;
 	}
 
+	/* Publish the initialized gauge to sysfs and the supply notifier. */
+	smp_store_release(&g->ready, true);
+	power_supply_changed(g->psy);
 	queue_delayed_work(system_freezable_power_efficient_wq, &g->work, 0);
 	dev_info(dev, "sense resistor %u uOhm, design %d uAh\n", g->shunt_uohm,
 		 g->info->charge_full_design_uah);
@@ -715,6 +928,7 @@ static int mt6359_gauge_suspend_noirq(struct device *dev)
 	g->sleep_valid = !mt6359_gauge_latch(g, &s, NULL);
 	if (g->sleep_valid) {
 		g->sleep_car = s.car;
+		g->sleep_nter = s.nter;
 		g->sleep_t = ktime_get_boottime();
 	}
 	mutex_unlock(&g->lock);
@@ -733,8 +947,8 @@ static int mt6359_gauge_resume_noirq(struct device *dev)
 	g->sleep_valid = false;
 	if (!mt6359_gauge_latch(g, &s, NULL)) {
 		ms = ktime_ms_delta(ktime_get_boottime(), g->sleep_t);
-		uah = mt6359_gauge_uah(g, (s64)s.car - g->sleep_car);
-		if (ms > 0)
+		uah = mt6359_gauge_uah(g, mt6359_gauge_car_delta(s.car, g->sleep_car));
+		if (ms > 0 && mt6359_gauge_counter_running(s.nter, g->sleep_nter, ms))
 			dev_info(dev, "asleep %lld ms, %lld uAh, average %lld uA\n",
 				 ms, uah, div64_s64(uah * 3600 * 1000, ms));
 	}
