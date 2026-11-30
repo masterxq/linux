@@ -40,6 +40,8 @@
  *   0 scp-sys-md1-main  MTCMOS MD1     -> lisbon_md_mtcmos_on/off()
  *   1 infra-dpmaif-clk  DPMAIF         -> lisbon_dpmaif_clk()
  *   2..8 infra-ccif*                   -> lisbon_clk_enable/disable()
+ * lisbon adds the infracfg AES gate ("aes") to the clocks switched with the
+ * MD power (lisbon_clk_enable/disable()).
  */
 
 unsigned int devapc_check_flag;

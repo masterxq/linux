@@ -9,7 +9,9 @@
  *
  * Resources (DT node "mediatek,mt6785-ccci"):
  *   reg ap-ccif, md-ccif, md-ccif4, sec-ao, md-boot
- *   clocks ccif-ap ... ccif4-md (vendor clock-names infra-ccif*)
+ *   clocks ccif-ap ... ccif4-md (vendor clock-names infra-ccif*), aes (the
+ *   infracfg AES engine gate: the modem does not finish its boot handshake
+ *   while it is gated)
  *   resets ccif0 (INFRA_RST3 bit 8)
  *   optional, data path (DPMAIF): reg dpmaif-ao-ul ... dpmaif-sram,
  *   interrupt dpmaif, clock dpmaif, resets dpmaif-ao, dpmaif-pd
@@ -132,6 +134,7 @@ static const char * const lisbon_clk_names[LISBON_CLK_NUM] = {
 	[LISBON_CLK_CCIF2_AP] = "ccif2-ap",
 	[LISBON_CLK_CCIF2_MD] = "ccif2-md",
 	[LISBON_CLK_CCIF4_MD] = "ccif4-md",
+	[LISBON_CLK_AES] = "aes",
 };
 
 struct lisbon_plat {

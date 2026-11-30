@@ -17,7 +17,10 @@
 struct platform_device;
 struct device_node;
 
-/* clock indices in the order of the vendor clk_table (md_sys1_platform.c) */
+/*
+ * Clocks switched with the MD power: the CCIF gates in the order of the vendor
+ * clk_table (md_sys1_platform.c), then the AES engine gate.
+ */
 enum lisbon_md_clk {
 	LISBON_CLK_CCIF_AP,
 	LISBON_CLK_CCIF_MD,
@@ -26,6 +29,7 @@ enum lisbon_md_clk {
 	LISBON_CLK_CCIF2_AP,
 	LISBON_CLK_CCIF2_MD,
 	LISBON_CLK_CCIF4_MD,
+	LISBON_CLK_AES,
 	LISBON_CLK_NUM
 };
 
