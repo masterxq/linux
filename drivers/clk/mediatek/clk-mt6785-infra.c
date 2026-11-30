@@ -42,6 +42,10 @@ static const struct mtk_gate_regs infra3_cg_regs = {
 	GATE_MTK(_id, _name, _parent, &infra1_cg_regs, _shift, \
 		 &mtk_clk_gate_ops_setclr)
 
+#define GATE_INFRA1_FLAGS(_id, _name, _parent, _shift, _flag)        \
+	GATE_MTK_FLAGS(_id, _name, _parent, &infra1_cg_regs, _shift, \
+		       &mtk_clk_gate_ops_setclr, _flag)
+
 #define GATE_INFRA2(_id, _name, _parent, _shift)               \
 	GATE_MTK(_id, _name, _parent, &infra2_cg_regs, _shift, \
 		 &mtk_clk_gate_ops_setclr)
@@ -91,7 +95,13 @@ static const struct mtk_gate infra_clks[] = {
 	GATE_INFRA1(CLK_INFRA_MSDC0, "infra_msdc0", "top_msdc50_0_hclk", 2),
 	GATE_INFRA1(CLK_INFRA_MSDC1, "infra_msdc1", "top_axi", 4),
 	GATE_INFRA1(CLK_INFRA_MSDC0_SRC, "infra_msdc0_src", "top_msdc50_0", 6),
-	GATE_INFRA1(CLK_INFRA_DVFSRC, "infra_dvfsrc", "clk26m", 7),
+	/*
+	 * The DVFSRC arbitrates vcore and DRAM requests of the modem and other
+	 * masters without Linux involvement; with its clock gated the system
+	 * stalls when the modem starts.
+	 */
+	GATE_INFRA1_FLAGS(CLK_INFRA_DVFSRC, "infra_dvfsrc", "clk26m", 7,
+			  CLK_IS_CRITICAL),
 	GATE_INFRA1(CLK_INFRA_GCPU, "infra_gcpu", "top_axi", 8),
 	GATE_INFRA1(CLK_INFRA_TRNG, "infra_trng", "top_axi", 9),
 	GATE_INFRA1(CLK_INFRA_AUXADC, "infra_auxadc", "clk26m", 10),
