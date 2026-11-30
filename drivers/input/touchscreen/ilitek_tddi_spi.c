@@ -39,6 +39,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
@@ -129,6 +130,7 @@ struct ili_tddi {
 	struct delayed_work follow_work;	/* panel not registered yet */
 	struct work_struct resume_work;		/* firmware download after a panel power cycle */
 	unsigned int follow_tries;
+	struct task_struct *attaching;		/* runs drm_panel_add_follower() */
 	bool following;
 	bool panel_off;				/* the panel was unprepared since the last run */
 
@@ -785,6 +787,16 @@ static void ili_recover_work(struct work_struct *work)
 #define ILI_FOLLOW_RETRY_MS	1000
 #define ILI_FOLLOW_TRIES	300
 
+static void ili_panel_stop(struct ili_tddi *ts)
+{
+	WRITE_ONCE(ts->running, false);
+	cancel_work_sync(&ts->recover_work);
+	disable_irq(ts->spi->irq);
+	ili_release_all(ts);
+	ts->ack_errors = 0;
+	ts->panel_off = true;
+}
+
 static int ili_panel_unpreparing(struct drm_panel_follower *follower)
 {
 	struct ili_tddi *ts = container_of(follower, struct ili_tddi, follower);
@@ -794,13 +806,25 @@ static int ili_panel_unpreparing(struct drm_panel_follower *follower)
 	if (ts->panel_off)
 		return 0;
 	/* the panel is about to lose bias and get reset: stop before the chip vanishes */
-	WRITE_ONCE(ts->running, false);
-	cancel_work_sync(&ts->recover_work);
-	disable_irq(ts->spi->irq);
-	ili_release_all(ts);
-	ts->ack_errors = 0;
-	ts->panel_off = true;
+	ili_panel_stop(ts);
 	dev_dbg(&ts->spi->dev, "panel off, touch stopped\n");
+	return 0;
+}
+
+/*
+ * A prepare that is not the replay of drm_panel_add_follower() and that has
+ * no unprepare before it: the panel was switched off while the follower was
+ * not registered yet, so the touch part was reset with it. Stop here, the
+ * enable that follows downloads the firmware again.
+ */
+static int ili_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct ili_tddi *ts = container_of(follower, struct ili_tddi, follower);
+
+	if (READ_ONCE(ts->attaching) == current || ts->panel_off)
+		return 0;
+	ili_panel_stop(ts);
+	dev_info(&ts->spi->dev, "panel powered up without a power-off seen, firmware follows\n");
 	return 0;
 }
 
@@ -815,6 +839,7 @@ static int ili_panel_enabled(struct drm_panel_follower *follower)
 }
 
 static const struct drm_panel_follower_funcs ili_follower_funcs = {
+	.panel_prepared = ili_panel_prepared,
 	.panel_unpreparing = ili_panel_unpreparing,
 	.panel_enabled = ili_panel_enabled,
 };
@@ -841,7 +866,9 @@ static void ili_follow_work(struct work_struct *work)
 	struct ili_tddi *ts = container_of(to_delayed_work(work), struct ili_tddi, follow_work);
 	int ret;
 
+	WRITE_ONCE(ts->attaching, current);
 	ret = drm_panel_add_follower(&ts->spi->dev, &ts->follower);
+	WRITE_ONCE(ts->attaching, NULL);
 	if (!ret) {
 		ts->following = true;
 		dev_info(&ts->spi->dev, "following the panel\n");
