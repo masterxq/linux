@@ -14,6 +14,16 @@ description: |
   according to its regulator type, buck_<name> and ldo_<name>.
   MT6359 regulators node should be sub node of the MT6397 MFD node.
 
+  Regulator modes (regulator-initial-mode, regulator-allowed-modes and
+  regulator-mode in regulator-state-mem):
+    0 - normal mode
+    1 - forced PWM (FCCM) mode, bucks only
+    2 - low-power mode
+  The suspend-to-RAM mode is applied by the PMIC itself: with mode 2 the
+  regulator enters its low-power mode while the SoC drops its sleep request
+  signal SRCLKEN0 and returns to normal mode when the SoC wakes up; mode 0
+  keeps it in normal mode.
+
 patternProperties:
   "^buck_v(s1|gpu11|modem|pu|core|s2|pa|proc2|proc1|core_sshub)$":
     type: object
