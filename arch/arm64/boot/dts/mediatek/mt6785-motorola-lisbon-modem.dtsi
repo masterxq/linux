@@ -7,7 +7,8 @@
  *  - MD_CCIF4 0x1024d000 (acknowledged when the CCIF4 MD gate goes off)
  *  - BROM pass flags security_ao + 0x824..0x830, boot slave enable 0x20000024 (MD side, written
  *    once after MD1 power on)
- *  - gates infra-ccif* and infra-dpmaif-clk
+ *  - gates infra-ccif* and infra-dpmaif-clk; the infracfg AES gate must be on while MD1 runs,
+ *    otherwise the modem does not complete its boot handshake
  *  - DPMAIF: AO_UL 0x10014000, AO_DL 0x10014400, PD_UL 0x1022d000, PD_DL 0x1022d100 (with RDMA
  *    +0x100, WDMA +0x200), PD_MISC 0x1022d400, PD_MD_MISC 0x1022c000, SRAM 0x1022e000, IRQ SPI 199
  *    level high. The sizes are those the register map uses. Resets: INFRA_RST 0x140 bit 6 (AO),
@@ -54,9 +55,10 @@
 			 <&infracfg CLK_INFRA_CCIF2_AP>,
 			 <&infracfg CLK_INFRA_CCIF2_MD>,
 			 <&infracfg CLK_INFRA_CCIF4_MD>,
+			 <&infracfg CLK_INFRA_AES>,
 			 <&infracfg CLK_INFRA_DPMAIF>;
 		clock-names = "ccif-ap", "ccif-md", "ccif1-ap", "ccif1-md",
-			      "ccif2-ap", "ccif2-md", "ccif4-md", "dpmaif";
+			      "ccif2-ap", "ccif2-md", "ccif4-md", "aes", "dpmaif";
 		resets = <&infracfg MT6785_INFRA_CCIF0_RST>,
 			 <&infracfg MT6785_INFRA_DPMAIF_AO_RST>,
 			 <&infracfg MT6785_INFRA_DPMAIF_PD_RST>;
