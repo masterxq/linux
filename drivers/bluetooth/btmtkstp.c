@@ -34,6 +34,10 @@ static int bdaddr_mode = 1;
 module_param(bdaddr_mode, int, 0644);
 MODULE_PARM_DESC(bdaddr_mode, "controller without an address: 1 = set a stable locally administered one (default), 0 = stay unconfigured (btmgmt public-addr); 2 = always set the locally administered one");
 
+static bool sleep_mode = true;
+module_param(sleep_mode, bool, 0644);
+MODULE_PARM_DESC(sleep_mode, "let the controller sleep while idle (vendor command 0xfc7a at setup, default on)");
+
 /* diagnosis: further HCI_QUIRK_* numbers to set at probe, without rebuilding the driver */
 static int quirks[8];
 static int nquirks;
@@ -296,6 +300,24 @@ static bool btmtkstp_laa(bdaddr_t *ba)
 	return true;
 }
 
+/*
+ * Vendor command 0xfc7a: sleep settings of the controller. Without it the controller stays
+ * awake while idle and keeps the clock request of the consys up even when the consys itself
+ * sleeps, so the SoC never switches the 26 MHz clock off. The first parameter byte selects the
+ * sleep mode.
+ */
+static int btmtkstp_set_sleep(struct hci_dev *hdev)
+{
+	static const u8 param[] = { 0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	struct sk_buff *skb;
+
+	skb = __hci_cmd_sync(hdev, 0xfc7a, sizeof(param), param, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+	kfree_skb(skb);
+	return 0;
+}
+
 static int btmtkstp_setup(struct hci_dev *hdev)
 {
 	static const bdaddr_t bdaddr_ones = {{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }};
@@ -312,6 +334,14 @@ static int btmtkstp_setup(struct hci_dev *hdev)
 		return PTR_ERR(skb);
 	}
 	kfree_skb(skb);
+
+	if (sleep_mode) {
+		int ret = btmtkstp_set_sleep(hdev);
+
+		/* the controller works without, it only draws more */
+		if (ret)
+			bt_dev_warn(hdev, "sleep settings failed: %d", ret);
+	}
 
 	skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL, HCI_INIT_TIMEOUT);
 	if (IS_ERR(skb)) {
