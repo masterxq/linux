@@ -27,8 +27,11 @@
  * 5 mOhm / R_FG_VALUE and by the board CAR_TUNE_VALUE; here both are one
  * effective "shunt-resistor-micro-ohms" from the device tree.
  *
- * The current reported is FG_CIC2, the mean current of the last tick that was
- * added to CAR, so current and charge agree by construction. FG_CURRENT_OUT
+ * The current reported is FG_CIC2, the mean current of the last completed
+ * tick. CAR lags by one tick: FG_CIC2 is added to CAR at the next tick, so a
+ * latched CAR holds the charge up to the start of the last completed tick,
+ * 0.5..1 s before the latch, and CAR + FG_CIC2 the charge up to the last tick.
+ * Current and charge agree by construction. FG_CURRENT_OUT
  * (the vendor's current) is a much shorter sample: on battery it includes the
  * CPU burst of the very read that latches it and reads 80..90 mA more
  * discharge than the counter.
@@ -54,6 +57,15 @@
  *
  * Across system suspend the driver logs the charge drawn between its noirq
  * suspend and noirq resume, i.e. the average battery current while asleep.
+ * CAR + FG_CIC2 gives the exact charge between the last ticks before both
+ * latches. The part of the tick before the suspend latch (awake) is taken
+ * out and the part of the tick before the resume latch (asleep) is added,
+ * each at the mean current of the preceding tick; the position of the
+ * suspend latch within its tick follows from the tick count and the time
+ * asleep. Without this, the 0.5..1 s of awake current still in the pipeline
+ * at the suspend latch would be booked as sleep current. The mean current of
+ * the last tick before the resume latch is logged as well: it lies entirely
+ * in the sleep and carries no estimate.
  * The debugfs file mt6359-gauge/raw shows one latched set of raw registers.
  */
 #include <linux/bitfield.h>
@@ -63,6 +75,7 @@
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mfd/mt6397/core.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
@@ -130,7 +143,7 @@
 
 struct mt6359_gauge_sample {
 	s16 cur;		/* FG_CURRENT_OUT, short term sample */
-	s16 cic2;		/* FG_CIC2, mean of the last tick, added to CAR */
+	s16 cic2;		/* FG_CIC2, mean of the last tick, added to CAR next */
 	s32 car;
 	u32 nter;
 };
@@ -164,6 +177,7 @@ struct mt6359_gauge {
 	ktime_t win_t;
 	int avg_ua;			/* mean current between the last two polls */
 	s32 sleep_car;
+	s16 sleep_cic2;
 	u32 sleep_nter;
 	ktime_t sleep_t;
 	bool sleep_valid;
@@ -928,11 +942,36 @@ static int mt6359_gauge_suspend_noirq(struct device *dev)
 	g->sleep_valid = !mt6359_gauge_latch(g, &s, NULL);
 	if (g->sleep_valid) {
 		g->sleep_car = s.car;
+		g->sleep_cic2 = s.cic2;
 		g->sleep_nter = s.nter;
 		g->sleep_t = ktime_get_boottime();
 	}
 	mutex_unlock(&g->lock);
 	return 0;
+}
+
+/*
+ * Charge in CAR LSB between the suspend latch (car_s, cic2_s, nter_s) and the
+ * resume latch s, ms apart. The ticks before the latches start at T_s and T_r;
+ * CAR + FG_CIC2 covers [T_s, T_r) exactly. The latches lie x and x + d after
+ * them, with d = ms - ticks * 0.5 s known and both offsets within one tick;
+ * x is taken from the middle of the range that allows.
+ */
+static s64 mt6359_gauge_sleep_lsb(struct mt6359_gauge *g,
+				  const struct mt6359_gauge_sample *s, s64 ms)
+{
+	u32 ticks = (s->nter - g->sleep_nter) & FG_NTER_MASK;
+	s64 d = ms - (s64)ticks * FG_TICK_MS;
+	s64 lo = max_t(s64, 0, -d), hi = min_t(s64, FG_TICK_MS, FG_TICK_MS - d);
+	s64 x = lo < hi ? (lo + hi) / 2 : FG_TICK_MS / 2;
+	s64 lsb;
+
+	lsb = (s64)mt6359_gauge_car_delta(s->car, g->sleep_car) +
+	      s->cic2 - g->sleep_cic2;
+	lsb -= div_s64((s64)g->sleep_cic2 * x, FG_TICK_MS);
+	lsb += div_s64((s64)s->cic2 * clamp_t(s64, x + d, 0, FG_TICK_MS),
+		       FG_TICK_MS);
+	return lsb;
 }
 
 static int mt6359_gauge_resume_noirq(struct device *dev)
@@ -947,10 +986,11 @@ static int mt6359_gauge_resume_noirq(struct device *dev)
 	g->sleep_valid = false;
 	if (!mt6359_gauge_latch(g, &s, NULL)) {
 		ms = ktime_ms_delta(ktime_get_boottime(), g->sleep_t);
-		uah = mt6359_gauge_uah(g, mt6359_gauge_car_delta(s.car, g->sleep_car));
+		uah = mt6359_gauge_uah(g, mt6359_gauge_sleep_lsb(g, &s, ms));
 		if (ms > 0 && mt6359_gauge_counter_running(s.nter, g->sleep_nter, ms))
-			dev_info(dev, "asleep %lld ms, %lld uAh, average %lld uA\n",
-				 ms, uah, div64_s64(uah * 3600 * 1000, ms));
+			dev_info(dev, "asleep %lld ms, %lld uAh, average %lld uA, last tick %d uA\n",
+				 ms, uah, div64_s64(uah * 3600 * 1000, ms),
+				 mt6359_gauge_ua(g, s.cic2));
 	}
 	mutex_unlock(&g->lock);
 	return 0;
