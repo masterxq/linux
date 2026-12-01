@@ -161,6 +161,17 @@ config COMMON_CLK_MT6735_VENCSYS
 	  This enables a driver for clocks provided by vencsys
 	  on the MediaTek MT6735 SoC.
 
+config COMMON_CLK_MT6359
+	tristate "Clock buffers of the MediaTek MT6359 PMIC"
+	depends on MFD_MT6397 || COMPILE_TEST
+	depends on OF
+	help
+	  The DCXO of the MT6359 PMIC drives its 26 MHz crystal clock to
+	  buffered outputs (XO_EXTBUF) that feed other chips of a board.
+	  This driver registers them as clocks and switches the outputs
+	  that the boot firmware left under software control, so that a
+	  consumer can stop its reference clock while it is off.
+
 config COMMON_CLK_MT6765
        bool "Clock driver for MediaTek MT6765"
        depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
