@@ -36,6 +36,8 @@ enum lisbon_md_clk {
 int lisbon_plat_probe(struct platform_device *pdev);
 struct device *lisbon_plat_dev(void);
 void lisbon_ccmni_note_pdn(int net_if);
+/* report a system wake-up by the data path on a network interface */
+void lisbon_ccmni_report_wakeup(void);
 
 /* register windows of the modem node (reg-names) */
 void __iomem *lisbon_plat_ap_ccif(void);
@@ -63,6 +65,7 @@ struct lisbon_dpmaif_res {
 
 bool lisbon_dpmaif_present(void);
 int lisbon_dpmaif_res(struct lisbon_dpmaif_res *res);
+int lisbon_dpmaif_irq(void);
 int lisbon_dpmaif_clk(bool on);
 void lisbon_dpmaif_hw_reset(void);
 /* ccci_hif_dpmaif.c: software state of the queues (debugfs status) */
