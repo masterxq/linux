@@ -51,6 +51,7 @@
 #include <linux/cpumask.h>
 #include <linux/debugfs.h>
 #include <linux/init.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
@@ -128,6 +129,9 @@
 #define WAKE_DEVICE_EVENTS		(WAKE_KP | WAKE_CONN2AP | WAKE_EINT | WAKE_CONN_WDT | \
 					 WAKE_CCIF0 | WAKE_SCP | WAKE_CCIF1 | WAKE_MD2AP_PEER | \
 					 WAKE_MD1_WDT | WAKE_AP2AP_PEER)
+
+/* events that stand for exactly one edge-triggered interrupt */
+#define WAKE_EDGE_EVENTS		(WAKE_KP | WAKE_MD1_WDT)
 
 /* SPM registers */
 #define SPM_SRC_REQ			0x0b8
@@ -583,6 +587,36 @@ static int mt6785_spm_enter(suspend_state_t state)
 	return ret;
 }
 
+/*
+ * The GIC is powered down in this sleep and does not latch edges. The SPM wakes the system for an
+ * edge-triggered wake-up interrupt (modem watchdog, keypad), but the interrupt itself is lost:
+ * mark it pending at the GIC, like a level interrupt that is still asserted.
+ */
+static void mt6785_spm_wake(void)
+{
+	struct irq_desc *desc;
+	unsigned int irq;
+	int spi;
+
+	if (!last.valid)
+		return;
+
+	for_each_irq_desc(irq, desc) {
+		struct irq_data *d = irq_desc_get_irq_data(desc);
+
+		if (!irqd_is_wakeup_set(d) || !(irqd_get_trigger_type(d) & IRQ_TYPE_EDGE_BOTH))
+			continue;
+
+		spi = mt6785_spm_irq_spi(d);
+		if (spi < 0 ||
+		    !(mt6785_spm_spi_events(spi) & WAKE_EDGE_EVENTS & last.events & last.wake_src))
+			continue;
+
+		pr_info("wake-up by edge interrupt %u (SPI %d)\n", irq, spi);
+		irq_set_irqchip_state(irq, IRQCHIP_STATE_PENDING, true);
+	}
+}
+
 static void mt6785_spm_finish(void)
 {
 	u64 ms, off;
@@ -610,6 +644,7 @@ static const struct platform_suspend_ops mt6785_spm_suspend_ops = {
 	.begin = mt6785_spm_begin,
 	.prepare_late = mt6785_spm_prepare_late,
 	.enter = mt6785_spm_enter,
+	.wake = mt6785_spm_wake,
 	.finish = mt6785_spm_finish,
 };
 
