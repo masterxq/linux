@@ -41,6 +41,7 @@
 
 #include <mach/mtk_pbm.h>
 #include "ccci_config.h"
+#include "lisbon_plat.h"
 #include "ccci_core.h"
 #include "ccci_modem.h"
 #include "ccci_bm.h"
@@ -1546,6 +1547,9 @@ static int lisbon_md_pm_resume_noirq(struct device *device)
 		    (md_info && lisbon_md_irq_pending(md_info->ap_ccif_irq_id)) ||
 		    lisbon_md_irq_pending(md->md_wdt_irq_id))
 			pm_wakeup_dev_event(device, 0, false);
+		/* received data: reported on the network interface */
+		if (lisbon_md_irq_pending(lisbon_dpmaif_irq()))
+			lisbon_ccmni_report_wakeup();
 	}
 
 	return ccci_modem_pm_resume_noirq(device);
