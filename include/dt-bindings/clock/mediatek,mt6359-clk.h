@@ -1,0 +1,16 @@
+/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+/*
+ * 26 MHz clock buffers of the MediaTek MT6359 PMIC (DCXO outputs).
+ */
+
+#ifndef _DT_BINDINGS_CLK_MEDIATEK_MT6359_H
+#define _DT_BINDINGS_CLK_MEDIATEK_MT6359_H
+
+#define MT6359_CLK_XO_EXTBUF1	0
+#define MT6359_CLK_XO_EXTBUF2	1
+#define MT6359_CLK_XO_EXTBUF3	2
+#define MT6359_CLK_XO_EXTBUF4	3
+#define MT6359_CLK_XO_EXTBUF6	4
+#define MT6359_CLK_XO_EXTBUF7	5
+
+#endif /* _DT_BINDINGS_CLK_MEDIATEK_MT6359_H */
