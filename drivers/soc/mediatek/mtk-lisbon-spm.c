@@ -18,6 +18,13 @@
  * SPM_ARGS(PCM_WDT, 0, 0) disarms it again; the SPM reports the wake-up event, the sleep time
  * and the time with the 26 MHz clock off in its software reserved registers.
  *
+ * The PCM timer bounds every sleep, so that a sleep that does not end in a wake-up ends in a reset
+ * by the PCM watchdog (through the TOPRGU, see mtk_wdt). A wake-up by the PCM timer alone is not a
+ * system wake-up: the driver sends the SoC back to sleep without resuming the devices. The PCM
+ * timer also ends the sleep at the next alarm of the RTC that backs the alarm timers: with the
+ * 26 MHz clock off, the RTC alarm interrupt of the MT6359 reaches the SPM up to about 17 s late,
+ * while the PCM timer runs on the 32 kHz clock of the SPM.
+ *
  * The SSPM keeps INFRA, VRF18 and DRAM requested until it gets the SPM_SUSPEND command through its
  * mailbox; without it the SPM keeps the infra bus, VRF18 and the 26 MHz clock on. SPM_RESUME
  * after the wake-up gives it back its normal operation. Without the SSPM node its SRAM has to
@@ -38,6 +45,7 @@
 
 #define pr_fmt(fmt) "mt6785-spm: " fmt
 
+#include <linux/alarmtimer.h>
 #include <linux/arm-smccc.h>
 #include <linux/bits.h>
 #include <linux/cpumask.h>
@@ -55,10 +63,13 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/math64.h>
 #include <linux/psci.h>
 #include <linux/regmap.h>
+#include <linux/rtc.h>
 #include <linux/seq_file.h>
 #include <linux/suspend.h>
+#include <linux/timerqueue.h>
 
 #define MTK_SIP_SPM_SUSPEND_ARGS	0xc2000220
 #define MTK_SIP_SPM_FIRMWARE_STATUS	0xc2000221
@@ -97,6 +108,8 @@
 #define PCM_32K_HZ			32768
 #define PCM_WDT_TIMEOUT			(30 * PCM_32K_HZ)
 #define PCM_TIMER_MAX			(U32_MAX - PCM_WDT_TIMEOUT)
+/* a remaining sleep shorter than this ends the sleep */
+#define PCM_WAKE_SLACK			(PCM_32K_HZ / 32)
 
 /* SPM wake-up events (PCM_REG12 bits) */
 #define WAKE_PCM_TIMER			BIT(0)
@@ -174,6 +187,10 @@ struct mt6785_spm_status {
 	u32 reg13;
 	u32 req_sta[5];		/* resource requests at the wake-up */
 	u32 wake_src;		/* mask the sleep was entered with */
+	u64 asleep_ticks;	/* all sleeps of this suspend */
+	u64 off26m_total;	/* time with 26 MHz off in all sleeps */
+	unsigned int sleeps;	/* SPM sleeps of this suspend */
+	bool rtc_alarm;		/* the PCM timer ended the sleep at the RTC alarm */
 	u32 pwr_status;		/* MTCMOS status at the entry */
 	u32 pwr_status_2nd;
 	int ret;		/* CPU_SUSPEND result */
@@ -205,9 +222,10 @@ static unsigned int pcm_flags1 = SPM_FLAG1_ENABLE_BIG_BUCK_OFF | SPM_FLAG1_ENABL
 module_param(pcm_flags1, uint, 0644);
 MODULE_PARM_DESC(pcm_flags1, "SPM pcm_flags1 for system suspend");
 
-static unsigned int wake_period = 4800;
+static unsigned int wake_period = 120;
 module_param(wake_period, uint, 0644);
-MODULE_PARM_DESC(wake_period, "wake up by the PCM timer after at most this many seconds (default=4800)");
+MODULE_PARM_DESC(wake_period,
+		 "longest SPM sleep in seconds, the PCM watchdog resets 30 s later (default=120)");
 
 static unsigned int resources;
 module_param(resources, uint, 0644);
@@ -221,6 +239,15 @@ static unsigned int wake_extra;
 module_param(wake_extra, uint, 0644);
 MODULE_PARM_DESC(wake_extra, "SPM wake-up events added to the ones derived from the wake-up interrupts");
 
+#ifdef CONFIG_PM_SLEEP_DEBUG
+static bool pcm_wdt_test;
+module_param(pcm_wdt_test, bool, 0644);
+MODULE_PARM_DESC(pcm_wdt_test,
+		 "test aid: sleep without the PCM timer wake-up, the PCM watchdog must reset after 31 s");
+#else
+#define pcm_wdt_test	false
+#endif
+
 static void __iomem *sspm_mbox;
 static void __iomem *sspm_mbox_ctrl;
 static struct regmap *spm_regmap;
@@ -228,6 +255,7 @@ static struct irq_domain *gic_domain;
 static struct device_node *gic_np;
 static struct mt6785_spm_status last;
 static u32 sleep_wake_src;
+static u64 rtc_alarm_ticks;	/* PCM ticks until the next RTC alarm, 0 without one */
 static u32 fw_wake_src;		/* firmware default, read before the first change */
 static struct dentry *spm_dir;
 
@@ -394,6 +422,37 @@ static u32 mt6785_spm_wake_events(struct seq_file *s)
 	return events;
 }
 
+/*
+ * PCM timer ticks until the next alarm of the RTC behind the alarm timers, 0 without one. The RTC
+ * counts whole seconds and the alarm fires when the seconds counter reaches it, so the result is
+ * never before the alarm and at most one second after it.
+ */
+static u64 mt6785_spm_rtc_alarm_ticks(void)
+{
+	struct rtc_device *rtc = alarmtimer_get_rtcdev();
+	struct timerqueue_node *next;
+	struct rtc_time tm;
+	ktime_t expires = 0;
+	s64 ms;
+
+	if (!rtc)
+		return 0;
+
+	mutex_lock(&rtc->ops_lock);
+	next = timerqueue_getnext(&rtc->timerqueue);
+	if (next)
+		expires = next->expires;
+	mutex_unlock(&rtc->ops_lock);
+	if (!expires || rtc_read_time(rtc, &tm))
+		return 0;
+
+	ms = ktime_ms_delta(expires, rtc_tm_to_ktime(tm));
+	if (ms <= 0)
+		return 1;
+
+	return mul_u64_u32_div(ms, PCM_32K_HZ, MSEC_PER_SEC);
+}
+
 static int mt6785_spm_begin(suspend_state_t state)
 {
 	if (mt6785_spm_fw_status() != SPM_FW_RUNNING) {
@@ -415,13 +474,18 @@ static int mt6785_spm_prepare_late(void)
 		return -EINVAL;
 	}
 	/*
-	 * The PCM timer always wakes the system: the PCM watchdog runs 30 s behind it
+	 * The PCM timer always ends the sleep: the PCM watchdog runs 30 s behind it
 	 * and must not fire while the system sleeps.
 	 */
 	events |= fw_wake_src & ~WAKE_DEVICE_EVENTS;
 	events |= WAKE_PCM_TIMER;
+	if (pcm_wdt_test) {
+		pr_emerg("pcm_wdt_test: no PCM timer wake-up, the PCM watchdog must reset\n");
+		events &= ~WAKE_PCM_TIMER;
+	}
 
 	sleep_wake_src = events;
+	rtc_alarm_ticks = mt6785_spm_rtc_alarm_ticks();
 	arm_smccc_smc(MTK_SIP_SPM_PWR_CTRL_ARGS, SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, events,
 		      0, 0, 0, 0, &res);
 
@@ -431,24 +495,19 @@ static int mt6785_spm_prepare_late(void)
 	return 0;
 }
 
-static int mt6785_spm_enter(suspend_state_t state)
+/* one SPM sleep of at most @timer PCM ticks; the result in last */
+static int mt6785_spm_sleep(u32 timer)
 {
 	struct arm_smccc_res res;
-	unsigned int period = clamp(READ_ONCE(wake_period), 1U, PCM_TIMER_MAX / PCM_32K_HZ);
 	unsigned int i;
-	u32 timer, flags;
+	u32 flags;
 	int ret;
-
-	if (num_online_cpus() != 1)
-		return -EBUSY;
 
 	flags = READ_ONCE(pcm_flags);
 	if (sspm_mbox)
 		last.sspm_suspend = mt6785_spm_sspm_cmd(SSPM_CMD_SUSPEND);
 	else
 		flags |= SPM_FLAG_DISABLE_SSPM_SRAM_SLEEP;
-
-	timer = period * PCM_32K_HZ;
 
 	/* power domains left on by Linux stay on through the sleep */
 	last.pwr_status = mt6785_spm_read(SPM_PWR_STATUS);
@@ -477,9 +536,49 @@ static int mt6785_spm_enter(suspend_state_t state)
 	last.off26m_ticks = mt6785_spm_read(SPM_SW_RSV_4);
 	last.debug0 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_0);
 	last.debug1 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_1);
-	last.wake_src = sleep_wake_src;
 	last.ret = ret;
-	last.valid = true;
+
+	return ret;
+}
+
+static int mt6785_spm_enter(suspend_state_t state)
+{
+	u32 period = clamp(READ_ONCE(wake_period), 1U, PCM_TIMER_MAX / PCM_32K_HZ) * PCM_32K_HZ;
+	u64 left = rtc_alarm_ticks;
+	u32 timer;
+	int ret;
+
+	if (num_online_cpus() != 1)
+		return -EBUSY;
+
+	last.asleep_ticks = 0;
+	last.off26m_total = 0;
+	last.sleeps = 0;
+	last.rtc_alarm = false;
+	last.wake_src = sleep_wake_src;
+
+	for (;;) {
+		timer = pcm_wdt_test ? PCM_32K_HZ : period;
+		if (left && left < timer)
+			timer = left;
+
+		ret = mt6785_spm_sleep(timer);
+		last.asleep_ticks += last.sleep_ticks;
+		last.off26m_total += last.off26m_ticks;
+		last.sleeps++;
+		last.valid = true;
+
+		/* only the PCM timer: no device asked for the system */
+		if (ret || (last.events & sleep_wake_src) != WAKE_PCM_TIMER)
+			break;
+		if (left) {
+			if (left <= last.sleep_ticks + PCM_WAKE_SLACK) {
+				last.rtc_alarm = true;
+				break;
+			}
+			left -= last.sleep_ticks;
+		}
+	}
 
 	return ret;
 }
@@ -494,10 +593,11 @@ static void mt6785_spm_finish(void)
 		return;
 	last.valid = false;
 
-	ms = div_u64((u64)last.sleep_ticks * 1000, PCM_32K_HZ);
-	off = last.sleep_ticks ? div_u64((u64)last.off26m_ticks * 100, last.sleep_ticks) : 0;
-	pr_info("suspend %d, wake-up events 0x%08x (misc 0x%08x, enabled 0x%08x), asleep %llu ms, 26 MHz off %llu%%\n",
-		last.ret, last.events, last.misc, last.wake_src, ms, off);
+	ms = div_u64(last.asleep_ticks * MSEC_PER_SEC, PCM_32K_HZ);
+	off = last.asleep_ticks ? div64_u64(last.off26m_total * 100, last.asleep_ticks) : 0;
+	pr_info("suspend %d, wake-up events 0x%08x (misc 0x%08x, enabled 0x%08x), asleep %llu ms in %u sleeps%s, 26 MHz off %llu%%\n",
+		last.ret, last.events, last.misc, last.wake_src, ms, last.sleeps,
+		last.rtc_alarm ? " up to the RTC alarm" : "", off);
 	pr_info("debug 0x%08x 0x%08x, r13 0x%08x, requests 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x, SSPM %d %d\n",
 		last.debug0, last.debug1, last.reg13, last.req_sta[0], last.req_sta[1],
 		last.req_sta[2], last.req_sta[3], last.req_sta[4], last.sspm_suspend,
