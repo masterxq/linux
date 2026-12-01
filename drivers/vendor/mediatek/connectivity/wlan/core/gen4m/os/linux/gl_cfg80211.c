@@ -6298,13 +6298,19 @@ int32_t mtk_cfg80211_process_str_cmd(struct wiphy *wiphy,
  * Follow the cfg80211 rules instead:
  * - Without WoWLAN cfg80211 has disconnected every interface before this
  *   callback, and nothing WLAN does in sleep is worth a wakeup: the line is
- *   no wakeup source until resume.
+ *   no wakeup source until resume. Disabling the wake of the Linux interrupt
+ *   is not enough on MT6785: the SPM has one wakeup event (CONN2AP) for the
+ *   WLAN line and the Bluetooth wakeup line of the connsys, so with Bluetooth
+ *   on every WLAN interrupt still ends the system sleep. Let the firmware
+ *   finish the disconnection and mask the WFDMA interrupts in the device
+ *   until resume; events of the sleep wait in the rings.
  * - With WoWLAN and a connection, the connection stays. Put the firmware into
  *   suspend mode like the Android framework does, and let the line wake the
  *   system for what the firmware still passes on (frames for this station,
  *   a disconnection).
  */
 static u_int8_t fgSleepSuspendMode;
+static u_int8_t fgSleepIntMasked;
 
 static u_int8_t mtkCfg80211CmdsIdle(struct GLUE_INFO *prGlueInfo)
 {
@@ -6346,9 +6352,30 @@ static void mtkCfg80211SleepDrain(struct GLUE_INFO *prGlueInfo)
 			return;
 		kalMsleep(5);
 	}
-	DBGLOG(REQ, WARN, "suspend mode: commands %s, %s own\n",
+	DBGLOG(REQ, WARN, "sleep: commands %s, %s own\n",
 	       mtkCfg80211CmdsIdle(prGlueInfo) ? "answered" : "pending",
 	       prAdapter->fgIsFwOwn ? "FW" : "driver");
+}
+
+/* mask (or restore) all WFDMA interrupts of the device; needs the driver own */
+static void mtkCfg80211SleepIntMask(struct GLUE_INFO *prGlueInfo,
+				    u_int8_t fgMask)
+{
+	struct ADAPTER *prAdapter = prGlueInfo->prAdapter;
+	struct BUS_INFO *prBusInfo = prAdapter->chip_info->bus_info;
+
+	if (!prBusInfo->setDmaIntMask || !fgMask == !fgSleepIntMasked)
+		return;
+	if (!nicpmSetDriverOwn(prAdapter)) {
+		DBGLOG(REQ, WARN, "sleep: no driver own, interrupts %s\n",
+		       fgMask ? "stay unmasked" : "stay masked");
+		nicpmSetFWOwn(prAdapter, FALSE);
+		return;
+	}
+	prBusInfo->setDmaIntMask(prGlueInfo,
+		BIT(DMA_INT_TYPE_MCU2HOST) | BIT(DMA_INT_TYPE_TRX), !fgMask);
+	fgSleepIntMasked = fgMask;
+	nicpmSetFWOwn(prAdapter, FALSE);
 }
 
 static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
@@ -6357,7 +6384,10 @@ static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
 	u_int8_t fgWake = wow &&
 		aisGetConnectedBssInfo(prGlueInfo->prAdapter) != NULL;
 
-	if (fgWake && !prGlueInfo->fgIsInSuspendMode) {
+	if (!fgWake) {
+		mtkCfg80211SleepDrain(prGlueInfo);
+		mtkCfg80211SleepIntMask(prGlueInfo, TRUE);
+	} else if (!prGlueInfo->fgIsInSuspendMode) {
 		DBGLOG(REQ, INFO, "WoWLAN: firmware suspend mode for sleep\n");
 		/*
 		 * Frames still sent by the network stack would come back as
@@ -6377,6 +6407,7 @@ static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
 
 static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 {
+	mtkCfg80211SleepIntMask(prGlueInfo, FALSE);
 	glBusSetIrqWake(prGlueInfo, TRUE);
 	if (fgSleepSuspendMode) {
 		fgSleepSuspendMode = FALSE;
