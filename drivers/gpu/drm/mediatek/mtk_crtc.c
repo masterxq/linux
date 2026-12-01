@@ -491,6 +491,16 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		mtk_ddp_comp_start(comp);
 	}
 
+	/*
+	 * The gamma and color matrix registers lose their contents when the
+	 * display power domain goes off in system suspend; the atomic flush
+	 * writes them only when the color state changes.
+	 */
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
+		mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
+	}
+
 	if (sync_start)
 		drm_info(dev, "takeover: path re-programmed %lld us after the start of the blanking\n",
 			 ktime_us_delta(ktime_get(), sync_start));
