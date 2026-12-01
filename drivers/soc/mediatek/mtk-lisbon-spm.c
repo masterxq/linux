@@ -122,6 +122,7 @@
 #define SPM_SRC_REQ_STA(n)		(0x114 + 4 * (n))
 #define SPM_WAKEUP_STA			0x140
 #define SPM_PWR_STATUS			0x160
+#define SPM_PWR_STATUS_2ND		0x164
 #define SPM_PC_STA			0x1a4
 #define SPM_SW_FLAG_0			0x600
 #define SPM_SW_RSV_0			0x608	/* wake-up events of the last sleep */
@@ -173,6 +174,8 @@ struct mt6785_spm_status {
 	u32 reg13;
 	u32 req_sta[5];		/* resource requests at the wake-up */
 	u32 wake_src;		/* mask the sleep was entered with */
+	u32 pwr_status;		/* MTCMOS status at the entry */
+	u32 pwr_status_2nd;
 	int ret;		/* CPU_SUSPEND result */
 	int sspm_suspend;	/* SSPM answers */
 	int sspm_resume;
@@ -447,6 +450,10 @@ static int mt6785_spm_enter(suspend_state_t state)
 
 	timer = period * PCM_32K_HZ;
 
+	/* power domains left on by Linux stay on through the sleep */
+	last.pwr_status = mt6785_spm_read(SPM_PWR_STATUS);
+	last.pwr_status_2nd = mt6785_spm_read(SPM_PWR_STATUS_2ND);
+
 	arm_smccc_smc(MTK_SIP_SPM_SUSPEND_ARGS, flags, READ_ONCE(pcm_flags1),
 		      timer, READ_ONCE(resources), 0, 0, 0, &res);
 
@@ -455,6 +462,11 @@ static int mt6785_spm_enter(suspend_state_t state)
 		 sleep_wake_src, mt6785_spm_read(SPM_PC_STA), mt6785_spm_read(SPM_SW_FLAG_0));
 
 	ret = psci_cpu_suspend_enter(READ_ONCE(suspend_state));
+
+	/* request state of the wake-up itself, before the SSPM runs again */
+	last.reg13 = mt6785_spm_read(SPM_PCM_REG13_DATA);
+	for (i = 0; i < ARRAY_SIZE(last.req_sta); i++)
+		last.req_sta[i] = mt6785_spm_read(SPM_SRC_REQ_STA(i));
 
 	if (sspm_mbox)
 		last.sspm_resume = mt6785_spm_sspm_cmd(SSPM_CMD_RESUME);
@@ -465,9 +477,6 @@ static int mt6785_spm_enter(suspend_state_t state)
 	last.off26m_ticks = mt6785_spm_read(SPM_SW_RSV_4);
 	last.debug0 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_0);
 	last.debug1 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_1);
-	last.reg13 = mt6785_spm_read(SPM_PCM_REG13_DATA);
-	for (i = 0; i < ARRAY_SIZE(last.req_sta); i++)
-		last.req_sta[i] = mt6785_spm_read(SPM_SRC_REQ_STA(i));
 	last.wake_src = sleep_wake_src;
 	last.ret = ret;
 	last.valid = true;
@@ -493,6 +502,7 @@ static void mt6785_spm_finish(void)
 		last.debug0, last.debug1, last.reg13, last.req_sta[0], last.req_sta[1],
 		last.req_sta[2], last.req_sta[3], last.req_sta[4], last.sspm_suspend,
 		last.sspm_resume);
+	pr_info("power status at entry 0x%08x 0x%08x\n", last.pwr_status, last.pwr_status_2nd);
 }
 
 static const struct platform_suspend_ops mt6785_spm_suspend_ops = {
@@ -531,6 +541,7 @@ static int registers_show(struct seq_file *s, void *unused)
 	} regs[] = {
 		{ "PC_STA", SPM_PC_STA },
 		{ "PWR_STATUS", SPM_PWR_STATUS },
+		{ "PWR_STATUS_2ND", SPM_PWR_STATUS_2ND },
 		{ "SW_FLAG_0", SPM_SW_FLAG_0 },
 		{ "SRC_REQ", SPM_SRC_REQ },
 		{ "SRC_REQ_STA_0", SPM_SRC_REQ_STA(0) },
