@@ -6305,9 +6305,9 @@ int32_t mtk_cfg80211_process_str_cmd(struct wiphy *wiphy,
  *   finish the disconnection and mask the WFDMA interrupts in the device
  *   until resume; events of the sleep wait in the rings.
  * - With WoWLAN and a connection, the connection stays. Put the firmware into
- *   suspend mode like the Android framework does, and let the line wake the
- *   system for what the firmware still passes on (frames for this station,
- *   a disconnection).
+ *   suspend mode like the Android framework does and its packet filter into
+ *   wake mode, and let the line wake the system for what the firmware still
+ *   passes on (frames for this station, a disconnection).
  */
 static u_int8_t fgSleepSuspendMode;
 static u_int8_t fgSleepIntMasked;
@@ -6378,6 +6378,53 @@ static void mtkCfg80211SleepIntMask(struct GLUE_INFO *prGlueInfo,
 	nicpmSetFWOwn(prAdapter, FALSE);
 }
 
+/*
+ * Wake mode of the firmware packet filter (EXT_CMD_ID_PACKET_FILTER, type 5).
+ *
+ * In suspend mode the hardware packet filter sends the frames it classifies
+ * (ARP, NS, EAPOL, multicast and broadcast with a known header) to the
+ * firmware, which answers or drops them; every other frame goes straight to
+ * the host. That includes group addressed frames that the hardware cannot
+ * translate to an Ethernet header (LLC mismatch, e.g. 802.3 frames with a
+ * length field and no LLC/SNAP header): each of them raised a WLAN interrupt
+ * and woke the system. In wake mode the receive path routes these frames to
+ * the firmware as well, which drops frames with an LLC mismatch; unicast
+ * frames for the station still reach the host.
+ */
+#define PF_TYPE_WAKE_MODE	5
+
+struct CMD_PF_WAKE_MODE {
+	uint32_t u4Type;	/* PF_TYPE_WAKE_MODE */
+	uint32_t u4WakeupHif;	/* BIT(ENUM_CMD_HIF_WAKEUP_TYPE_*) */
+	uint32_t u4Enable;
+	uint32_t u4Reserved;
+};
+
+static bool wake_filter = true;
+module_param(wake_filter, bool, 0644);
+MODULE_PARM_DESC(wake_filter, "WoWLAN: firmware drops frames with an LLC mismatch in sleep (default on)");
+
+static u_int8_t fgSleepWakeMode;
+
+static void mtkCfg80211SleepWakeMode(struct GLUE_INFO *prGlueInfo,
+				     u_int8_t fgEnable)
+{
+	struct CMD_PF_WAKE_MODE rCmd = {
+		.u4Type = PF_TYPE_WAKE_MODE,
+		.u4WakeupHif = BIT(ENUM_CMD_HIF_WAKEUP_TYPE_AXI),
+		.u4Enable = fgEnable,
+	};
+
+	DBGLOG(REQ, INFO, "WoWLAN: firmware wake mode %s\n",
+	       fgEnable ? "on" : "off");
+	wlanSendSetQueryExtCmd(prGlueInfo->prAdapter,
+			       CMD_ID_LAYER_0_EXT_MAGIC_NUM,
+			       EXT_CMD_ID_PACKET_FILTER, TRUE, FALSE, FALSE,
+			       NULL, nicOidCmdTimeoutCommon, sizeof(rCmd),
+			       (uint8_t *)&rCmd, NULL, 0);
+	fgSleepWakeMode = fgEnable;
+}
+
 static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
 				 struct cfg80211_wowlan *wow)
 {
@@ -6398,6 +6445,8 @@ static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
 		prGlueInfo->fgIsInSuspendMode = TRUE;
 		wlanSetSuspendMode(prGlueInfo, TRUE);
 		fgSleepSuspendMode = TRUE;
+		if (wake_filter)
+			mtkCfg80211SleepWakeMode(prGlueInfo, TRUE);
 		mtkCfg80211SleepDrain(prGlueInfo);
 	}
 	DBGLOG(REQ, INFO, "WLAN interrupt %s in sleep (WoWLAN %s)\n",
@@ -6409,6 +6458,8 @@ static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 {
 	mtkCfg80211SleepIntMask(prGlueInfo, FALSE);
 	glBusSetIrqWake(prGlueInfo, TRUE);
+	if (fgSleepWakeMode)
+		mtkCfg80211SleepWakeMode(prGlueInfo, FALSE);
 	if (fgSleepSuspendMode) {
 		fgSleepSuspendMode = FALSE;
 		prGlueInfo->fgIsInSuspendMode = FALSE;
