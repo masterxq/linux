@@ -588,6 +588,12 @@ int lisbon_dpmaif_res(struct lisbon_dpmaif_res *res)
 	return 0;
 }
 
+/* DPMAIF interrupt, 0 without the data path */
+int lisbon_dpmaif_irq(void)
+{
+	return lp.dpmaif && lp.dp.irq > 0 ? lp.dp.irq : 0;
+}
+
 /* vendor clk_table index 1 "infra-dpmaif-clk" (ccci_set_clk_by_id) */
 int lisbon_dpmaif_clk(bool on)
 {

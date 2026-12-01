@@ -26,6 +26,7 @@
 #include <linux/ipv6.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
+#include <linux/pm_wakeup.h>
 #include <linux/skbuff.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
@@ -244,10 +245,42 @@ static int lisbon_ccmni_add(int md_id, int idx)
 		free_netdev(dev);
 		return ret;
 	}
+	/*
+	 * The interface is a wakeup device: a system wake-up by received data
+	 * (DPMAIF) is reported on it, so that user space can tell a wake-up by
+	 * network traffic from one by the modem control path.
+	 */
+	device_init_wakeup(&dev->dev, true);
 	lisbon_ccmni_dev[idx] = dev;
 	/* port rx list of this interface (port_net.c) */
 	mtk_ccci_net_port_init(dev->name);
 	return 0;
+}
+
+/*
+ * Called from the noirq resume of the modem when the DPMAIF interrupt woke the
+ * system. The interrupt does not tell the interface, so report the wake-up on
+ * the first interface that is up with carrier (a connected PDN), else on the
+ * first interface.
+ */
+void lisbon_ccmni_report_wakeup(void)
+{
+	struct net_device *first = NULL, *dev;
+	int i;
+
+	for (i = 0; i < LISBON_CCMNI_MAX; i++) {
+		dev = lisbon_ccmni_dev[i];
+		if (!dev)
+			continue;
+		if (!first)
+			first = dev;
+		if (netif_running(dev) && netif_carrier_ok(dev)) {
+			first = dev;
+			break;
+		}
+	}
+	if (first)
+		pm_wakeup_dev_event(&first->dev, 0, false);
 }
 
 static int lisbon_ccmni_init(int md_id, struct ccmni_ccci_ops *ccci_info)
