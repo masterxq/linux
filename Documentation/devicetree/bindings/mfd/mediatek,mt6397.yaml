@@ -243,12 +243,16 @@ properties:
     type: object
     additionalProperties: false
     description:
-      This is a clock buffer node for mt6397. However, there are no sub nodes
-      or any public document exposed in public.
+      Clock buffer node. For mt6397 there are no sub nodes or any public
+      document exposed in public. For mt6359 the cells select one of the
+      26 MHz buffer outputs of the DCXO (XO_EXTBUF), see
+      include/dt-bindings/clock/mediatek,mt6359-clk.h.
 
     properties:
       compatible:
-        const: mediatek,mt6397-clk
+        enum:
+          - mediatek,mt6359-clk
+          - mediatek,mt6397-clk
 
       '#clock-cells':
         const: 1
