@@ -5,8 +5,9 @@
  * The bootloader brings up the bridge and the panel completely; Linux shows the boot framebuffer
  * through simpledrm. This node only lets the mt6382 driver read bridge registers over SPI1. Nothing
  * here may change the running display path:
- *  - no clocks/power-domains/supplies on the bridge node: XO_EXTBUF3 (26 MHz, MT6359 clock buffer)
- *    and the bridge rails stay as the bootloader left them; no consumer can switch them off
+ *  - no power-domains/supplies on the bridge node: the bridge rails stay as the bootloader left
+ *    them. The 26 MHz reference (XO_EXTBUF3 of the MT6359) is added in lisbon-clkbuf.dtsi; the
+ *    driver keeps it on from probe on.
  *  - reset-gpios (GPIO32) documents the hardware for the binding; the driver does not request it in
  *    takeover mode, so neither direction nor level nor pin mode of GPIO32 is touched
  *  - SPI1 pinmux = function 1 on GPIO47..50 (pad A): the same mux the bootloader uses to talk to
