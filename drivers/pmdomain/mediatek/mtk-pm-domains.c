@@ -1098,8 +1098,11 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	 * instead of running any power sequence at probe. The status registers
 	 * are only read. A domain that is on may carry hardware the bootloader
 	 * still runs (e.g. the display pipeline scanning out the boot picture),
-	 * so it is registered as on and never switched off by Linux. A domain
-	 * that is off is registered as off and powered on by its first user.
+	 * so it is registered as on: genpd keeps it on until all consumers of
+	 * this provider have probed (sync_state), afterwards it follows its
+	 * devices like any other domain, including the power-off in system
+	 * suspend. A domain that is off is registered as off and powered on by
+	 * its first user.
 	 */
 	if (scpsys->keep_boot_state) {
 		is_off = !scpsys_domain_is_on(pd);
@@ -1110,11 +1113,10 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 					node, ret);
 				goto err_put_subsys_clocks;
 			}
-			pd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		}
 		dev_info(scpsys->dev, "%pOF: %s at boot, %s\n", node,
 			 is_off ? "off" : "on",
-			 is_off ? "registered as off" : "kept on (always-on)");
+			 is_off ? "registered as off" : "kept on until sync_state");
 	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
 		bool domain_is_on;
 
