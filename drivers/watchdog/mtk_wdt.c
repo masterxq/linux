@@ -33,6 +33,7 @@
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
 #include <linux/suspend.h>
+#include <linux/syscore_ops.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
 #include <linux/interrupt.h>
@@ -111,7 +112,8 @@ struct mtk_wdt_dev {
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
 	bool has_spm_req;
-	bool spm_req_on;
+	bool syscore_stop;		/* stopped by mtk_wdt_syscore_suspend() */
+	struct syscore syscore;
 	void __iomem *gpt_base;		/* sleep feed, NULL without one */
 	unsigned int gpt_ch;
 	bool gpt_running;
@@ -615,6 +617,52 @@ static const struct watchdog_ops mtk_wdt_ops = {
 	.restart	= mtk_wdt_restart,
 };
 
+static void mtk_wdt_spm_req(struct mtk_wdt_dev *mtk_wdt, bool on);
+
+/*
+ * In system sleep states other than suspend-to-idle the SPM firmware sleeps
+ * the SoC and arms its own PCM watchdog before it does so. The watchdog
+ * keeps running through the noirq phases and the shutdown of the other CPUs
+ * and stops only here, on the last CPU with interrupts off; from here on the
+ * PCM watchdog covers the sleep. It restarts before the other CPUs come back.
+ */
+static int mtk_wdt_syscore_suspend(void *data)
+{
+	struct mtk_wdt_dev *mtk_wdt = data;
+
+	if (!mtk_wdt->syscore_stop)
+		return 0;
+
+	mtk_wdt_spm_req(mtk_wdt, true);
+	mtk_wdt_stop(&mtk_wdt->wdt_dev);
+
+	return 0;
+}
+
+static void mtk_wdt_syscore_resume(void *data)
+{
+	struct mtk_wdt_dev *mtk_wdt = data;
+
+	if (!mtk_wdt->syscore_stop)
+		return;
+
+	mtk_wdt_spm_req(mtk_wdt, false);
+	mtk_wdt_start(&mtk_wdt->wdt_dev);
+	mtk_wdt_ping(&mtk_wdt->wdt_dev);
+}
+
+static const struct syscore_ops mtk_wdt_syscore_ops = {
+	.suspend = mtk_wdt_syscore_suspend,
+	.resume = mtk_wdt_syscore_resume,
+};
+
+static void mtk_wdt_unregister_syscore(void *data)
+{
+	struct mtk_wdt_dev *mtk_wdt = data;
+
+	unregister_syscore(&mtk_wdt->syscore);
+}
+
 static int mtk_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -697,6 +745,15 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 		mtk_wdt->has_spm_req = wdt_data->has_spm_req;
 	}
 
+	if (mtk_wdt->has_spm_req) {
+		mtk_wdt->syscore.ops = &mtk_wdt_syscore_ops;
+		mtk_wdt->syscore.data = mtk_wdt;
+		register_syscore(&mtk_wdt->syscore);
+		err = devm_add_action_or_reset(dev, mtk_wdt_unregister_syscore, mtk_wdt);
+		if (err)
+			return err;
+	}
+
 	return 0;
 }
 
@@ -750,8 +807,6 @@ static void mtk_wdt_spm_req(struct mtk_wdt_dev *mtk_wdt, bool on)
 	if (on)
 		reg |= WDT_REQ_SPM_SCPSYS;
 	writel(reg | WDT_REQ_MODE_KEY, base + WDT_REQ_MODE);
-
-	mtk_wdt->spm_req_on = on;
 }
 
 /*
@@ -759,7 +814,8 @@ static void mtk_wdt_spm_req(struct mtk_wdt_dev *mtk_wdt, bool on)
  * while the other devices suspend and resume, so a driver that hangs there
  * ends in a reset instead of a dead system. In suspend-to-idle with a sleep
  * timer it keeps running in between too, fed by mtk_wdt_sleep_feed_isr().
- * In the other sleep states the PCM watchdog of the SPM firmware takes over.
+ * In the other sleep states it runs until mtk_wdt_syscore_suspend(), where
+ * the PCM watchdog of the SPM firmware takes over.
  */
 static int mtk_wdt_suspend(struct device *dev)
 {
@@ -797,8 +853,12 @@ static int mtk_wdt_suspend(struct device *dev)
 		return 0;
 	}
 
-	if (mtk_wdt->has_spm_req && pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
-		mtk_wdt_spm_req(mtk_wdt, true);
+	/* the PCM watchdog takes over in mtk_wdt_syscore_suspend() */
+	if (mtk_wdt->has_spm_req && pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+		mtk_wdt_ping(wdd);
+		mtk_wdt->syscore_stop = true;
+		return 0;
+	}
 
 	mtk_wdt_stop(wdd);
 
@@ -812,8 +872,11 @@ static int mtk_wdt_resume(struct device *dev)
 	if (mtk_wdt->gpt_running)
 		mtk_wdt_sleep_feed_stop(mtk_wdt);
 
-	if (mtk_wdt->spm_req_on)
-		mtk_wdt_spm_req(mtk_wdt, false);
+	if (mtk_wdt->syscore_stop) {
+		mtk_wdt->syscore_stop = false;
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+		return 0;
+	}
 
 	if (watchdog_active(&mtk_wdt->wdt_dev)) {
 		mtk_wdt_start(&mtk_wdt->wdt_dev);
