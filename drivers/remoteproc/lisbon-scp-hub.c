@@ -409,6 +409,7 @@ struct lsh {
 	/* system suspend */
 	struct work_struct resume_work;
 	bool pm_detached;
+	bool pm_sensors_off;	/* no sensor enables until the SCP is detached */
 	int pm_err;
 
 	struct work_struct logger_work;
@@ -1354,7 +1355,7 @@ int lisbon_scp_hub_read(enum lisbon_scp_sensor id, struct lisbon_scp_sample *out
 
 	mutex_lock(&s->lock);
 	lsh_sensor_sync_gen(h, s);
-	if (!READ_ONCE(h->hub_ready)) {
+	if (!READ_ONCE(h->hub_ready) || READ_ONCE(h->pm_sensors_off)) {
 		ret = -EAGAIN;
 		goto out;
 	}
@@ -1419,6 +1420,28 @@ static void lsh_resume_work(struct work_struct *work)
 	dev_info(h->scp->dev, "SCP attached again after suspend\n");
 }
 
+/*
+ * The detached SCP keeps running while the AP sleeps, and so does every sensor left
+ * enabled: the hub then samples it and writes its events to the FIFO in DRAM. Switch all
+ * sensors off before the detach; the first read after the resume enables a sensor again.
+ */
+static void lsh_sensors_off(struct lsh *h)
+{
+	unsigned int i;
+
+	WRITE_ONCE(h->pm_sensors_off, true);
+	for (i = 0; i < LISBON_SCP_NUM_SENSORS; i++) {
+		struct lsh_sensor *s = &h->sensors[i];
+
+		cancel_delayed_work_sync(&s->idle_work);
+		mutex_lock(&s->lock);
+		lsh_sensor_sync_gen(h, s);
+		if (s->enabled && READ_ONCE(h->hub_ready))
+			lsh_sensor_config(h, s, false);
+		mutex_unlock(&s->lock);
+	}
+}
+
 static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *unused)
 {
 	struct lsh *h = container_of(nb, struct lsh, pm_nb);
@@ -1435,6 +1458,7 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 			dev_warn(h->scp->dev, "SCP running, suspend refused (detach it first)\n");
 			return notifier_from_errno(-EBUSY);
 		}
+		lsh_sensors_off(h);
 		/* without PMIC/SPM/DVFS setup the hub must not run while the AP sleeps */
 		ret = rproc_detach(h->rproc);
 		if (!ret && h->rproc->state == RPROC_ATTACHED)
@@ -1451,6 +1475,7 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
+		WRITE_ONCE(h->pm_sensors_off, false);
 		if (h->pm_detached) {
 			h->pm_detached = false;
 			schedule_work(&h->resume_work);
