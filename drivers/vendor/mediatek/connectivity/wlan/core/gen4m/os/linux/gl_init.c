@@ -2470,9 +2470,14 @@ static const struct ieee80211_txrx_stypes
 };
 
 #ifdef CONFIG_PM
+/*
+ * lisbon (CONNAC1 on AXI): in suspend mode every received unicast frame for
+ * this station reaches the host and wakes the system, whatever the wake
+ * filter of the firmware (CMD_ID_SET_WOWLAN) is set to; only "any"
+ * describes that.
+ */
 static const struct wiphy_wowlan_support mtk_wlan_wowlan_support = {
-	.flags = WIPHY_WOWLAN_MAGIC_PKT | WIPHY_WOWLAN_DISCONNECT |
-		 WIPHY_WOWLAN_ANY,
+	.flags = WIPHY_WOWLAN_ANY,
 };
 #endif
 
