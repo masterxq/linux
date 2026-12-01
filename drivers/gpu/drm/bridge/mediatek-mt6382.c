@@ -13,14 +13,15 @@
  *   error: [WS, 0xff] clears the slave error status
  *   init:  [CT, 0x04] selects 4-byte single-wire transfers
  *
- * By default the driver does not reset, power or clock the chip and normally only issues read
- * commands (CR/RD/RS). Everything that changes the state of the chip - register writes (CW/WD), the
+ * At probe the driver takes the chip over as the bootloader left it and only issues read commands
+ * (CR/RD/RS). Everything that changes the state of the chip - register writes (CW/WD), the
  * "write status" and "config type" commands - is refused unless the module parameter "allow_writes"
- * is set. There are three exceptions. "init_on_cfg_error": if the read-only chip ID read fails in
- * the config phase, the driver runs exactly the vendor spislv_init() sequence once (CT,
- * SPISLV_CTRL, DRV_CFG0) and reads again. The 26 MHz clock output for an NFC controller: with
+ * is set, with these exceptions. "init_on_cfg_error": if the read-only chip ID read fails in the
+ * config phase, the driver runs exactly the vendor spislv_init() sequence once (CT, SPISLV_CTRL,
+ * DRV_CFG0) and reads again. The 26 MHz clock output for an NFC controller: with
  * "mediatek,nfc-clkreq-gpios" the output follows the clock request line of that controller (bit
- * NFC_CK_OUT_EN in CKBUF_CTRL, read-modify-write), independent of the display path. And the
+ * NFC_CK_OUT_EN in CKBUF_CTRL, read-modify-write), independent of the display path. The
+ * power-down while the display is off and the bring-up after it ("power_down", see there). And the
  * recovery ("recover", see there): a reset of the display path re-initialises bridge and panel.
  *
  * The driver stays bound even when the bridge does not answer, so that the SPI parameters can be
@@ -42,6 +43,8 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -280,16 +283,27 @@ struct mt6382 {
 	bool tx_running;			/* TX video running at DRM start */
 	bool takeover_pending;			/* first enable keeps the bridge as it is */
 	bool tx_writes;				/* TX command queue may be written */
-	bool bridge_off;			/* reinit: bridge powered down, next enable inits */
+	bool bridge_off;			/* bridge and panel off, next enable inits */
 	bool recovering;			/* bridge writes of a re-initialisation */
 	bool bridge_lost;			/* path reset of a bridge that does not answer */
+
+	/* power-down while the display is off */
+	struct work_struct power_off_work;
+	struct drm_crtc_commit *off_commit;	/* the commit that switched the display off */
+	bool power_off_pending;			/* set by disable, queued by post_disable */
+	bool powered_down;			/* power-off done, reference clock released */
+
+	/* 26 MHz reference (XO): held for the display and for the NFC output */
+	struct clk *xo;
+	bool xo_display;
+	bool ckbuf_known;			/* CKBUF_CTRL holds the value written last */
 
 	/* monitor of the running bridge and reset of the display path */
 	struct delayed_work monitor_work;
 	struct work_struct reset_work;
 	unsigned int resets;			/* resets in a row without a good check */
 
-	/* reinit: RESETB (GPIO32), requested at the first re-initialisation only */
+	/* RESETB (GPIO32), requested at the first re-initialisation only */
 	struct gpio_desc *reset_gpio;
 	bool reset_gpio_tried;
 	struct mt6382_trace *trace;		/* last re-initialisation, debugfs reinit_trace */
@@ -1163,11 +1177,16 @@ static void mt6382_debugfs_init(struct mt6382 *m)
 /* ---------------------------------------------------------------------- DRM */
 
 #define MT6382_TX_INTSTA		0x2100c
+#define MT6382_TX_RD_RDY		BIT(0)
 #define MT6382_TX_CMD_DONE		BIT(1)
 #define MT6382_TX_BUSY			BIT(31)
 #define MT6382_TX_CMDQ_CON		0x21060
 #define MT6382_TX_CMDQ_SIZE_SEL		BIT(15)
+#define MT6382_TX_RX_DATA0		0x21074
+#define MT6382_TX_RACK			0x21084
+#define MT6382_TX_RACK_ACK		BIT(0)
 #define MT6382_TX_CMDQ			0x21d00
+#define MT6382_TX_CMDQ_BTA		BIT(2)		/* config byte: bus turn-around */
 #define MT6382_TX_CMDQ_WORDS		32
 #define MT6382_RX_IPI_MODE		BIT(0)
 
@@ -1184,12 +1203,19 @@ static void mt6382_debugfs_init(struct mt6382 *m)
 #define MT6382_HOST_HFP			148
 
 /*
- * Second operating mode "reinit" (allow_writes and reinit both on): display off/on (DPMS) switches
- * bridge and panel off completely and brings them up again with the vendor sequence: host LP-11
- * (CRTC enable) -> bridge power, TX/DSC/RDMA/MUTEX/MIPI-TX, RX PHY and MAC -> RX stop state ->
- * panel power and init through the TX command queue -> TX video -> host video with deskew (mtk_dsi
- * enable). The first enable after the takeover always keeps lk's state. XO_EXTBUF3 stays on as lk
- * left it (nothing in this kernel switches it off).
+ * Power-down ("power_down", default on): display off (DPMS off, system suspend) switches bridge and
+ * panel off completely, as the vendor driver does on every display suspend:
+ *  - disable: backlight off, touch to deep sleep (panel follower), TX stop and command mode, panel
+ *    display off and sleep in through the TX command queue, panel bias off
+ *  - after the host has stopped its link (hw_done of the commit, the CRTC is disabled after the
+ *    bridge chain): the vendor bdg_common_deinit sequence (TX lanes to ULPS, analog macros, PLL,
+ *    MTCMOS and LDOs off) and the 26 MHz reference clock is released (XO_EXTBUF3 of the PMIC, it
+ *    stays on while the NFC output needs it)
+ * Display on brings both up again with the vendor sequence: reference clock, host LP-11 (CRTC
+ * enable) -> bridge power, TX/DSC/RDMA/MUTEX/MIPI-TX, RX PHY and MAC -> RX stop state -> panel
+ * power and init through the TX command queue -> check of the panel power mode -> TX video -> host
+ * video with deskew (mtk_dsi enable). The first enable after the takeover always keeps lk's state.
+ * With power_down off, display off is the backlight only and bridge and panel keep running.
  *
  * Like the vendor bdg_common_init, the bring-up starts with a reset pulse on RESETB (GPIO32: high,
  * 10 us low, high), then the SPI slave set-up (spislv_init: CT, SPISLV_CTRL, DRV_CFG0) and the NFC
@@ -1198,10 +1224,10 @@ static void mt6382_debugfs_init(struct mt6382 *m)
  * LDO_STATUS & 0x300 before it undoes that; only the reset brings LDO_CTRL1 back to its default.
  * Without the pulse the poll times out (0x000ac reads 0xf24a, bit 8 missing).
  */
-static bool reinit;
-module_param(reinit, bool, 0644);
-MODULE_PARM_DESC(reinit,
-		 "Display off/on re-initialises bridge and panel completely (needs allow_writes; default: backlight only)");
+static bool power_down = true;
+module_param(power_down, bool, 0644);
+MODULE_PARM_DESC(power_down,
+		 "Display off switches panel and bridge off and releases the bridge reference clock (default: on; off: backlight only)");
 
 static bool reinit_reset = true;
 module_param(reinit_reset, bool, 0644);
@@ -1216,18 +1242,18 @@ MODULE_PARM_DESC(reinit_ldo_kick,
 static uint reinit_retries = 1;
 module_param(reinit_retries, uint, 0644);
 MODULE_PARM_DESC(reinit_retries,
-		 "Further complete attempts (power-off, reset, bring-up) if the bridge part fails before the panel init (default: 1)");
+		 "Further complete attempts (power-off, reset, bring-up) if the bring-up fails or the panel does not report a running display (default: 1)");
 
 /*
  * Recovery ("recover", default on, independent of allow_writes): a modeset
  * that keeps the CRTC active is a reset of the display path (requested by the
  * bridge monitor below or by the CRTC when its output link stalls). Then the
  * disable/enable pair switches bridge and panel off and brings them up again
- * as with reinit, instead of keeping their state; the bridge is written for
- * that only. The monitor checks the running bridge every recover_check_ms,
- * read-only: SPI answer with the chip ID, TX started in video mode, RX in IPI
- * mode. A bridge that lost its state (reset, supply dip) fails the check and
- * the path is reset, at most recover_max times in a row without a good check.
+ * as after a power-down, also with power_down off. The monitor checks the
+ * running bridge every recover_check_ms, read-only: SPI answer with the chip
+ * ID, TX started in video mode, RX in IPI mode. A bridge that lost its state
+ * (reset, supply dip) fails the check and the path is reset, at most
+ * recover_max times in a row without a good check.
  */
 static bool recover = true;
 module_param(recover, bool, 0644);
@@ -1563,6 +1589,145 @@ static bool mt6382_answers(struct mt6382 *m)
 	return !ret;
 }
 
+/*
+ * 26 MHz reference clock (XO_EXTBUF3 of the PMIC on lisbon), held while the
+ * bridge is powered.
+ */
+/* vendor: 2 ms between switching the clock buffer on and the first bridge access */
+#define MT6382_XO_SETTLE_US		2000
+
+static void mt6382_xo_hold(struct mt6382 *m, bool *held, bool on)
+{
+	int ret;
+
+	if (!m->xo || *held == on)
+		return;
+	if (on) {
+		ret = clk_prepare_enable(m->xo);
+		if (ret) {
+			dev_err(m->dev, "reference clock on: %d\n", ret);
+			return;
+		}
+	} else {
+		clk_disable_unprepare(m->xo);
+	}
+	*held = on;
+}
+
+/* TX interrupt status: writing 0 clears a flag, writing 1 leaves it; m->lock held */
+static int mt6382_tx_clear_locked(struct mt6382 *m, u32 mask)
+{
+	return mt6382_write32_locked(m, MT6382_TX_INTSTA, ~mask & 0xffff);
+}
+
+static int mt6382_tx_poll_locked(struct mt6382 *m, u32 mask, u32 *sta, unsigned int timeout_us)
+{
+	ktime_t end = ktime_add_us(ktime_get(), timeout_us);
+	int ret;
+
+	for (;;) {
+		ret = mt6382_read32_locked(m, MT6382_TX_INTSTA, sta);
+		if (ret)
+			return ret;
+		if (*sta & mask)
+			return 0;
+		if (ktime_after(ktime_get(), end))
+			return -ETIMEDOUT;
+		usleep_range(50, 100);
+	}
+}
+
+/* one short packet through the TX command queue, TX in command mode; m->lock held */
+static int mt6382_tx_short_locked(struct mt6382 *m, u8 config, u8 type, u8 d0, u8 d1, u32 wait)
+{
+	u32 sta;
+	int ret;
+
+	ret = mt6382_tx_clear_locked(m, MT6382_TX_RD_RDY | MT6382_TX_CMD_DONE);
+	if (!ret)
+		ret = mt6382_write32_locked(m, MT6382_TX_CMDQ,
+					    config | type << 8 | d0 << 16 | (u32)d1 << 24);
+	if (!ret)
+		ret = mt6382_write32_locked(m, MT6382_TX_CMDQ_CON, 1);
+	if (!ret)
+		ret = mt6382_write32_locked(m, MT6382_REG_DSI_TX_START, 0);
+	if (!ret)
+		ret = mt6382_write32_locked(m, MT6382_REG_DSI_TX_START, 1);
+	if (!ret)
+		ret = mt6382_tx_poll_locked(m, wait, &sta, 20000);
+	return ret;
+}
+
+/* DCS read of one byte from the panel, TX in command mode; m->lock held */
+static int mt6382_tx_dcs_read_locked(struct mt6382 *m, u8 cmd, u8 *val)
+{
+	u32 data = 0, sta;
+	int ret, ack;
+
+	ret = mt6382_tx_short_locked(m, 0, MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE, 1, 0,
+				     MT6382_TX_CMD_DONE);
+	if (ret)
+		return ret;
+	ret = mt6382_tx_short_locked(m, MT6382_TX_CMDQ_BTA, MIPI_DSI_DCS_READ, cmd, 0,
+				     MT6382_TX_RD_RDY);
+	if (ret)
+		return ret;
+	ret = mt6382_read32_locked(m, MT6382_TX_RX_DATA0, &data);
+	/* acknowledge the read data, then the command completes */
+	ack = mt6382_write32_locked(m, MT6382_TX_RACK, MT6382_TX_RACK_ACK);
+	if (!ack)
+		ack = mt6382_tx_poll_locked(m, MT6382_TX_CMD_DONE, &sta, 20000);
+	mt6382_tx_clear_locked(m, MT6382_TX_RD_RDY | MT6382_TX_CMD_DONE);
+	if (ret)
+		return ret;
+	if (ack)
+		return ack;
+	switch (data & 0xff) {
+	case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_1BYTE:
+	case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE:
+		*val = (data >> 8) & 0xff;
+		return 0;
+	default:
+		dev_dbg(m->dev, "DCS 0x%02x answered with 0x%08x\n", cmd, data);
+		return -EIO;
+	}
+}
+
+/*
+ * After the panel init, before the TX switches to video: a panel that took
+ * the init reports booster on, sleep out, normal mode and display on in its
+ * power mode. The TX is in command mode, so the read disturbs nothing.
+ */
+#define MT6382_PANEL_POWER_MODE		0x9c
+#define MT6382_PANEL_READ_TRIES		3
+
+static int mt6382_panel_check_power_mode(struct mt6382 *m)
+{
+	unsigned int i;
+	u8 pm = 0;
+	int ret;
+
+	mutex_lock(&m->lock);
+	for (i = 0; i < MT6382_PANEL_READ_TRIES; i++) {
+		ret = mt6382_tx_dcs_read_locked(m, MIPI_DCS_GET_POWER_MODE, &pm);
+		if (!ret)
+			break;
+	}
+	mutex_unlock(&m->lock);
+
+	if (ret) {
+		dev_warn(m->dev, "enable: panel power mode not readable: %d\n", ret);
+		return ret;
+	}
+	if (pm != MT6382_PANEL_POWER_MODE) {
+		dev_warn(m->dev, "enable: panel power mode 0x%02x, expected 0x%02x\n",
+			 pm, MT6382_PANEL_POWER_MODE);
+		return -EBADMSG;
+	}
+	dev_dbg(m->dev, "enable: panel power mode 0x%02x\n", pm);
+	return 0;
+}
+
 /* TX command queue writes, only while the TX is in command mode */
 static int mt6382_tx_write32(struct mt6382 *m, u32 addr, u32 val)
 {
@@ -1733,7 +1898,7 @@ mt6382_bridge_mode_valid(struct drm_bridge *bridge,
 
 /*
  * Prologue of the vendor bdg_common_init: reset pulse, spislv_init at low speed, NFC clock buffer.
- * XO_EXTBUF3 is on (left on by lk).
+ * The reference clock is on (pre_enable).
  */
 static int mt6382_reinit_reset(struct mt6382 *m)
 {
@@ -1779,6 +1944,7 @@ static int mt6382_reinit_reset(struct mt6382 *m)
 		m->nfc_clk_on = m->nfc_clkreq && gpiod_get_value_cansleep(m->nfc_clkreq) > 0;
 		ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, MT6382_CKBUF_INIT |
 					    (m->nfc_clk_on ? MT6382_CKBUF_NFC_CK_OUT_EN : 0));
+		m->ckbuf_known = !ret;
 	}
 	mutex_unlock(&m->lock);
 
@@ -1793,19 +1959,26 @@ static int mt6382_reinit_reset(struct mt6382 *m)
 
 /*
  * One complete bring-up. *panel_touched tells whether the panel was powered
- * (a retry would have to switch it off first, so there is none then).
+ * (a retry switches it off first). A panel that does not report a running
+ * display fails the attempt, except in the last one: then the TX starts all
+ * the same, the read may be what failed.
  */
-static int mt6382_reinit_once(struct mt6382 *m, bool *panel_touched)
+static int mt6382_reinit_once(struct mt6382 *m, bool *panel_touched, bool last)
 {
 	int ret;
 
 	*panel_touched = false;
 	mt6382_snapshot(m, "before power-off");
 	/* host lanes are in LP-11 now: CRTC enable powered the SoC DSI on */
-	if (!mt6382_answers(m))
+	if (m->powered_down)
+		dev_dbg(m->dev, "enable: bridge was powered down\n");
+	else if (!mt6382_answers(m))
 		dev_warn(m->dev, "enable: bridge does not answer, power-off skipped, the reset follows\n");
 	else if (MT6382_SEQ(m, power_off))
 		dev_warn(m->dev, "enable: bridge power-off before the init incomplete\n");
+	mutex_lock(&m->lock);
+	m->powered_down = false;
+	mutex_unlock(&m->lock);
 	m->bridge_lost = false;
 	mt6382_snapshot(m, "after power-off");
 	ret = mt6382_reinit_reset(m);
@@ -1827,6 +2000,13 @@ static int mt6382_reinit_once(struct mt6382 *m, bool *panel_touched)
 		m->tx_writes = false;
 		if (!m->panel->prepared)
 			ret = -EIO;
+	}
+	if (!ret) {
+		ret = mt6382_panel_check_power_mode(m);
+		if (ret && last) {
+			dev_err(m->dev, "enable: panel state unconfirmed, starting the TX all the same\n");
+			ret = 0;
+		}
 	}
 	if (!ret)
 		ret = MT6382_SEQ(m, tx_video);
@@ -1907,10 +2087,53 @@ static void mt6382_monitor_stop(struct mt6382 *m)
 	cancel_delayed_work_sync(&m->monitor_work);
 }
 
+/*
+ * Power-down after display off: the CRTC stops the host link after the bridge
+ * chain is disabled, so wait for the commit to reach the hardware before the
+ * RX side of the bridge loses its supplies.
+ */
+#define MT6382_OFF_WAIT_MS		1000
+
+static void mt6382_power_off_work(struct work_struct *work)
+{
+	struct mt6382 *m = container_of(work, struct mt6382, power_off_work);
+	struct drm_crtc_commit *commit = m->off_commit;
+	ktime_t t0 = ktime_get();
+	int ret = 0;
+
+	m->off_commit = NULL;
+	if (commit) {
+		if (!wait_for_completion_timeout(&commit->hw_done,
+						 msecs_to_jiffies(MT6382_OFF_WAIT_MS)))
+			dev_warn(m->dev, "power-down: display off commit not done after %u ms\n",
+				 MT6382_OFF_WAIT_MS);
+		drm_crtc_commit_put(commit);
+	}
+
+	if (!m->bridge_off || m->powered_down)
+		return;
+
+	m->recovering = true;
+	if (m->bridge_lost || !mt6382_answers(m))
+		dev_warn(m->dev, "power-down: bridge does not answer, power-off skipped\n");
+	else
+		ret = MT6382_SEQ(m, power_off);
+	m->recovering = false;
+	mutex_lock(&m->lock);
+	m->powered_down = true;
+	mt6382_xo_hold(m, &m->xo_display, false);
+	mutex_unlock(&m->lock);
+	dev_info(m->dev, "power-down: bridge off%s, reference clock released (%lld us)\n",
+		 ret ? " (sequence incomplete)" : "", ktime_us_delta(ktime_get(), t0));
+}
+
 static void mt6382_bridge_pre_enable(struct drm_bridge *bridge,
 				     struct drm_atomic_commit *state)
 {
 	struct mt6382 *m = bridge_to_mt6382(bridge);
+
+	/* a power-down still running from the last display off ends first */
+	flush_work(&m->power_off_work);
 
 	if (m->takeover_pending) {
 		/*
@@ -1924,8 +2147,13 @@ static void mt6382_bridge_pre_enable(struct drm_bridge *bridge,
 	if (m->bridge_off) {
 		unsigned int attempt, retries = READ_ONCE(reinit_retries);
 		bool panel_touched = false;
+		ktime_t t0 = ktime_get();
 		int ret = -EINVAL;
 
+		if (!m->xo_display) {
+			mt6382_xo_hold(m, &m->xo_display, true);
+			fsleep(MT6382_XO_SETTLE_US);
+		}
 		if (m->trace) {
 			unsigned int run = m->trace->run + 1;
 
@@ -1934,11 +2162,17 @@ static void mt6382_bridge_pre_enable(struct drm_bridge *bridge,
 		}
 		m->recovering = true;
 		for (attempt = 0; attempt <= retries; attempt++) {
-			if (attempt)
+			if (attempt) {
 				dev_warn(m->dev, "enable: re-initialisation attempt %u of %u\n",
 					 attempt + 1, retries + 1);
-			ret = mt6382_reinit_once(m, &panel_touched);
-			if (!ret || panel_touched)
+				if (panel_touched) {
+					m->tx_writes = true;
+					drm_panel_unprepare(m->panel);
+					m->tx_writes = false;
+				}
+			}
+			ret = mt6382_reinit_once(m, &panel_touched, attempt == retries);
+			if (!ret)
 				break;
 		}
 		m->recovering = false;
@@ -1951,12 +2185,13 @@ static void mt6382_bridge_pre_enable(struct drm_bridge *bridge,
 			return;
 		}
 		m->bridge_off = false;
-		dev_info(m->dev, "enable: bridge and panel re-initialised, TX in video mode\n");
+		dev_info(m->dev, "enable: bridge and panel re-initialised, TX in video mode (%lld ms)\n",
+			 ktime_ms_delta(ktime_get(), t0));
 		return;
 	}
 
 	if (!mt6382_tx_video_running(m))
-		dev_err(m->dev, "enable: bridge not running (reinit=0 or allow_writes=0 when it was switched off), the panel stays dark\n");
+		dev_err(m->dev, "enable: bridge not running, the panel stays dark\n");
 	else
 		dev_info(m->dev, "enable: bridge still running, link restarted by the host\n");
 }
@@ -2011,33 +2246,59 @@ static void mt6382_bridge_disable(struct drm_bridge *bridge,
 	bool path_reset = READ_ONCE(recover) && mt6382_path_reset(m, state);
 
 	/*
-	 * Without reinit, "off" is the backlight only: panel and bridge stay
-	 * powered, the host link stops. With reinit (and allow_writes) the TX
-	 * stops and goes to command mode while the host still sends video,
-	 * then the panel gets display off / sleep in through the TX command
-	 * queue and loses its supplies. The bridge itself is powered down at
-	 * the next enable, right before it is brought up again: only then the
-	 * host lanes are known to be in LP-11 (the CRTC is disabled after the
-	 * bridge chain, there is no later bridge hook).
+	 * With power_down off, "off" is the backlight only: panel and bridge
+	 * stay powered, the host link stops. Otherwise the TX stops and goes
+	 * to command mode while the host still sends video, then the panel
+	 * gets display off / sleep in through the TX command queue and loses
+	 * its bias. A display off powers the bridge down after the host has
+	 * stopped (post_disable); a path reset powers it down right before it
+	 * is brought up again at the next enable, the host lanes are in LP-11
+	 * then.
 	 */
 	mt6382_monitor_stop(m);
 	drm_panel_disable(m->panel);
-	if (!path_reset && (!READ_ONCE(reinit) || !READ_ONCE(allow_writes)))
+	m->power_off_pending = false;
+	if (!path_reset && !READ_ONCE(power_down))
 		return;
 
 	m->recovering = true;
-	m->bridge_lost = path_reset && !mt6382_answers(m);
+	m->bridge_lost = path_reset ? !mt6382_answers(m) : false;
 	if (m->bridge_lost)
 		dev_warn(m->dev, "disable: bridge does not answer, panel off without commands\n");
-	else if (MT6382_SEQ(m, tx_command))
+	else if (!m->bridge_off && MT6382_SEQ(m, tx_command))
 		dev_warn(m->dev, "disable: TX stop failed, switching the panel off anyway\n");
 	m->tx_writes = true;
 	drm_panel_unprepare(m->panel);
 	m->tx_writes = false;
 	m->recovering = false;
 	m->bridge_off = true;
+	m->power_off_pending = !path_reset;
 	dev_info(m->dev, "disable: TX stopped, panel off (%s)\n",
-		 path_reset ? "path reset, bridge and panel are set up again" : "reinit");
+		 path_reset ? "path reset, bridge and panel are set up again" :
+			      "power-down follows");
+}
+
+static void mt6382_bridge_post_disable(struct drm_bridge *bridge,
+				       struct drm_atomic_commit *state)
+{
+	struct mt6382 *m = bridge_to_mt6382(bridge);
+	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_connector *conn;
+
+	if (!m->power_off_pending)
+		return;
+	m->power_off_pending = false;
+
+	/* the work of an earlier display off has ended: pre_enable flushed it */
+	conn = drm_atomic_get_old_connector_for_encoder(state, m->bridge.encoder);
+	conn_state = conn ? drm_atomic_get_old_connector_state(state, conn) : NULL;
+	crtc_state = conn_state && conn_state->crtc ?
+		     drm_atomic_get_new_crtc_state(state, conn_state->crtc) : NULL;
+	if (crtc_state && crtc_state->commit)
+		m->off_commit = drm_crtc_commit_get(crtc_state->commit);
+	/* not freezable: system suspend switches the display off after the freezer */
+	queue_work(system_wq, &m->power_off_work);
 }
 
 static const struct drm_bridge_funcs mt6382_bridge_funcs = {
@@ -2048,6 +2309,7 @@ static const struct drm_bridge_funcs mt6382_bridge_funcs = {
 	.atomic_pre_enable = mt6382_bridge_pre_enable,
 	.atomic_enable = mt6382_bridge_enable,
 	.atomic_disable = mt6382_bridge_disable,
+	.atomic_post_disable = mt6382_bridge_post_disable,
 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
 	.atomic_create_state = drm_atomic_helper_bridge_create_state,
@@ -2078,7 +2340,7 @@ static void mt6382_drm_work(struct work_struct *work)
 		m->tx_running = mt6382_tx_video_running(m);
 		if (m->tx_running) {
 			m->takeover_pending = true;
-		} else if (READ_ONCE(recover) || (READ_ONCE(reinit) && READ_ONCE(allow_writes))) {
+		} else if (READ_ONCE(recover) || READ_ONCE(power_down)) {
 			/* e.g. the MM power domain was cycled: full bring-up at the first enable */
 			dev_info(dev, "drm: bridge not running as lk leaves it, first enable re-initialises it\n");
 			m->bridge_off = true;
@@ -2166,6 +2428,7 @@ static int mt6382_drm_init(struct mt6382 *m)
 	INIT_DELAYED_WORK(&m->drm_work, mt6382_drm_work);
 	INIT_DELAYED_WORK(&m->monitor_work, mt6382_monitor_work);
 	INIT_WORK(&m->reset_work, mt6382_reset_work);
+	INIT_WORK(&m->power_off_work, mt6382_power_off_work);
 
 	m->soc_host_node = of_graph_get_remote_node(np, 0, -1);
 	m->panel_node = of_get_child_by_name(np, "panel");
@@ -2202,6 +2465,11 @@ static void mt6382_drm_remove(void *data)
 	cancel_delayed_work_sync(&m->drm_work);
 	cancel_delayed_work_sync(&m->monitor_work);
 	cancel_work_sync(&m->reset_work);
+	cancel_work_sync(&m->power_off_work);
+	if (m->off_commit) {
+		drm_crtc_commit_put(m->off_commit);
+		m->off_commit = NULL;
+	}
 	if (m->dsi) {
 		mipi_dsi_detach(m->dsi);
 		mipi_dsi_device_unregister(m->dsi);
@@ -2221,6 +2489,13 @@ static void mt6382_restore_controller_data(void *data)
 	struct mt6382 *m = data;
 
 	m->spi->controller_data = m->orig_controller_data;
+}
+
+static void mt6382_xo_release(void *data)
+{
+	struct mt6382 *m = data;
+
+	mt6382_xo_hold(m, &m->xo_display, false);
 }
 
 static void mt6382_debugfs_remove(void *data)
@@ -2277,7 +2552,13 @@ static void mt6382_dump_regs(struct mt6382 *m)
 /*
  * NFC clock output. The bridge forwards its 26 MHz reference to an NFC
  * controller while NFC_CK_OUT_EN is set; the controller requests the clock on
- * a GPIO. Only this bit is changed, under m->lock.
+ * a GPIO. CKBUF_CTRL is written as a whole like the vendor driver does
+ * (0x02 or 0x22), under m->lock.
+ *
+ * The output needs a powered bridge: with the bridge powered down (display
+ * off) the NFC controller does not get a usable clock even with the reference
+ * clock on, and the SPI slave reads garbage without it. The request is then
+ * only recorded; the bring-up sets the output from the request line again.
  *
  * The request line is a level interrupt whose polarity is the opposite of the
  * level followed last. A change during the update, while the interrupt is
@@ -2287,25 +2568,35 @@ static void mt6382_dump_regs(struct mt6382 *m)
 static int mt6382_nfc_clk_follow_locked(struct mt6382 *m, int *raw)
 {
 	bool on;
-	u32 v, nv;
+	u32 v, want;
 	int ret;
 
 	*raw = gpiod_get_raw_value_cansleep(m->nfc_clkreq);
 	if (*raw < 0)
 		return *raw;
 	on = *raw ^ gpiod_is_active_low(m->nfc_clkreq);
+	want = MT6382_CKBUF_INIT | (on ? MT6382_CKBUF_NFC_CK_OUT_EN : 0);
 
-	ret = mt6382_read32_locked(m, MT6382_REG_CKBUF_CTRL, &v);
+	if (m->powered_down)
+		goto done;
+	if (m->ckbuf_known) {
+		if (on == m->nfc_clk_on)
+			goto done;
+	} else {
+		/* first call at probe: the register as the bootloader left it */
+		ret = mt6382_read32_locked(m, MT6382_REG_CKBUF_CTRL, &v);
+		if (!ret && v == want) {
+			m->ckbuf_known = true;
+			goto done;
+		}
+	}
+	m->scoped_write = true;
+	ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, want);
+	m->scoped_write = false;
 	if (ret)
 		return ret;
-	nv = on ? v | MT6382_CKBUF_NFC_CK_OUT_EN : v & ~MT6382_CKBUF_NFC_CK_OUT_EN;
-	if (nv != v) {
-		m->scoped_write = true;
-		ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL, nv);
-		m->scoped_write = false;
-		if (ret)
-			return ret;
-	}
+	m->ckbuf_known = true;
+done:
 	m->nfc_clk_on = on;
 	return 0;
 }
@@ -2378,12 +2669,16 @@ err:
  * The SPI controller is suspended after and resumed before the bridge. Keep
  * the clock request interrupt off in between, so that its thread does not
  * access a suspended controller; a change in the meantime stays pending at
- * the level interrupt and is followed on resume.
+ * the level interrupt and is followed on resume. The NFC output and its
+ * reference clock stay as last requested. The display was switched off in
+ * the prepare phase (DRM); its power-down ends here at the latest.
  */
 static int mt6382_suspend(struct device *dev)
 {
 	struct mt6382 *m = dev_get_drvdata(dev);
 
+	if (m->soc_host_node)
+		flush_work(&m->power_off_work);
 	if (m->nfc_clkreq_irq)
 		disable_irq(m->nfc_clkreq_irq);
 	return 0;
@@ -2444,6 +2739,18 @@ static int mt6382_probe(struct spi_device *spi)
 	ret = mt6382_apply_spi_settings(m);
 	if (ret)
 		return dev_err_probe(dev, ret, "spi_setup failed\n");
+
+	/*
+	 * Reference clock: on as the bootloader left it for the running
+	 * bridge; the display reference is only dropped by a power-down.
+	 */
+	m->xo = devm_clk_get_optional(dev, NULL);
+	if (IS_ERR(m->xo))
+		return dev_err_probe(dev, PTR_ERR(m->xo), "reference clock\n");
+	mt6382_xo_hold(m, &m->xo_display, true);
+	ret = devm_add_action_or_reset(dev, mt6382_xo_release, m);
+	if (ret)
+		return ret;
 
 	m->regmap = devm_regmap_init(dev, NULL, m, &mt6382_regmap_config);
 	if (IS_ERR(m->regmap))
