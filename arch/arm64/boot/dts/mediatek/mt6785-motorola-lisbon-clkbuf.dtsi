@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Motorola Moto G60s (lisbon): 26 MHz clock buffers of the MT6359.
+ *
+ * XO_EXTBUF3 feeds the MT6382 bridge, which forwards it to the NFC controller. The bootloader
+ * leaves it under software control and on. The bridge driver keeps it on while the bridge is
+ * powered and releases it while the display is off.
+ */
+
+#include <dt-bindings/clock/mediatek,mt6359-clk.h>
+
+&pmic {
+	mt6359_clk: clocks {
+		compatible = "mediatek,mt6359-clk";
+		#clock-cells = <1>;
+	};
+};
+
+&mt6382 {
+	clocks = <&mt6359_clk MT6359_CLK_XO_EXTBUF3>;
+};
