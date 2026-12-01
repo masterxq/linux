@@ -21,9 +21,11 @@
  * panel keeps running. With a "panel" phandle the driver follows the panel
  * (drm_panel_follower): the display reset and bias of a panel power cycle
  * also reset the touch part of the chip and wipe its firmware RAM, so touch
- * stops before the panel is unprepared and downloads the firmware again once
- * the panel is enabled. A panel that only appears later (display stack
- * started at run time) is looked up again for a while.
+ * stops and puts the controller into deep sleep before the panel is
+ * unprepared (it keeps its logic supply while the panel is off), and
+ * downloads the firmware again once the panel is enabled. A panel that only
+ * appears later (display stack started at run time) is looked up again for a
+ * while.
  */
 
 #include <linux/bitfield.h>
@@ -80,6 +82,14 @@ static const u8 ili_ice_close[] = { 0x1b, 0x62, 0x10, 0x18 };
 /* Firmware commands (normal mode) */
 #define ILI_CMD_MODE_CTRL	0xf0
 #define ILI_DATA_FORMAT_DEMO	0x00
+
+/* function control: { 0x01, function, value } */
+#define ILI_CMD_FUNC_CTRL	0x01
+#define ILI_FUNC_SENSE		0x01
+#define ILI_SENSE_STOP		0x00
+#define ILI_FUNC_SLEEP		0x02
+#define ILI_SLEEP_DEEP_IN	0x03
+#define ILI_SENSE_STOP_MS	20
 
 /* Report packets */
 #define ILI_PID_DEMO		0x5a
@@ -797,16 +807,44 @@ static void ili_panel_stop(struct ili_tddi *ts)
 	ts->panel_off = true;
 }
 
+/*
+ * Deep sleep before the panel goes off: the touch part keeps its logic supply
+ * while the display is off. Firmware with a core older than 1.4.3 has to stop
+ * sensing first. The next firmware download starts with a reset.
+ */
+static void ili_deep_sleep(struct ili_tddi *ts)
+{
+	u8 cmd[3] = { ILI_CMD_FUNC_CTRL, ILI_FUNC_SLEEP, ILI_SLEEP_DEEP_IN };
+	int ret = 0;
+
+	mutex_lock(&ts->lock);
+	if (ts->core_ver < ILI_CORE_VER_1430) {
+		static const u8 stop[] = { ILI_CMD_FUNC_CTRL, ILI_FUNC_SENSE, ILI_SENSE_STOP };
+
+		ret = ili_write(ts, stop, sizeof(stop));
+		msleep(ILI_SENSE_STOP_MS);
+	}
+	if (!ret)
+		ret = ili_write(ts, cmd, sizeof(cmd));
+	mutex_unlock(&ts->lock);
+	if (ret)
+		dev_warn(&ts->spi->dev, "deep sleep: %d\n", ret);
+}
+
 static int ili_panel_unpreparing(struct drm_panel_follower *follower)
 {
 	struct ili_tddi *ts = container_of(follower, struct ili_tddi, follower);
+	bool running;
 
 	/* a reload still queued from the last enable is pointless now; IRQ stays off then */
 	cancel_work_sync(&ts->resume_work);
 	if (ts->panel_off)
 		return 0;
 	/* the panel is about to lose bias and get reset: stop before the chip vanishes */
+	running = READ_ONCE(ts->running);
 	ili_panel_stop(ts);
+	if (running)
+		ili_deep_sleep(ts);
 	dev_dbg(&ts->spi->dev, "panel off, touch stopped\n");
 	return 0;
 }
