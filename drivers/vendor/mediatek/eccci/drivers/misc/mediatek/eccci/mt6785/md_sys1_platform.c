@@ -481,6 +481,7 @@ int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
 
 void ccci_modem_remove(struct platform_device *dev)
 {
+	device_init_wakeup(&dev->dev, false);
 }
 
 void ccci_modem_shutdown(struct platform_device *dev)

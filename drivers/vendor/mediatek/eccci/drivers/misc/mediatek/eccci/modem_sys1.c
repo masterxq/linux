@@ -23,6 +23,7 @@
 #include <linux/kthread.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
+#include <linux/pm_wakeup.h>
 #include <linux/timer.h>
 #include <linux/fs.h>
 #include <linux/netdevice.h>
@@ -1445,6 +1446,8 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 	md->hw_info = md_hw;
 
 	md->plat_dev = plat_dev;
+	/* lisbon: wakeup source for wake-ups by the modem */
+	device_init_wakeup(&plat_dev->dev, true);
 	md->plat_dev->dev.dma_mask = &cldma_dmamask;
 	md->plat_dev->dev.coherent_dma_mask = cldma_dmamask;
 	md->ops = &md_cd_ops;
@@ -1515,11 +1518,44 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 	return 0;
 }
 
+/*
+ * lisbon: an interrupt of the modem that is pending when the system resumes
+ * woke it (a wake-up interrupt that fires in system suspend stays disabled and
+ * pending until the interrupt core replays it after the noirq resume phase).
+ * Report the wake-up on the modem device: its wakeup source then tells user
+ * space that the modem woke the system.
+ */
+static bool lisbon_md_irq_pending(unsigned int irq)
+{
+	bool pending = false;
+
+	return irq && !irq_get_irqchip_state(irq, IRQCHIP_STATE_PENDING, &pending) &&
+	       pending;
+}
+
+static int lisbon_md_pm_resume_noirq(struct device *device)
+{
+	struct ccci_modem *md = (struct ccci_modem *)device->platform_data;
+	struct md_ccif_ctrl *ccif =
+		(struct md_ccif_ctrl *)ccci_hif_get_by_id(CCIF_HIF_ID);
+	struct md_sys1_info *md_info;
+
+	if (md && device_may_wakeup(device)) {
+		md_info = (struct md_sys1_info *)md->private_data;
+		if ((ccif && lisbon_md_irq_pending(ccif->ccif_irq_id)) ||
+		    (md_info && lisbon_md_irq_pending(md_info->ap_ccif_irq_id)) ||
+		    lisbon_md_irq_pending(md->md_wdt_irq_id))
+			pm_wakeup_dev_event(device, 0, false);
+	}
+
+	return ccci_modem_pm_resume_noirq(device);
+}
+
 static const struct dev_pm_ops ccci_modem_pm_ops = {
 	.suspend = ccci_modem_pm_sleep,
 	.resume = ccci_modem_pm_resume,
 	.suspend_noirq = ccci_modem_pm_suspend_noirq,
-	.resume_noirq = ccci_modem_pm_resume_noirq,
+	.resume_noirq = lisbon_md_pm_resume_noirq,
 	.freeze = ccci_modem_pm_suspend,
 	.thaw = ccci_modem_pm_resume,
 	.poweroff = ccci_modem_pm_suspend,
