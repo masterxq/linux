@@ -73,6 +73,19 @@
 	regulator-always-on;
 };
 
+/*
+ * VPROC1 (cluster L, cpu6-7) and VPROC2 (cluster LL, cpu0-5, and the CCI) power the running
+ * CPUs. CPU DVFS only scales their voltage, and without a bound cpufreq driver they have no
+ * consumer; switching them off as unused stops the CPUs.
+ */
+&mt6359_vproc1_buck_reg {
+	regulator-always-on;
+};
+
+&mt6359_vproc2_buck_reg {
+	regulator-always-on;
+};
+
 &ssusb {
 	vusb33-supply = <&mt6359_vusb_ldo_reg>;
 };
