@@ -259,10 +259,16 @@ MODULE_PARM_DESC(loop_delay_us, "test aid: delay before the next sleep after a P
 static bool loop_sspm = true;
 module_param(loop_sspm, bool, 0644);
 MODULE_PARM_DESC(loop_sspm, "test aid: SSPM resume and suspend between two sleeps of one suspend");
+
+static unsigned int pending_test;
+module_param(pending_test, uint, 0644);
+MODULE_PARM_DESC(pending_test,
+		 "test aid: mark this interrupt pending before the second sleep of the next suspend (once)");
 #else
 #define pcm_wdt_test	false
 #define loop_delay_us	0U
 #define loop_sspm	true
+#define pending_test	0U
 #endif
 
 static void __iomem *sspm_mbox;
@@ -618,6 +624,11 @@ static int mt6785_spm_enter(suspend_state_t state)
 			break;
 		if (READ_ONCE(loop_delay_us))
 			udelay(READ_ONCE(loop_delay_us));
+		if (pending_test && last.sleeps == 1) {
+			pr_emerg("pending_test: interrupt %u pending before sleep 2: %d\n", pending_test,
+				 irq_set_irqchip_state(pending_test, IRQCHIP_STATE_PENDING, true));
+			WRITE_ONCE(pending_test, 0);
+		}
 	}
 
 	return ret;
