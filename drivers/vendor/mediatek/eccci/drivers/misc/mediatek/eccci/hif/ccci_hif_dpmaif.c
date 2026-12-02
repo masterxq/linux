@@ -3870,13 +3870,17 @@ int dpmaif_late_init(unsigned char hif_id)
 			dpmaif_ctrl->dpmaif_irq_id, ret);
 		return ret;
 	}
-#ifdef MT6297
+	/*
+	 * lisbon: received data must wake the system like the CCIF interrupts.
+	 * On MT6785 the DPMAIF interrupt reaches the SPM as its own wake-up
+	 * event (AP2AP peer); the SPM driver arms the events of interrupts
+	 * enabled for wake-up only.
+	 */
 	ret = irq_set_irq_wake(dpmaif_ctrl->dpmaif_irq_id, 1);
 	if (ret)
 		CCCI_ERROR_LOG(dpmaif_ctrl->md_id, TAG,
 			"irq_set_irq_wake dpmaif irq(%d) error %d\n",
 			dpmaif_ctrl->dpmaif_irq_id, ret);
-#endif
 	atomic_set(&dpmaif_ctrl->dpmaif_irq_enabled, 1); /* init */
 	dpmaif_disable_irq(dpmaif_ctrl);
 
