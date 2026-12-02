@@ -126,6 +126,7 @@
 #define WAKE_MD2AP_PEER			BIT(23)
 #define WAKE_MD1_WDT			BIT(25)
 #define WAKE_AP2AP_PEER			BIT(26)
+#define WAKE_SPM_CPU			BIT(28)	/* the TF-A request to sleep, still set at the wake-up */
 
 /* events of blocks with a Linux interrupt; all others follow the firmware default */
 #define WAKE_DEVICE_EVENTS		(WAKE_KP | WAKE_CONN2AP | WAKE_EINT | WAKE_CONN_WDT | \
@@ -614,7 +615,7 @@ static int mt6785_spm_enter(suspend_state_t state)
 		last.valid = true;
 
 		/* only the PCM timer: no device asked for the system */
-		again = !ret && (last.events & sleep_wake_src) == WAKE_PCM_TIMER;
+		again = !ret && (last.events & sleep_wake_src & ~WAKE_SPM_CPU) == WAKE_PCM_TIMER;
 		if (again && left) {
 			if (left <= last.sleep_ticks + PCM_WAKE_SLACK) {
 				last.rtc_alarm = true;
