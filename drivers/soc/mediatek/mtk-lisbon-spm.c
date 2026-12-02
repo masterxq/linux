@@ -520,9 +520,10 @@ static int mt6785_spm_sleep(u32 timer)
 	arm_smccc_smc(MTK_SIP_SPM_SUSPEND_ARGS, flags, READ_ONCE(pcm_flags1),
 		      timer, READ_ONCE(resources), 0, 0, 0, &res);
 
-	pr_debug("enter 0x%08x: flags 0x%08x 0x%08x timer %u wake 0x%08x, PC_STA 0x%08x SW_FLAG_0 0x%08x\n",
-		 READ_ONCE(suspend_state), flags, READ_ONCE(pcm_flags1), timer,
-		 sleep_wake_src, mt6785_spm_read(SPM_PC_STA), mt6785_spm_read(SPM_SW_FLAG_0));
+	pm_pr_dbg("spm sleep %u: enter 0x%08x, flags 0x%08x 0x%08x, timer %u, wake 0x%08x, SSPM %d, PC_STA 0x%08x, SW_FLAG_0 0x%08x\n",
+		  last.sleeps + 1, READ_ONCE(suspend_state), flags, READ_ONCE(pcm_flags1), timer,
+		  sleep_wake_src, last.sspm_suspend, mt6785_spm_read(SPM_PC_STA),
+		  mt6785_spm_read(SPM_SW_FLAG_0));
 
 	ret = psci_cpu_suspend_enter(READ_ONCE(suspend_state));
 
@@ -541,6 +542,10 @@ static int mt6785_spm_sleep(u32 timer)
 	last.debug0 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_0);
 	last.debug1 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_1);
 	last.ret = ret;
+
+	pm_pr_dbg("spm sleep %u: woke %d, events 0x%08x, %u ticks, 26 MHz off %u, debug 0x%08x 0x%08x, SSPM %d, PC_STA 0x%08x\n",
+		  last.sleeps + 1, ret, last.events, last.sleep_ticks, last.off26m_ticks,
+		  last.debug0, last.debug1, last.sspm_resume, mt6785_spm_read(SPM_PC_STA));
 
 	return ret;
 }
