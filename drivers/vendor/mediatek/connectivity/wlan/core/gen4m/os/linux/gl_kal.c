@@ -8319,16 +8319,21 @@ kalGetIPv4Address(struct net_device *prDev,
 }
 
 #if IS_ENABLED(CONFIG_IPV6)
+/*
+ * The firmware answers neighbour solicitations for the addresses it got and
+ * keeps only a few of them. Neighbours probe the link-local address most
+ * often (routers use it for their own reachability checks), so it comes first,
+ * then the other addresses in the order of the device list.
+ */
 u_int8_t
 kalGetIPv6Address(struct net_device *prDev,
 		  uint32_t u4MaxNumOfAddr, uint8_t *pucIpv6Addrs,
 		  uint32_t *pu4NumOfIpv6Addr)
 {
 	uint32_t u4NumIPv6 = 0;
-	uint32_t u4AddrLen = IPV6_ADDR_LEN;
 	struct inet6_ifaddr *prIfa;
+	int pass;
 
-	/* 4 <1> Sanity check of netDevice */
 	if (!prDev || !(prDev->ip6_ptr)) {
 		DBGLOG(INIT, INFO,
 		       "IPv6 address is not available for dev(0x%p)\n", prDev);
@@ -8337,32 +8342,25 @@ kalGetIPv6Address(struct net_device *prDev,
 		return FALSE;
 	}
 
+	for (pass = 0; pass < 2; pass++) {
+		LIST_FOR_EACH_IPV6_ADDR(prIfa, prDev->ip6_ptr) {
+			bool fgLinkLocal = ipv6_addr_src_scope(&prIfa->addr) ==
+					   IPV6_ADDR_SCOPE_LINKLOCAL;
 
-	/* 4 <2> copy the IPv6 address */
-	LIST_FOR_EACH_IPV6_ADDR(prIfa, prDev->ip6_ptr) {
-		if (ipv6_addr_src_scope(&prIfa->addr) ==
-					IPV6_ADDR_SCOPE_LINKLOCAL
-				&& u4NumIPv6 > 0) {
-			int32_t i = 0;
-
-			for (i = u4NumIPv6 - 1; i >= 0; i--) {
-				kalMemCopy(&pucIpv6Addrs[(i + 1) * u4AddrLen],
-					&pucIpv6Addrs[i * u4AddrLen],
-					u4AddrLen);
-			}
-			kalMemCopy(&pucIpv6Addrs[0], &prIfa->addr, u4AddrLen);
-		} else {
-			kalMemCopy(&pucIpv6Addrs[u4NumIPv6 * u4AddrLen],
-				   &prIfa->addr, u4AddrLen);
+			if (u4NumIPv6 >= u4MaxNumOfAddr)
+				break;
+			if (fgLinkLocal != (pass == 0))
+				continue;
+			if (prIfa->flags & IFA_F_TENTATIVE)
+				continue;
+			kalMemCopy(&pucIpv6Addrs[u4NumIPv6 * IPV6_ADDR_LEN],
+				   &prIfa->addr, IPV6_ADDR_LEN);
+			DBGLOG(INIT, INFO,
+			       "IPv6 addr [%u] scope [%u][" IPV6STR "]\n",
+			       u4NumIPv6, ipv6_addr_src_scope(&prIfa->addr),
+			       IPV6TOSTR(&prIfa->addr));
+			u4NumIPv6++;
 		}
-		DBGLOG(INIT, INFO,
-			"IPv6 addr [%u] scope [%u][" IPV6STR "]\n", u4NumIPv6,
-			ipv6_addr_src_scope(&prIfa->addr),
-			IPV6TOSTR(&prIfa->addr));
-
-		if ((u4NumIPv6 + 1) >= u4MaxNumOfAddr)
-			break;
-		u4NumIPv6++;
 	}
 
 	*pu4NumOfIpv6Addr = u4NumIPv6;
