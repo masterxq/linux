@@ -45,11 +45,13 @@
 
 #define pr_fmt(fmt) "mt6785-spm: " fmt
 
+#include <clocksource/arm_arch_timer.h>
 #include <linux/alarmtimer.h>
 #include <linux/arm-smccc.h>
 #include <linux/bits.h>
 #include <linux/cpumask.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -200,6 +202,8 @@ struct mt6785_spm_status {
 	int ret;		/* CPU_SUSPEND result */
 	int sspm_suspend;	/* SSPM answers */
 	int sspm_resume;
+	u64 woke_at;		/* arch counter at the last wake-up */
+	u64 gap_min;		/* shortest wake-up to next entry, arch counter ticks */
 	bool valid;
 };
 
@@ -248,8 +252,17 @@ static bool pcm_wdt_test;
 module_param(pcm_wdt_test, bool, 0644);
 MODULE_PARM_DESC(pcm_wdt_test,
 		 "test aid: sleep without the PCM timer wake-up, the PCM watchdog must reset after 31 s");
+static unsigned int loop_delay_us;
+module_param(loop_delay_us, uint, 0644);
+MODULE_PARM_DESC(loop_delay_us, "test aid: delay before the next sleep after a PCM timer wake-up");
+
+static bool loop_sspm = true;
+module_param(loop_sspm, bool, 0644);
+MODULE_PARM_DESC(loop_sspm, "test aid: SSPM resume and suspend between two sleeps of one suspend");
 #else
 #define pcm_wdt_test	false
+#define loop_delay_us	0U
+#define loop_sspm	true
 #endif
 
 static void __iomem *sspm_mbox;
@@ -500,7 +513,7 @@ static int mt6785_spm_prepare_late(void)
 }
 
 /* one SPM sleep of at most @timer PCM ticks; the result in last */
-static int mt6785_spm_sleep(u32 timer)
+static int mt6785_spm_sleep(u32 timer, bool sspm_suspend)
 {
 	struct arm_smccc_res res;
 	unsigned int i;
@@ -508,10 +521,10 @@ static int mt6785_spm_sleep(u32 timer)
 	int ret;
 
 	flags = READ_ONCE(pcm_flags);
-	if (sspm_mbox)
-		last.sspm_suspend = mt6785_spm_sspm_cmd(SSPM_CMD_SUSPEND);
-	else
+	if (!sspm_mbox)
 		flags |= SPM_FLAG_DISABLE_SSPM_SRAM_SLEEP;
+	else if (sspm_suspend)
+		last.sspm_suspend = mt6785_spm_sspm_cmd(SSPM_CMD_SUSPEND);
 
 	/* power domains left on by Linux stay on through the sleep */
 	last.pwr_status = mt6785_spm_read(SPM_PWR_STATUS);
@@ -525,15 +538,20 @@ static int mt6785_spm_sleep(u32 timer)
 		  sleep_wake_src, last.sspm_suspend, mt6785_spm_read(SPM_PC_STA),
 		  mt6785_spm_read(SPM_SW_FLAG_0));
 
+	if (last.sleeps) {
+		u64 gap = arch_timer_read_counter() - last.woke_at;
+
+		if (!last.gap_min || gap < last.gap_min)
+			last.gap_min = gap;
+	}
+
 	ret = psci_cpu_suspend_enter(READ_ONCE(suspend_state));
+	last.woke_at = arch_timer_read_counter();
 
 	/* request state of the wake-up itself, before the SSPM runs again */
 	last.reg13 = mt6785_spm_read(SPM_PCM_REG13_DATA);
 	for (i = 0; i < ARRAY_SIZE(last.req_sta); i++)
 		last.req_sta[i] = mt6785_spm_read(SPM_SRC_REQ_STA(i));
-
-	if (sspm_mbox)
-		last.sspm_resume = mt6785_spm_sspm_cmd(SSPM_CMD_RESUME);
 
 	last.events = mt6785_spm_read(SPM_SW_RSV_0);
 	last.misc = mt6785_spm_read(SPM_SW_RSV_5);
@@ -543,9 +561,9 @@ static int mt6785_spm_sleep(u32 timer)
 	last.debug1 = mt6785_spm_read(SPM_PCM_WDT_LATCH_SPARE_1);
 	last.ret = ret;
 
-	pm_pr_dbg("spm sleep %u: woke %d, events 0x%08x, %u ticks, 26 MHz off %u, debug 0x%08x 0x%08x, SSPM %d, PC_STA 0x%08x\n",
+	pm_pr_dbg("spm sleep %u: woke %d, events 0x%08x, %u ticks, 26 MHz off %u, debug 0x%08x 0x%08x, PC_STA 0x%08x\n",
 		  last.sleeps + 1, ret, last.events, last.sleep_ticks, last.off26m_ticks,
-		  last.debug0, last.debug1, last.sspm_resume, mt6785_spm_read(SPM_PC_STA));
+		  last.debug0, last.debug1, mt6785_spm_read(SPM_PC_STA));
 
 	return ret;
 }
@@ -554,6 +572,8 @@ static int mt6785_spm_enter(suspend_state_t state)
 {
 	u32 period = clamp(READ_ONCE(wake_period), 1U, PCM_TIMER_MAX / PCM_32K_HZ) * PCM_32K_HZ;
 	u64 left = rtc_alarm_ticks;
+	bool sspm_suspended = false;
+	bool again;
 	u32 timer;
 	int ret;
 
@@ -565,28 +585,39 @@ static int mt6785_spm_enter(suspend_state_t state)
 	last.sleeps = 0;
 	last.rtc_alarm = false;
 	last.wake_src = sleep_wake_src;
+	last.gap_min = 0;
 
 	for (;;) {
 		timer = pcm_wdt_test ? PCM_32K_HZ : period;
 		if (left && left < timer)
 			timer = left;
 
-		ret = mt6785_spm_sleep(timer);
+		ret = mt6785_spm_sleep(timer, !sspm_suspended);
+		sspm_suspended = !!sspm_mbox;
 		last.asleep_ticks += last.sleep_ticks;
 		last.off26m_total += last.off26m_ticks;
 		last.sleeps++;
 		last.valid = true;
 
 		/* only the PCM timer: no device asked for the system */
-		if (ret || (last.events & sleep_wake_src) != WAKE_PCM_TIMER)
-			break;
-		if (left) {
+		again = !ret && (last.events & sleep_wake_src) == WAKE_PCM_TIMER;
+		if (again && left) {
 			if (left <= last.sleep_ticks + PCM_WAKE_SLACK) {
 				last.rtc_alarm = true;
-				break;
+				again = false;
+			} else {
+				left -= last.sleep_ticks;
 			}
-			left -= last.sleep_ticks;
 		}
+
+		if (sspm_suspended && (!again || READ_ONCE(loop_sspm))) {
+			last.sspm_resume = mt6785_spm_sspm_cmd(SSPM_CMD_RESUME);
+			sspm_suspended = false;
+		}
+		if (!again)
+			break;
+		if (READ_ONCE(loop_delay_us))
+			udelay(READ_ONCE(loop_delay_us));
 	}
 
 	return ret;
@@ -642,6 +673,9 @@ static void mt6785_spm_finish(void)
 		last.req_sta[2], last.req_sta[3], last.req_sta[4], last.sspm_suspend,
 		last.sspm_resume);
 	pr_info("power status at entry 0x%08x 0x%08x\n", last.pwr_status, last.pwr_status_2nd);
+	if (last.gap_min)
+		pm_pr_dbg("shortest wake-up to sleep %llu us\n",
+			  div_u64(last.gap_min * USEC_PER_SEC, arch_timer_get_rate()));
 }
 
 static const struct platform_suspend_ops mt6785_spm_suspend_ops = {
