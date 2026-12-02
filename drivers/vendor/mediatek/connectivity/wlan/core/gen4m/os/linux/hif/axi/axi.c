@@ -347,9 +347,10 @@ static irqreturn_t mtk_axi_interrupt(int irq, void *dev_instance)
 	connac1_diag_irq();
 	/*
 	 * lisbon: with WoWLAN the line wakes the system; report it as a wakeup
-	 * event of the device so that user space can tell why it woke up
+	 * event of the device so that user space can tell why it woke up. Only
+	 * the interrupt replayed after the noirq phases woke the system.
 	 */
-	if (prGlueInfo->fgIsInSuspendMode && prGlueInfo->rHifInfo.fgIrqWake &&
+	if (connac1_glue_sleeping() && prGlueInfo->rHifInfo.fgIrqWake &&
 	    prGlueInfo->rHifInfo.pdev)
 		pm_wakeup_dev_event(&prGlueInfo->rHifInfo.pdev->dev, 0, false);
 	prGlueInfo->u8HifIntTime = sched_clock();

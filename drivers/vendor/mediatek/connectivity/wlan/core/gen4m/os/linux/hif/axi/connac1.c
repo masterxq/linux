@@ -436,8 +436,35 @@ static int connac1_runtime_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * Between the noirq suspend and the early resume phase the WLAN interrupt is
+ * suspended; it can only fire as the wakeup interrupt, replayed at the end of
+ * the noirq resume phase. Interrupts before (firmware events while the suspend
+ * mode is set up) are no wakeups and must not count as such.
+ */
+static bool connac1_sleeping;
+
+bool connac1_glue_sleeping(void)
+{
+	return READ_ONCE(connac1_sleeping);
+}
+
+static int connac1_suspend_noirq(struct device *dev)
+{
+	WRITE_ONCE(connac1_sleeping, true);
+	return 0;
+}
+
+static int connac1_resume_early(struct device *dev)
+{
+	WRITE_ONCE(connac1_sleeping, false);
+	return 0;
+}
+
 const struct dev_pm_ops connac1_pm_ops = {
 	SET_RUNTIME_PM_OPS(connac1_runtime_suspend, connac1_runtime_resume, NULL)
+	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(connac1_suspend_noirq, NULL)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(NULL, connac1_resume_early)
 };
 
 /* interfaces up hold the function on; the last one down starts the autosuspend delay */
