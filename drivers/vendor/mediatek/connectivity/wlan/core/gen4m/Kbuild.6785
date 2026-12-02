@@ -14,3 +14,7 @@ MTK_ANDROID_EMI := y
 MODULE_NAME := wlan_drv_gen4m_6785
 
 include $(KO_CODE_PATH)/Kbuild.main
+
+# give the IPv6 addresses to the firmware (CMD_ID_SET_IPV6_ADDRESS): it answers
+# neighbour solicitations for them in suspend mode instead of waking the host
+ccflags-y += -DCFG_SUPPORT_SET_IPV6_NETWORK=1
