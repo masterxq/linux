@@ -260,6 +260,10 @@ static bool loop_sspm = true;
 module_param(loop_sspm, bool, 0644);
 MODULE_PARM_DESC(loop_sspm, "test aid: SSPM resume and suspend between two sleeps of one suspend");
 
+static unsigned int period_ms;
+module_param(period_ms, uint, 0644);
+MODULE_PARM_DESC(period_ms, "test aid: longest sleep in ms instead of wake_period (0 = wake_period)");
+
 static unsigned int pending_test;
 module_param(pending_test, uint, 0644);
 MODULE_PARM_DESC(pending_test,
@@ -269,6 +273,7 @@ MODULE_PARM_DESC(pending_test,
 #define loop_delay_us	0U
 #define loop_sspm	true
 #define pending_test	0U
+#define period_ms	0U
 #endif
 
 static void __iomem *sspm_mbox;
@@ -577,6 +582,7 @@ static int mt6785_spm_sleep(u32 timer, bool sspm_suspend)
 static int mt6785_spm_enter(suspend_state_t state)
 {
 	u32 period = clamp(READ_ONCE(wake_period), 1U, PCM_TIMER_MAX / PCM_32K_HZ) * PCM_32K_HZ;
+	unsigned int test_ms = READ_ONCE(period_ms);
 	u64 left = rtc_alarm_ticks;
 	bool sspm_suspended = false;
 	bool again;
@@ -585,6 +591,8 @@ static int mt6785_spm_enter(suspend_state_t state)
 
 	if (num_online_cpus() != 1)
 		return -EBUSY;
+	if (test_ms)
+		period = clamp(test_ms, 1U, 1000U) * PCM_32K_HZ / MSEC_PER_SEC;
 
 	last.asleep_ticks = 0;
 	last.off26m_total = 0;
