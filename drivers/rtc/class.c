@@ -342,6 +342,7 @@ static void rtc_device_get_offset(struct rtc_device *rtc)
 static void devm_rtc_unregister_device(void *data)
 {
 	struct rtc_device *rtc = data;
+	struct wakeup_source *ws;
 
 	mutex_lock(&rtc->ops_lock);
 	/*
@@ -349,10 +350,14 @@ static void devm_rtc_unregister_device(void *data)
 	 * letting any rtc_class_open() users access it again
 	 */
 	rtc_proc_del_device(rtc);
+	ws = rtc->ws;
+	rtc->ws = NULL;
 	if (!test_bit(RTC_NO_CDEV, &rtc->flags))
 		cdev_device_del(&rtc->char_dev, &rtc->dev);
 	rtc->ops = NULL;
 	mutex_unlock(&rtc->ops_lock);
+
+	wakeup_source_unregister(ws);
 }
 
 static void devm_rtc_release_device(void *res)
@@ -428,6 +433,9 @@ int __devm_rtc_register_device(struct module *owner, struct rtc_device *rtc)
 	}
 
 	rtc_proc_add_device(rtc);
+
+	if (!test_bit(RTC_NO_CDEV, &rtc->flags))
+		rtc->ws = wakeup_source_register(&rtc->dev, dev_name(&rtc->dev));
 
 	dev_info(rtc->dev.parent, "registered as %s\n",
 		 dev_name(&rtc->dev));
