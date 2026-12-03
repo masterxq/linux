@@ -89,6 +89,19 @@ config MTK_LISBON_SPM
 	  for wake-up. Debugfs shows the firmware state, the wake-up sources
 	  and the SPM status registers.
 
+config MTK_LISBON_SPM_TEST
+	bool "Test aids for the MT6785 SPM system sleep"
+	depends on MTK_LISBON_SPM
+	help
+	  Module parameters to test the sleep loop of the SPM driver: a
+	  sleep without the PCM timer to check the reset by the PCM
+	  watchdog, a delay and no SSPM handshake between two sleeps of one
+	  suspend, sleeps shorter than a second and an interrupt marked
+	  pending before the second sleep. Each of them changes the sleep
+	  for testing only.
+
+	  If unsure, say N.
+
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"
 	depends on RESET_CONTROLLER
