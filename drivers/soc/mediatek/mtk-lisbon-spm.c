@@ -249,33 +249,26 @@ static unsigned int wake_extra;
 module_param(wake_extra, uint, 0644);
 MODULE_PARM_DESC(wake_extra, "SPM wake-up events added to the ones derived from the wake-up interrupts");
 
-#ifdef CONFIG_PM_SLEEP_DEBUG
+/* test aids, settable only with CONFIG_MTK_LISBON_SPM_TEST */
 static bool pcm_wdt_test;
+static unsigned int loop_delay_us;
+static bool loop_sspm = true;
+static unsigned int period_ms;
+static unsigned int pending_test;
+
+#ifdef CONFIG_MTK_LISBON_SPM_TEST
 module_param(pcm_wdt_test, bool, 0644);
 MODULE_PARM_DESC(pcm_wdt_test,
 		 "test aid: sleep without the PCM timer wake-up, the PCM watchdog must reset after 31 s");
-static unsigned int loop_delay_us;
 module_param(loop_delay_us, uint, 0644);
 MODULE_PARM_DESC(loop_delay_us, "test aid: delay before the next sleep after a PCM timer wake-up");
-
-static bool loop_sspm = true;
 module_param(loop_sspm, bool, 0644);
 MODULE_PARM_DESC(loop_sspm, "test aid: SSPM resume and suspend between two sleeps of one suspend");
-
-static unsigned int period_ms;
 module_param(period_ms, uint, 0644);
 MODULE_PARM_DESC(period_ms, "test aid: longest sleep in ms instead of wake_period (0 = wake_period)");
-
-static unsigned int pending_test;
 module_param(pending_test, uint, 0644);
 MODULE_PARM_DESC(pending_test,
 		 "test aid: mark this interrupt pending before the second sleep of the next suspend (once)");
-#else
-#define pcm_wdt_test	false
-#define loop_delay_us	0U
-#define loop_sspm	true
-#define pending_test	0U
-#define period_ms	0U
 #endif
 
 static void __iomem *sspm_mbox;
