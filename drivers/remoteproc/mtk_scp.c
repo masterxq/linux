@@ -1150,6 +1150,33 @@ static void mt6785_scp_halt(struct mtk_scp *scp)
 	       base + MT8183_SCP_TO_HOST);
 }
 
+/*
+ * State of a core that sent no READY: whether a message is pending towards
+ * the host (an interrupt that did not arrive), what the core requests from the
+ * SPM, whether it sleeps, and the general purpose registers the loader and the
+ * firmware use for their handshakes.
+ */
+static void mt6785_scp_dump(struct mtk_scp *scp, int ret)
+{
+	void __iomem *base = scp->cluster->reg_base;
+	u32 irq_set = 0;
+
+	regmap_read(scp->infracfg, MT6785_INFRA_IRQ_SET, &irq_set);
+	dev_err(scp->dev,
+		"no READY from the SCP: %d (pc %#x %#x, to_host %#x, to_scp %#x, to_spm %#x, sleep %#x, infra_irq %#x)\n",
+		ret, readl(base + MT6785_SCP_DEBUG_PC),
+		readl(base + MT6785_SCP_DEBUG_PC),
+		readl(base + MT8183_SCP_TO_HOST),
+		readl(base + MT8183_HOST_TO_SCP),
+		readl(base + MT6785_SCP_TO_SPM),
+		readl(base + MT6785_SCP_SLEEP_STATUS), irq_set);
+	dev_err(scp->dev, "SCP GPR %#x %#x %#x %#x %#x %#x %#x %#x\n",
+		readl(base + MT6785_SCP_GPR(0)), readl(base + MT6785_SCP_GPR(1)),
+		readl(base + MT6785_SCP_GPR(2)), readl(base + MT6785_SCP_GPR(3)),
+		readl(base + MT6785_SCP_GPR(4)), readl(base + MT6785_SCP_GPR(5)),
+		readl(base + MT6785_SCP_GPR(6)), readl(base + MT6785_SCP_GPR(7)));
+}
+
 static int mt6785_scp_attach(struct rproc *rproc)
 {
 	struct mtk_scp *scp = rproc->priv;
@@ -1196,8 +1223,7 @@ static int mt6785_scp_attach(struct rproc *rproc)
 						   msecs_to_jiffies(MT6785_READY_TIMEOUT_MS));
 	if (timeout <= 0) {
 		ret = timeout ? timeout : -ETIMEDOUT;
-		dev_err(dev, "no READY from the SCP: %d (pc %#x)\n", ret,
-			readl(base + MT6785_SCP_DEBUG_PC));
+		mt6785_scp_dump(scp, ret);
 		mt8183_scp_reset_assert(scp);
 		goto disable_clk;
 	}
