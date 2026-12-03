@@ -159,7 +159,7 @@ int rtc_set_time(struct rtc_device *rtc, struct rtc_time *tm)
 	else
 		err = -EINVAL;
 
-	pm_stay_awake(rtc->dev.parent);
+	__pm_stay_awake(rtc->ws);
 	mutex_unlock(&rtc->ops_lock);
 	/* A timer might have just expired */
 	schedule_work(&rtc->irqwork);
@@ -897,7 +897,7 @@ static int rtc_timer_enqueue(struct rtc_device *rtc, struct rtc_timer *timer)
 		alarm.enabled = 1;
 		err = __rtc_set_alarm(rtc, &alarm);
 		if (err == -ETIME) {
-			pm_stay_awake(rtc->dev.parent);
+			__pm_stay_awake(rtc->ws);
 			schedule_work(&rtc->irqwork);
 		} else if (err) {
 			timerqueue_del(&rtc->timerqueue, &timer->node);
@@ -950,7 +950,7 @@ static void rtc_timer_remove(struct rtc_device *rtc, struct rtc_timer *timer)
 		alarm.enabled = 1;
 		err = __rtc_set_alarm(rtc, &alarm);
 		if (err == -ETIME) {
-			pm_stay_awake(rtc->dev.parent);
+			__pm_stay_awake(rtc->ws);
 			schedule_work(&rtc->irqwork);
 		}
 	}
@@ -1034,6 +1034,7 @@ reprogram:
 		rtc_alarm_disable(rtc);
 	}
 
+	__pm_relax(rtc->ws);
 	pm_relax(rtc->dev.parent);
 	mutex_unlock(&rtc->ops_lock);
 }
