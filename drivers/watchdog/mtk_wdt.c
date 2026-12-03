@@ -100,7 +100,6 @@
 
 static bool nowayout = WATCHDOG_NOWAYOUT;
 static unsigned int timeout;
-static bool suspend_keep;
 static unsigned int sleep_feeds;
 
 struct mtk_wdt_dev {
@@ -761,7 +760,22 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	return 0;
 }
 
-#ifdef CONFIG_PM_SLEEP_DEBUG
+#ifdef CONFIG_MEDIATEK_WATCHDOG_SLEEP_TEST
+/*
+ * Test aid: with suspend_keep an active watchdog keeps counting unfed while
+ * the system sleeps, so a sleep that does not end within the heartbeat (at
+ * most WDT_MAX_TIMEOUT) ends in a reset.
+ */
+static bool suspend_keep;
+module_param(suspend_keep, bool, 0644);
+MODULE_PARM_DESC(suspend_keep,
+		 "test aid: keep an active watchdog running unfed during system suspend (default=0)");
+
+static bool mtk_wdt_suspend_keep(void)
+{
+	return READ_ONCE(suspend_keep);
+}
+
 /*
  * Test aid: 1 hangs the CPU that takes the second feed of a sleep, 2
  * hangs the noirq resume after the watchdog restarted. Both with interrupts
@@ -788,6 +802,11 @@ static void mtk_wdt_hang_test(unsigned int where)
 		cpu_relax();
 }
 #else
+static bool mtk_wdt_suspend_keep(void)
+{
+	return false;
+}
+
 static void mtk_wdt_hang_test(unsigned int where)
 {
 }
@@ -833,23 +852,19 @@ static int mtk_wdt_suspend(struct device *dev)
 	 */
 	mtk_wdt->syscore_spm = mtk_wdt->has_spm_req &&
 			       pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
-			       !READ_ONCE(suspend_keep);
+			       !mtk_wdt_suspend_keep();
 
 	if (!watchdog_active(wdd))
 		return 0;
 
 	/*
-	 * Test aid: with suspend_keep the watchdog keeps counting
-	 * unfed while the system sleeps, so a sleep that does not end within
-	 * the heartbeat (at most WDT_MAX_TIMEOUT) ends in a reset.
-	 *
-	 * With a pretimeout the hardware runs in dual mode and raises the
-	 * pretimeout interrupt after half the heartbeat; nothing handles it
-	 * while the system sleeps, and on MT6785 the system then never wakes
-	 * up. Count the whole heartbeat in single mode while asleep;
-	 * mtk_wdt_resume() restores the mode through mtk_wdt_start().
+	 * Test aid suspend_keep: with a pretimeout the hardware runs in dual
+	 * mode and raises the pretimeout interrupt after half the heartbeat;
+	 * nothing handles it while the system sleeps, and on MT6785 the system
+	 * then never wakes up. Count the whole heartbeat in single mode while
+	 * asleep; mtk_wdt_resume() restores the mode through mtk_wdt_start().
 	 */
-	if (READ_ONCE(suspend_keep)) {
+	if (mtk_wdt_suspend_keep()) {
 		if (wdd->pretimeout) {
 			mtk_wdt_set_dual(mtk_wdt, false);
 			mtk_wdt_set_length(mtk_wdt, wdd->timeout, false);
@@ -938,10 +953,6 @@ MODULE_PARM_DESC(timeout, "Watchdog heartbeat in seconds");
 module_param(nowayout, bool, 0);
 MODULE_PARM_DESC(nowayout, "Watchdog cannot be stopped once started (default="
 			__MODULE_STRING(WATCHDOG_NOWAYOUT) ")");
-
-module_param(suspend_keep, bool, 0644);
-MODULE_PARM_DESC(suspend_keep,
-		 "test aid: keep an active watchdog running unfed during system suspend (default=0)");
 
 module_param(sleep_feeds, uint, 0444);
 MODULE_PARM_DESC(sleep_feeds,
