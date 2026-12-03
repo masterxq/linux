@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Motorola Moto G60s (lisbon): Semtech SX9338 capacitive proximity (SAR) sensor on I2C0 @ 0x28.
+ *
+ *  - I2C0 pinmux = function 1 on GPIO51 (SCL0) / GPIO52 (SDA0), 400 kHz; no other device on the bus
+ *    is described here
+ *  - NIRQ on GPIO12 (active low), supply VIO28 (always on, shared with the sensor hub); GPIO12
+ *    has R1/R0 pull resistors, which take no plain bias-pull-up; the bias set by the bootloader
+ *    stays
+ *  - phases 0 to 2 sense the antenna electrodes at the top, bottom center and bottom right (seen
+ *    from the back); phases 3 and 4 measure reference electrodes for the correction engines A and B
+ */
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/mediatek,mt6785-pinfunc.h>
+
+&pio {
+	i2c0_pins: i2c0-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO51__FUNC_SCL0>,
+				 <PINMUX_GPIO52__FUNC_SDA0>;
+		};
+	};
+
+	sar_pins: sar-pins {
+		pins-irq {
+			pinmux = <PINMUX_GPIO12__FUNC_GPIO12>;
+			input-enable;
+		};
+	};
+};
+
+&i2c0 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c0_pins>;
+	status = "okay";
+
+	proximity@28 {
+		compatible = "semtech,sx9338";
+		reg = <0x28>;
+		interrupts-extended = <&pio 12 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&sar_pins>;
+		vdd-supply = <&mt6359_vio28_ldo_reg>;
+		semtech,scan-period-us = <100352>;
+		semtech,ref-a-phase = <3>;
+		semtech,ref-b-phase = <4>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		channel@0 {
+			reg = <0>;
+			label = "top";
+			semtech,cs-pin-usage = <1 3 3 3 3>;
+			semtech,int-comp-resistor-ohms = <250>;
+			semtech,input-analog-gain = <5>;
+			semtech,sampling-divider = <76>;
+			semtech,resolution = <512>;
+			semtech,adc-filter-coef-in = <2>;
+			semtech,adc-filter-coef-out = <2>;
+			semtech,raw-filter-strength = <2>;
+			semtech,prox-threshold = <51>;
+			semtech,body-threshold = <69>;
+			semtech,close-debounce-samples = <2>;
+			semtech,far-debounce-samples = <2>;
+			semtech,avg-pos-threshold = <35>;
+			semtech,avg-neg-filter-strength = <0>;
+			semtech,avg-pos-filter-strength = <0>;
+			semtech,use-filter-thresholds = <49 74 (-46)>;
+			semtech,use-filter-factor = <4>;
+			semtech,ref-a-coefficients = <(-40) (-40)>;
+		};
+
+		channel@1 {
+			reg = <1>;
+			label = "bottom-center";
+			semtech,cs-pin-usage = <3 3 3 1 3>;
+			semtech,int-comp-resistor-ohms = <250>;
+			semtech,input-analog-gain = <5>;
+			semtech,sampling-divider = <36>;
+			semtech,resolution = <512>;
+			semtech,adc-filter-coef-in = <2>;
+			semtech,adc-filter-coef-out = <2>;
+			semtech,raw-filter-strength = <2>;
+			semtech,prox-threshold = <45>;
+			semtech,body-threshold = <64>;
+			semtech,close-debounce-samples = <2>;
+			semtech,far-debounce-samples = <2>;
+			semtech,avg-pos-threshold = <35>;
+			semtech,avg-neg-filter-strength = <0>;
+			semtech,avg-pos-filter-strength = <0>;
+			semtech,use-filter-thresholds = <25 100 (-64)>;
+			semtech,use-filter-factor = <8>;
+			semtech,ref-b-coefficients = <31 31>;
+		};
+
+		channel@2 {
+			reg = <2>;
+			label = "bottom-right";
+			semtech,cs-pin-usage = <3 3 3 3 1>;
+			semtech,int-comp-resistor-ohms = <250>;
+			semtech,input-analog-gain = <5>;
+			semtech,sampling-divider = <36>;
+			semtech,resolution = <512>;
+			semtech,adc-filter-coef-in = <2>;
+			semtech,adc-filter-coef-out = <2>;
+			semtech,raw-filter-strength = <2>;
+			semtech,prox-threshold = <32>;
+			semtech,body-threshold = <32>;
+			semtech,close-debounce-samples = <2>;
+			semtech,far-debounce-samples = <2>;
+			semtech,avg-pos-threshold = <35>;
+			semtech,avg-neg-filter-strength = <0>;
+			semtech,avg-pos-filter-strength = <0>;
+			semtech,use-filter-thresholds = <24 100 (-72)>;
+			semtech,use-filter-factor = <4>;
+			semtech,ref-b-coefficients = <29 29>;
+		};
+
+		channel@3 {
+			reg = <3>;
+			label = "reference-a";
+			semtech,cs-pin-usage = <3 1 3 3 3>;
+			semtech,int-comp-resistor-ohms = <250>;
+			semtech,input-analog-gain = <5>;
+			semtech,sampling-divider = <36>;
+			semtech,resolution = <512>;
+			semtech,adc-filter-coef-in = <2>;
+			semtech,adc-filter-coef-out = <2>;
+			semtech,raw-filter-strength = <5>;
+			semtech,prox-threshold = <255>;
+			semtech,avg-pos-threshold = <35>;
+			semtech,avg-neg-filter-strength = <0>;
+			semtech,avg-pos-filter-strength = <0>;
+			semtech,use-filter-thresholds = <49 84 (-84)>;
+			semtech,use-filter-corrections = <3 0 0>;
+			semtech,use-filter-factor = <4>;
+		};
+
+		channel@4 {
+			reg = <4>;
+			label = "reference-b";
+			semtech,cs-pin-usage = <3 3 1 3 3>;
+			semtech,int-comp-resistor-ohms = <250>;
+			semtech,input-analog-gain = <5>;
+			semtech,sampling-divider = <36>;
+			semtech,resolution = <512>;
+			semtech,adc-filter-coef-in = <2>;
+			semtech,adc-filter-coef-out = <2>;
+			semtech,raw-filter-strength = <5>;
+			semtech,prox-threshold = <255>;
+			semtech,avg-pos-threshold = <35>;
+			semtech,avg-neg-filter-strength = <0>;
+			semtech,avg-pos-filter-strength = <0>;
+			semtech,use-filter-thresholds = <49 84 (-84)>;
+			semtech,use-filter-corrections = <3 0 0>;
+			semtech,use-filter-factor = <4>;
+		};
+	};
+};
