@@ -112,6 +112,7 @@ struct mtk_wdt_dev {
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
 	bool has_spm_req;
+	bool syscore_spm;		/* SPM request set in mtk_wdt_syscore_suspend() */
 	bool syscore_stop;		/* stopped by mtk_wdt_syscore_suspend() */
 	struct syscore syscore;
 	void __iomem *gpt_base;		/* sleep feed, NULL without one */
@@ -630,11 +631,12 @@ static int mtk_wdt_syscore_suspend(void *data)
 {
 	struct mtk_wdt_dev *mtk_wdt = data;
 
-	if (!mtk_wdt->syscore_stop)
+	if (!mtk_wdt->syscore_spm)
 		return 0;
 
 	mtk_wdt_spm_req(mtk_wdt, true);
-	mtk_wdt_stop(&mtk_wdt->wdt_dev);
+	if (mtk_wdt->syscore_stop)
+		mtk_wdt_stop(&mtk_wdt->wdt_dev);
 
 	return 0;
 }
@@ -643,12 +645,14 @@ static void mtk_wdt_syscore_resume(void *data)
 {
 	struct mtk_wdt_dev *mtk_wdt = data;
 
-	if (!mtk_wdt->syscore_stop)
+	if (!mtk_wdt->syscore_spm)
 		return;
 
 	mtk_wdt_spm_req(mtk_wdt, false);
-	mtk_wdt_start(&mtk_wdt->wdt_dev);
-	mtk_wdt_ping(&mtk_wdt->wdt_dev);
+	if (mtk_wdt->syscore_stop) {
+		mtk_wdt_start(&mtk_wdt->wdt_dev);
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+	}
 }
 
 static const struct syscore_ops mtk_wdt_syscore_ops = {
@@ -822,6 +826,15 @@ static int mtk_wdt_suspend(struct device *dev)
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
 	struct watchdog_device *wdd = &mtk_wdt->wdt_dev;
 
+	/*
+	 * The SPM firmware arms its PCM watchdog for every sleep other than
+	 * suspend-to-idle; its reset request must be enabled whether or not
+	 * this watchdog runs, else a hung sleep never ends.
+	 */
+	mtk_wdt->syscore_spm = mtk_wdt->has_spm_req &&
+			       pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
+			       !READ_ONCE(suspend_keep);
+
 	if (!watchdog_active(wdd))
 		return 0;
 
@@ -854,7 +867,7 @@ static int mtk_wdt_suspend(struct device *dev)
 	}
 
 	/* the PCM watchdog takes over in mtk_wdt_syscore_suspend() */
-	if (mtk_wdt->has_spm_req && pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+	if (mtk_wdt->syscore_spm) {
 		mtk_wdt_ping(wdd);
 		mtk_wdt->syscore_stop = true;
 		return 0;
@@ -872,6 +885,7 @@ static int mtk_wdt_resume(struct device *dev)
 	if (mtk_wdt->gpt_running)
 		mtk_wdt_sleep_feed_stop(mtk_wdt);
 
+	mtk_wdt->syscore_spm = false;
 	if (mtk_wdt->syscore_stop) {
 		mtk_wdt->syscore_stop = false;
 		mtk_wdt_ping(&mtk_wdt->wdt_dev);
