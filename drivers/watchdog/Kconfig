@@ -965,6 +965,17 @@ config MEDIATEK_WATCHDOG
 	  To compile this driver as a module, choose M here: the
 	  module will be called mtk_wdt.
 
+config MEDIATEK_WATCHDOG_SLEEP_TEST
+	bool "Test aids for the Mediatek watchdog in system sleep"
+	depends on MEDIATEK_WATCHDOG && PM_SLEEP
+	help
+	  Module parameters of mtk_wdt to test the reset of a system that
+	  hangs while it sleeps: suspend_keep keeps an active watchdog
+	  counting unfed during system suspend, sleep_hang_test hangs a CPU
+	  in suspend-to-idle or in the noirq resume.
+
+	  Say N unless you test the watchdog.
+
 config DIGICOLOR_WATCHDOG
 	tristate "Conexant Digicolor SoCs watchdog support"
 	depends on ARCH_DIGICOLOR || COMPILE_TEST
