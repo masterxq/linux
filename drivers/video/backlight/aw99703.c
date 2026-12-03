@@ -8,6 +8,10 @@
  * backlight sysfs attributes (brightness, bl_power) changes the brightness
  * registers or the work mode; framebuffer blank events are ignored.
  *
+ * With "brightness-levels" the backlight device offers the levels of that
+ * table and writes the brightness code of the chosen level; without it the
+ * brightness is the 11-bit code itself.
+ *
  * Register layout from the Awinic/Motorola vendor driver leds_aw99703 v1.0.3
  * (Motorola kernel modules, "Copyright (c) 2019
  * AWINIC Technology CO., LTD", GPL-2.0-or-later). The code is a new
@@ -21,6 +25,7 @@
 #include <linux/i2c.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 
 #define AW99703_REG_ID			0x00
@@ -62,6 +67,9 @@
 struct aw99703 {
 	struct device *dev;
 	struct regmap *regmap;
+	/* brightness code per level, NULL without "brightness-levels" */
+	u32 *levels;
+	unsigned int num_levels;
 };
 
 /* readable registers of the vendor access table (aw99703_reg_access[]) */
@@ -126,11 +134,57 @@ static int aw99703_read_brightness(struct aw99703 *aw, unsigned int *brt)
 	return 0;
 }
 
+/* highest level whose code does not exceed @code */
+static unsigned int aw99703_code_to_level(struct aw99703 *aw, unsigned int code)
+{
+	unsigned int level = 0;
+
+	while (level + 1 < aw->num_levels && aw->levels[level + 1] <= code)
+		level++;
+	return level;
+}
+
+static int aw99703_parse_levels(struct aw99703 *aw)
+{
+	struct device *dev = aw->dev;
+	int count, i, ret;
+
+	count = device_property_count_u32(dev, "brightness-levels");
+	if (count == -EINVAL)
+		return 0;
+	if (count < 2)
+		return dev_err_probe(dev, count < 0 ? count : -EINVAL,
+				     "invalid brightness-levels\n");
+
+	aw->levels = devm_kcalloc(dev, count, sizeof(*aw->levels), GFP_KERNEL);
+	if (!aw->levels)
+		return -ENOMEM;
+
+	ret = device_property_read_u32_array(dev, "brightness-levels",
+					     aw->levels, count);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot read brightness-levels\n");
+
+	for (i = 0; i < count; i++) {
+		if (aw->levels[i] > AW99703_MAX_BRIGHTNESS ||
+		    (i && aw->levels[i] <= aw->levels[i - 1]))
+			return dev_err_probe(dev, -EINVAL,
+					     "brightness-levels must rise strictly up to %u\n",
+					     AW99703_MAX_BRIGHTNESS);
+	}
+	aw->num_levels = count;
+
+	return 0;
+}
+
 static int aw99703_update_status(struct backlight_device *bd)
 {
 	struct aw99703 *aw = bl_get_data(bd);
 	unsigned int brt = backlight_get_brightness(bd);
 	int ret;
+
+	if (aw->levels)
+		brt = aw->levels[min(brt, aw->num_levels - 1)];
 
 	if (!brt)
 		return regmap_update_bits(aw->regmap, AW99703_REG_MODE,
@@ -162,7 +216,9 @@ static int aw99703_get_brightness(struct backlight_device *bd)
 		return 0;
 
 	ret = aw99703_read_brightness(aw, &brt);
-	return ret ? ret : brt;
+	if (ret)
+		return ret;
+	return aw->levels ? aw99703_code_to_level(aw, brt) : brt;
 }
 
 /*
@@ -213,13 +269,22 @@ static int aw99703_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot read bootloader state\n");
 
+	ret = aw99703_parse_levels(aw);
+	if (ret)
+		return ret;
+
 	/* take over what the bootloader left, write nothing */
 	props.type = BACKLIGHT_RAW;
-	props.max_brightness = AW99703_MAX_BRIGHTNESS;
-	props.scale = (mode & AW99703_MODE_MAP_LINEAR) ?
-		      BACKLIGHT_SCALE_LINEAR : BACKLIGHT_SCALE_NON_LINEAR;
+	if (aw->levels) {
+		props.max_brightness = aw->num_levels - 1;
+		props.scale = BACKLIGHT_SCALE_NON_LINEAR;
+	} else {
+		props.max_brightness = AW99703_MAX_BRIGHTNESS;
+		props.scale = (mode & AW99703_MODE_MAP_LINEAR) ?
+			      BACKLIGHT_SCALE_LINEAR : BACKLIGHT_SCALE_NON_LINEAR;
+	}
 	if (FIELD_GET(AW99703_MODE_WORKMODE, mode) == AW99703_WORKMODE_BACKLIGHT) {
-		props.brightness = brt;
+		props.brightness = aw->levels ? aw99703_code_to_level(aw, brt) : brt;
 		props.power = BACKLIGHT_POWER_ON;
 	} else {
 		props.brightness = 0;
@@ -232,9 +297,10 @@ static int aw99703_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(bd), "backlight register failed\n");
 
 	dev_info(dev,
-		 "AW99703 taken over: mode 0x%02x, ledcur 0x%02x (fs %lu, ch 0x%lx), brightness %u/%u; no register written\n",
+		 "AW99703 taken over: mode 0x%02x, ledcur 0x%02x (fs %lu, ch 0x%lx), brightness %u/%u, %u levels; no register written\n",
 		 mode, ledcur, FIELD_GET(AW99703_LEDCUR_BLFS, ledcur),
-		 FIELD_GET(AW99703_LEDCUR_CH, ledcur), brt, AW99703_MAX_BRIGHTNESS);
+		 FIELD_GET(AW99703_LEDCUR_CH, ledcur), brt, AW99703_MAX_BRIGHTNESS,
+		 aw->num_levels);
 
 	return 0;
 }
