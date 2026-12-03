@@ -320,8 +320,16 @@ static int mt6785_spm_sspm_cmd(u32 cmd)
 
 	if (!sspm_mbox)
 		return -ENODEV;
-	if (readl(sspm_mbox_ctrl + SSPM_MBOX_OUT_IRQ) & SSPM_SPM_IRQ)
-		return -EBUSY;
+	/*
+	 * Nothing services the answer interrupt: an answer that came only after
+	 * an earlier command timed out is still flagged. Acknowledge it, else
+	 * every later command would find the pin busy and the SSPM would never
+	 * see another SPM_SUSPEND.
+	 */
+	if (readl(sspm_mbox_ctrl + SSPM_MBOX_OUT_IRQ) & SSPM_SPM_IRQ) {
+		pr_warn_once("SSPM: late answer to an earlier command\n");
+		writel(SSPM_SPM_IRQ, sspm_mbox_ctrl + SSPM_MBOX_OUT_IRQ);
+	}
 
 	writel(cmd, sspm_mbox + SSPM_SPM_SLOT * 4);
 	for (i = 1; i < SSPM_SPM_SLOTS; i++)
@@ -432,6 +440,7 @@ static u32 mt6785_spm_wake_events(struct seq_file *s)
 	unsigned int irq;
 	u32 events = 0;
 
+	irq_lock_sparse();
 	for_each_irq_desc(irq, desc) {
 		struct irq_data *d = irq_desc_get_irq_data(desc);
 		u32 ev;
@@ -447,6 +456,7 @@ static u32 mt6785_spm_wake_events(struct seq_file *s)
 			seq_printf(s, "irq %u hwirq %lu spi %d events 0x%08x\n",
 				   irq, d->hwirq, spi, ev);
 	}
+	irq_unlock_sparse();
 
 	return events;
 }
@@ -657,6 +667,7 @@ static void mt6785_spm_wake(void)
 	if (!last.valid)
 		return;
 
+	irq_lock_sparse();
 	for_each_irq_desc(irq, desc) {
 		struct irq_data *d = irq_desc_get_irq_data(desc);
 
@@ -671,6 +682,7 @@ static void mt6785_spm_wake(void)
 		pr_info("wake-up by edge interrupt %u (SPI %d)\n", irq, spi);
 		irq_set_irqchip_state(irq, IRQCHIP_STATE_PENDING, true);
 	}
+	irq_unlock_sparse();
 }
 
 static void mt6785_spm_finish(void)
