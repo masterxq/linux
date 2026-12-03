@@ -15,7 +15,8 @@
  *   - SPM_SUSPEND_ARGS(pcm_flags, pcm_flags1, PCM timer, resource requests),
  *   - PSCI CPU_SUSPEND with the power state 0x01010005 (cluster power down, state id 5).
  * The TF-A arms the PCM watchdog to the PCM timer plus 30 s before the WFI. After the wake-up
- * SPM_ARGS(PCM_WDT, 0, 0) disarms it again; the SPM reports the wake-up event, the sleep time
+ * SPM_ARGS(PCM_WDT, 0, 0) disarms it again right after the last sleep (on the error paths in
+ * the finish callback); the SPM reports the wake-up event, the sleep time
  * and the time with the 26 MHz clock off in its software reserved registers.
  *
  * The PCM timer bounds every sleep, so that a sleep that does not end in a wake-up ends in a reset
@@ -649,6 +650,13 @@ static int mt6785_spm_enter(suspend_state_t state)
 			WRITE_ONCE(pending_test, 0);
 		}
 	}
+
+	/*
+	 * The SoC is awake: from here the watchdog of the TOPRGU (restarted by
+	 * mtk_wdt in syscore resume) covers the resume, so that a reset tells
+	 * a hang in the SPM sleep (SPM request) from one after it.
+	 */
+	mt6785_spm_args(SPM_ARGS_PCM_WDT, 0, 0);
 
 	return ret;
 }
