@@ -1,0 +1,53 @@
+What:		/sys/bus/iio/devices/iio:deviceX/in_proximityY_state
+KernelVersion:	7.3
+Contact:	linux-iio@vger.kernel.org
+Description:
+		Current detection state of phase Y, read from the chip:
+
+		- far: nothing detected
+		- near: proximity threshold exceeded
+		- body: body threshold exceeded as well
+		- table: object in proximity recognized as a table
+		- compensating: offset compensation running; detections
+		  of the phase are cleared by it
+		- saturated: the measurement is saturated
+		- unknown: no measurement since the last resume yet
+		- error: the chip does not respond and is being set up
+		  again
+
+		Changes of near are reported as threshold events
+		(in_proximityY_thresh_rising/falling), changes of body as
+		magnitude events (in_proximityY_mag_rising/falling).
+
+What:		/sys/bus/iio/devices/iio:deviceX/in_proximityY_useful
+What:		/sys/bus/iio/devices/iio:deviceX/in_proximityY_average
+KernelVersion:	7.3
+Contact:	linux-iio@vger.kernel.org
+Description:
+		Filtered measurement (useful) of phase Y and its slowly
+		tracking average. in_proximityY_raw is their difference,
+		which the chip compares with the detection thresholds.
+
+What:		/sys/bus/iio/devices/iio:deviceX/in_proximityY_compensation
+KernelVersion:	7.3
+Contact:	linux-iio@vger.kernel.org
+Description:
+		Offset compensation value of phase Y as set by the last
+		compensation (0 to 32767). It follows the capacitance of
+		the electrode environment.
+
+What:		/sys/bus/iio/devices/iio:deviceX/in_proximity_calibrate
+KernelVersion:	7.3
+Contact:	linux-iio@vger.kernel.org
+Description:
+		Writing 1 starts an offset compensation of all phases.
+		Detections are cleared while it runs. The driver also
+		starts a compensation when an external power supply is
+		connected or disconnected.
+
+What:		/sys/bus/iio/devices/iio:deviceX/events/in_proximityY_mag_either_value
+KernelVersion:	7.3
+Contact:	linux-iio@vger.kernel.org
+Description:
+		Body threshold of phase Y on in_proximityY_raw. Writes are
+		rounded to the nearest threshold the chip supports.
