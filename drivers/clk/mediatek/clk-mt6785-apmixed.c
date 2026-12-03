@@ -4,6 +4,8 @@
  */
 
 #include <dt-bindings/clock/mediatek,mt6785-clk.h>
+#include <linux/io.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 
 #include "clk-gate.h"
@@ -37,6 +39,24 @@ static const struct mtk_gate apmixed_clks[] = {
 	GATE_APMIXED(CLK_APMIXED_MIPID0, "apmixed_mipid0", "clk26m", 16),
 	GATE_APMIXED(CLK_APMIXED_MIPID1, "apmixed_mipid1", "clk26m", 17),
 };
+
+/*
+ * AP_PLL_CON3/AP_PLL_CON4 select for each PLL and for the 26 MHz clock
+ * squarers whether their power, isolation and enable signals follow the
+ * software registers (bit set) or the SPM (bit cleared). The bootloader leaves
+ * all of them under software control. In system suspend the SPM firmware stops
+ * the 26 MHz clock; it powers the PLLs under its control down before and brings
+ * them up and lets them lock again before it switches the CPU and bus clocks
+ * back. PLLs under software control stay enabled without their reference.
+ * Hand all PLLs to the SPM except the ones in the KEEP masks, and clear
+ * AP_PLL_CON6 bit 17 along with it.
+ */
+#define AP_PLL_CON3			0x00c
+#define AP_PLL_CON4			0x010
+#define AP_PLL_CON6			0x018
+#define AP_PLL_CON3_SW_KEEP		0x00044440
+#define AP_PLL_CON4_SW_KEEP		0x00000004
+#define AP_PLL_CON6_SW_CLEAR		BIT(17)
 
 #define MT6785_PLL_FMAX (3800UL * MHZ)
 #define MT6785_PLL_FMIN (1500UL * MHZ)
@@ -128,6 +148,21 @@ static const struct mtk_pll_data plls[] = {
 	    0, 0, 0x2f0),
 };
 
+static void clk_mt6785_apmixed_spm_mode(struct device_node *node)
+{
+	void __iomem *base = of_iomap(node, 0);
+
+	if (!base) {
+		pr_warn("%pOF: PLLs stay under software control\n", node);
+		return;
+	}
+
+	writel(readl(base + AP_PLL_CON3) & AP_PLL_CON3_SW_KEEP, base + AP_PLL_CON3);
+	writel(readl(base + AP_PLL_CON4) & AP_PLL_CON4_SW_KEEP, base + AP_PLL_CON4);
+	writel(readl(base + AP_PLL_CON6) & ~AP_PLL_CON6_SW_CLEAR, base + AP_PLL_CON6);
+	iounmap(base);
+}
+
 static int clk_mt6785_apmixed_probe(struct platform_device *pdev)
 {
 	struct clk_hw_onecell_data *clk_data;
@@ -152,6 +187,7 @@ static int clk_mt6785_apmixed_probe(struct platform_device *pdev)
 		goto unregister_gates;
 
 	platform_set_drvdata(pdev, clk_data);
+	clk_mt6785_apmixed_spm_mode(node);
 
 	return 0;
 
