@@ -1542,14 +1542,24 @@ static int lisbon_md_pm_resume_noirq(struct device *device)
 	struct md_sys1_info *md_info;
 
 	if (md && device_may_wakeup(device)) {
+		bool ccif_wake;
+
 		md_info = (struct md_sys1_info *)md->private_data;
-		if ((ccif && lisbon_md_irq_pending(ccif->ccif_irq_id)) ||
-		    (md_info && lisbon_md_irq_pending(md_info->ap_ccif_irq_id)) ||
-		    lisbon_md_irq_pending(md->md_wdt_irq_id))
+		ccif_wake = (ccif && lisbon_md_irq_pending(ccif->ccif_irq_id)) ||
+			    (md_info && lisbon_md_irq_pending(md_info->ap_ccif_irq_id));
+		if (ccif_wake || lisbon_md_irq_pending(md->md_wdt_irq_id))
 			pm_wakeup_dev_event(device, 0, false);
+		/*
+		 * The interfaces log the queue and channel of the first message
+		 * after a wake-up they caused ("wakeup source").
+		 */
+		if (ccif_wake)
+			ccci_hif_set_wakeup_src(CCIF_HIF_ID, 1);
 		/* received data: reported on the network interface */
-		if (lisbon_md_irq_pending(lisbon_dpmaif_irq()))
+		if (lisbon_md_irq_pending(lisbon_dpmaif_irq())) {
+			ccci_hif_set_wakeup_src(DPMAIF_HIF_ID, 1);
 			lisbon_ccmni_report_wakeup();
+		}
 	}
 
 	return ccci_modem_pm_resume_noirq(device);
