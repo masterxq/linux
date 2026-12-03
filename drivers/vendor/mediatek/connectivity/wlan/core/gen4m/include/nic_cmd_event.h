@@ -2013,6 +2013,34 @@ struct CMD_SET_ACL_POLICY {
 	uint8_t aucAddr[MAC_ADDR_LEN];
 	uint8_t aucReserve[4];
 };
+#if CFG_SUPPORT_CONNAC1X
+/* CONNAC1 version 0 uses four BSS slots in separate arrays. */
+struct CMD_PERF_IND_CONNAC1 {
+	uint8_t ucCmdVer;
+	uint8_t ucPadding;
+	uint16_t u2CmdLen;
+	uint32_t u4VaildPeriod;
+	uint32_t au4CurTxBytes[4];
+	uint32_t au4CurRxBytes[4];
+	uint16_t au2CurRxRate[4];
+	uint8_t aucCurRxRCPI0[4];
+	uint8_t aucCurRxRCPI1[4];
+	uint8_t aucCurRxNss[4];
+	uint8_t aucCurRxNss2[4];
+	uint32_t au4Reserved[62];
+};
+
+static_assert(sizeof(struct CMD_PERF_IND_CONNAC1) == 312);
+static_assert(offsetof(struct CMD_PERF_IND_CONNAC1, au4CurTxBytes) == 8);
+static_assert(offsetof(struct CMD_PERF_IND_CONNAC1, au4CurRxBytes) == 24);
+static_assert(offsetof(struct CMD_PERF_IND_CONNAC1, au2CurRxRate) == 40);
+static_assert(offsetof(struct CMD_PERF_IND_CONNAC1, aucCurRxRCPI0) == 48);
+static_assert(offsetof(struct CMD_PERF_IND_CONNAC1, aucCurRxRCPI1) == 52);
+static_assert(offsetof(struct CMD_PERF_IND_CONNAC1, aucCurRxNss) == 56);
+static_assert(offsetof(struct CMD_PERF_IND_CONNAC1, aucCurRxNss2) == 60);
+static_assert(offsetof(struct CMD_PERF_IND_CONNAC1, au4Reserved) == 64);
+#endif
+
 struct CMD_PERF_IND_PARM {
 	uint32_t u4CurTxBytes;    /* in Bps */
 	uint32_t u4CurRxBytes;    /* in Bps */
