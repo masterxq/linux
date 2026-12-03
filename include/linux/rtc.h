@@ -111,6 +111,12 @@ struct rtc_device {
 	struct hrtimer pie_timer; /* sub second exp, so needs hrtimer */
 	int pie_enabled;
 	struct work_struct irqwork;
+	/*
+	 * Keeps the system awake while irqwork processes timers that may have
+	 * expired without an interrupt (time set, alarm set in the past).
+	 * Interrupts of the RTC are reported at the parent device.
+	 */
+	struct wakeup_source *ws;
 
 	/*
 	 * This offset specifies the update timing of the RTC.
