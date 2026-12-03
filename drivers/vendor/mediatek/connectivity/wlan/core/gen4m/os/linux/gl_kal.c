@@ -10862,63 +10862,84 @@ void kalPerfIndReset(struct ADAPTER *prAdapter)
 
 void kalSetPerfReport(struct ADAPTER *prAdapter)
 {
+	struct GL_PERF_IND_INFO *prCache = &prAdapter->prGlueInfo->PerfIndCache;
+#if CFG_SUPPORT_CONNAC1X
+	struct CMD_PERF_IND_CONNAC1 *prCmdPerfReport;
+#else
 	struct CMD_PERF_IND *prCmdPerfReport;
+#endif
+	uint8_t ucBssNum;
 	uint8_t i;
 	uint32_t u4CurrentTp = 0;
-#if CFG_SUPPORT_TPUT_FACTOR
+#if CFG_SUPPORT_TPUT_FACTOR && !CFG_SUPPORT_CONNAC1X
 	struct WLAN_TABLE *prWtbl = prAdapter->rWifiVar.arWtbl;
 	struct WIFI_VAR *prWifiVar = &prAdapter->rWifiVar;
 	uint32_t u4WtblBitMap = 0;
 #endif
-	prCmdPerfReport = (struct CMD_PERF_IND *)
-		cnmMemAlloc(prAdapter, RAM_TYPE_BUF,
-		sizeof(struct CMD_PERF_IND));
+	prCmdPerfReport = cnmMemAlloc(prAdapter, RAM_TYPE_BUF,
+				    sizeof(*prCmdPerfReport));
 
 	if (!prCmdPerfReport) {
 		DBGLOG(SW4, ERROR,
 			"cnmMemAlloc for kalSetPerfReport failed!\n");
 		return;
 	}
-	kalMemZero(prCmdPerfReport, sizeof(struct CMD_PERF_IND));
+	kalMemZero(prCmdPerfReport, sizeof(*prCmdPerfReport));
 
 	prCmdPerfReport->ucCmdVer = 0;
-	prCmdPerfReport->u2CmdLen = sizeof(struct CMD_PERF_IND);
+	prCmdPerfReport->u2CmdLen = sizeof(*prCmdPerfReport);
 
 	prCmdPerfReport->u4VaildPeriod = PERF_UPDATE_PERIOD;
-	prCmdPerfReport->ucBssNum = prAdapter->ucSwBssIdNum;
+#if CFG_SUPPORT_CONNAC1X
+	ucBssNum = min_t(uint8_t, prAdapter->ucSwBssIdNum,
+			ARRAY_SIZE(prCmdPerfReport->au4CurTxBytes));
+#else
+	ucBssNum = min_t(uint8_t, prAdapter->ucSwBssIdNum,
+			ARRAY_SIZE(prCmdPerfReport->rUniCmdParm));
+	prCmdPerfReport->ucBssNum = ucBssNum;
+#endif
 
-	for (i = 0; i < prCmdPerfReport->ucBssNum; i++) {
+	for (i = 0; i < ucBssNum; i++) {
+#if CFG_SUPPORT_CONNAC1X
+		prCmdPerfReport->au4CurTxBytes[i] = prCache->u4CurTxBytes[i];
+		prCmdPerfReport->au4CurRxBytes[i] = prCache->u4CurRxBytes[i];
+		prCmdPerfReport->au2CurRxRate[i] = prCache->u2CurRxRate[i];
+		prCmdPerfReport->aucCurRxRCPI0[i] = prCache->ucCurRxRCPI0[i];
+		prCmdPerfReport->aucCurRxRCPI1[i] = prCache->ucCurRxRCPI1[i];
+		prCmdPerfReport->aucCurRxNss[i] = prCache->ucCurRxNss[i];
+		prCmdPerfReport->aucCurRxNss2[i] = prCache->ucCurRxNss2[i];
+#else
 		prCmdPerfReport->rUniCmdParm[i].u4CurTxBytes =
-			prAdapter->prGlueInfo->PerfIndCache.u4CurTxBytes[i];
+			prCache->u4CurTxBytes[i];
 		prCmdPerfReport->rUniCmdParm[i].u4CurRxBytes =
-			prAdapter->prGlueInfo->PerfIndCache.u4CurRxBytes[i];
+			prCache->u4CurRxBytes[i];
 		prCmdPerfReport->rUniCmdParm[i].u2CurRxRate =
-			prAdapter->prGlueInfo->PerfIndCache.u2CurRxRate[i];
+			prCache->u2CurRxRate[i];
 		prCmdPerfReport->rUniCmdParm[i].ucCurRxRCPI0 =
-			prAdapter->prGlueInfo->PerfIndCache.ucCurRxRCPI0[i];
+			prCache->ucCurRxRCPI0[i];
 		prCmdPerfReport->rUniCmdParm[i].ucCurRxRCPI1 =
-			prAdapter->prGlueInfo->PerfIndCache.ucCurRxRCPI1[i];
+			prCache->ucCurRxRCPI1[i];
 		prCmdPerfReport->rUniCmdParm[i].ucCurRxNss =
-			prAdapter->prGlueInfo->PerfIndCache.ucCurRxNss[i];
+			prCache->ucCurRxNss[i];
 		prCmdPerfReport->rUniCmdParm[i].ucCurRxNss2 =
-			prAdapter->prGlueInfo->PerfIndCache.ucCurRxNss2[i];
+			prCache->ucCurRxNss2[i];
+#endif
 		u4CurrentTp +=
-		    prCmdPerfReport->rUniCmdParm[i].u4CurTxBytes +
-		    prCmdPerfReport->rUniCmdParm[i].u4CurRxBytes;
+		    prCache->u4CurTxBytes[i] + prCache->u4CurRxBytes[i];
 	}
 	if (u4CurrentTp != 0) {
-		for (i = 0; i < prCmdPerfReport->ucBssNum; i++) {
+		for (i = 0; i < ucBssNum; i++) {
 			DBGLOG(SW4, TRACE,
 			"Total TP[%d] BSS[%d] TX-Byte[%d],RX-Byte[%d],Rate[%d],RCPI0[%d],RCPI1[%d]\n",
 			u4CurrentTp,
 			i,
-			prCmdPerfReport->rUniCmdParm[i].u4CurTxBytes,
-			prCmdPerfReport->rUniCmdParm[i].u4CurRxBytes,
-			prCmdPerfReport->rUniCmdParm[i].u2CurRxRate,
-			prCmdPerfReport->rUniCmdParm[i].ucCurRxRCPI0,
-			prCmdPerfReport->rUniCmdParm[i].ucCurRxRCPI1);
+			prCache->u4CurTxBytes[i],
+			prCache->u4CurRxBytes[i],
+			prCache->u2CurRxRate[i],
+			prCache->ucCurRxRCPI0[i],
+			prCache->ucCurRxRCPI1[i]);
 		}
-#if CFG_SUPPORT_TPUT_FACTOR
+#if CFG_SUPPORT_TPUT_FACTOR && !CFG_SUPPORT_CONNAC1X
 		if (u4CurrentTp >
 			(prWifiVar->u4TputFactorDumpThresh * BYTE_PER_MBIT)) {
 			for (i = 0; i < WTBL_SIZE; i++) {
