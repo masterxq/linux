@@ -33,6 +33,15 @@ enum {
 #define MT6360_ISNK_MASK		GENMASK(4, 0)
 #define MT6360_ISNK_MODE_MASK		GENMASK(7, 6)
 #define MT6360_ISNK_MODE_CC		2
+#define MT6360_ISNK_MODE_BREATH		1
+#define MT6360_REG_BREATH_TR(_led_no)	(0x38B + 3 * (_led_no))
+#define MT6360_REG_BREATH_TF(_led_no)	(0x38C + 3 * (_led_no))
+#define MT6360_REG_BREATH_TON(_led_no)	(0x38D + 3 * (_led_no))
+#define MT6360_BREATH_HI_MASK		GENMASK(7, 4)
+#define MT6360_BREATH_LO_MASK		GENMASK(3, 0)
+#define MT6360_BREATH_MIN_MS		125
+#define MT6360_BREATH_STEP_MS		250
+#define MT6360_BREATH_MAX_CODE		15
 #define MT6360_CHRINDSEL_MASK		BIT(3)
 
 /* Virtual definition for multicolor */
@@ -179,6 +188,122 @@ static int mt6360_isnk_brightness_set(struct led_classdev *lcdev,
 out:
 	mutex_unlock(&priv->lock);
 	return ret;
+}
+
+/*
+ * Breath mode of ISNK1-3: the current rises in two phases (Tr1, Tr2), stays
+ * on (Ton), falls in two phases (Tf1, Tf2) and stays off (Toff), repeated by
+ * the hardware without the host, also while the system sleeps. Each time is
+ * 125 ms + n * 250 ms, n = 0..15.
+ */
+static u32 mt6360_breath_code(u32 ms)
+{
+	if (ms <= MT6360_BREATH_MIN_MS)
+		return 0;
+
+	return min_t(u32, DIV_ROUND_CLOSEST(ms - MT6360_BREATH_MIN_MS,
+					    MT6360_BREATH_STEP_MS),
+		     MT6360_BREATH_MAX_CODE);
+}
+
+static u32 mt6360_breath_pair(u32 ms)
+{
+	u32 code = mt6360_breath_code(ms / 2);
+
+	return FIELD_PREP(MT6360_BREATH_HI_MASK, code) |
+	       FIELD_PREP(MT6360_BREATH_LO_MASK, code);
+}
+
+/*
+ * hw_pattern of ISNK1-3, same format as the software pattern: brightness and
+ * duration pairs, the brightness changes linearly from one entry to the next.
+ * The hardware runs one cycle of rise, on, fall and off between 0 and one
+ * brightness, repeated forever: the entries may only use 0 and that
+ * brightness, with at most one rise and one fall per cycle, and repeat must be
+ * -1. A pattern of one brightness is a constant current.
+ */
+static int mt6360_isnk_pattern_set(struct led_classdev *lcdev,
+				   struct led_pattern *pattern, u32 len,
+				   int repeat)
+{
+	struct mt6360_led *led = container_of(lcdev, struct mt6360_led, isnk);
+	struct mt6360_priv *priv = led->priv;
+	u32 rise = 0, on = 0, fall = 0, off = 0, rises = 0, falls = 0;
+	u32 level = 0, i;
+	int ret;
+
+	if (repeat != -1 || !len)
+		return -EINVAL;
+
+	for (i = 0; i < len; i++) {
+		u32 b = pattern[i].brightness;
+
+		if (b > lcdev->max_brightness || (b && level && b != level))
+			return -EINVAL;
+		if (b)
+			level = b;
+	}
+
+	for (i = 0; i < len; i++) {
+		bool from = pattern[i].brightness;
+		bool to = pattern[(i + 1) % len].brightness;
+		u32 t = pattern[i].delta_t;
+
+		if (!from && to) {
+			rise += t;
+			rises++;
+		} else if (from && to) {
+			on += t;
+		} else if (from) {
+			fall += t;
+			falls++;
+		} else {
+			off += t;
+		}
+	}
+	if (rises > 1 || falls > 1)
+		return -EINVAL;
+
+	if (!rises)
+		return mt6360_isnk_brightness_set(lcdev, level);
+
+	mutex_lock(&priv->lock);
+
+	ret = regmap_write(priv->regmap, MT6360_REG_BREATH_TR(led->led_no),
+			   mt6360_breath_pair(rise));
+	if (ret)
+		goto out;
+
+	ret = regmap_write(priv->regmap, MT6360_REG_BREATH_TF(led->led_no),
+			   mt6360_breath_pair(fall));
+	if (ret)
+		goto out;
+
+	ret = regmap_write(priv->regmap, MT6360_REG_BREATH_TON(led->led_no),
+			   FIELD_PREP(MT6360_BREATH_HI_MASK, mt6360_breath_code(on)) |
+			   FIELD_PREP(MT6360_BREATH_LO_MASK, mt6360_breath_code(off)));
+	if (ret)
+		goto out;
+
+	ret = regmap_update_bits(priv->regmap, MT6360_REG_ISNK(led->led_no),
+				 MT6360_ISNK_MODE_MASK | MT6360_ISNK_MASK,
+				 FIELD_PREP(MT6360_ISNK_MODE_MASK,
+					    MT6360_ISNK_MODE_BREATH) | level);
+	if (ret)
+		goto out;
+
+	ret = regmap_update_bits(priv->regmap, MT6360_REG_RGBEN,
+				 MT6360_ISNK_ENMASK(led->led_no),
+				 MT6360_ISNK_ENMASK(led->led_no));
+
+out:
+	mutex_unlock(&priv->lock);
+	return ret;
+}
+
+static int mt6360_isnk_pattern_clear(struct led_classdev *lcdev)
+{
+	return mt6360_isnk_brightness_set(lcdev, LED_OFF);
 }
 
 /*
@@ -892,6 +1017,10 @@ static int mt6360_init_isnk_properties(struct mt6360_led *led,
 
 		lcdev = &led->isnk;
 		lcdev->brightness_set_blocking = mt6360_isnk_brightness_set;
+		if (led->led_no != MT6360_LED_ISNKML) {
+			lcdev->pattern_set = mt6360_isnk_pattern_set;
+			lcdev->pattern_clear = mt6360_isnk_pattern_clear;
+		}
 	}
 
 	ret = fwnode_property_read_u32(init_data->fwnode, "led-max-microamp",
