@@ -409,6 +409,7 @@ struct lsh {
 	/* system suspend */
 	struct work_struct resume_work;
 	bool pm_detached;
+	bool pm_restart;	/* restart failed: try again after the next suspend */
 	bool pm_sensors_off;	/* no sensor enables until the SCP is detached */
 	int pm_err;
 
@@ -1405,19 +1406,37 @@ static void lsh_boot_work(struct work_struct *work)
 	h->booted = true;
 }
 
+#define LSH_RESTART_TRIES	3
+#define LSH_RESTART_PAUSE_MS	100
+
+/*
+ * A restart that gets no READY leaves the core in reset; a new attach copies the loader
+ * again and releases the reset. A restart that still fails is tried again after the next
+ * system suspend instead of leaving the hub off until the next boot.
+ */
 static void lsh_resume_work(struct work_struct *work)
 {
 	struct lsh *h = container_of(work, struct lsh, resume_work);
-	int ret;
+	unsigned int try;
+	int ret = 0;
 
-	ret = rproc_boot(h->rproc);
-	h->pm_err = ret;
-	if (ret) {
-		dev_err(h->scp->dev, "SCP restart after suspend failed: %d\n", ret);
-		return;
+	for (try = 1; try <= LSH_RESTART_TRIES; try++) {
+		if (h->rproc->state == RPROC_ATTACHED)
+			break;
+		ret = rproc_boot(h->rproc);
+		if (!ret)
+			break;
+		dev_err(h->scp->dev, "SCP restart after suspend failed: %d (try %u of %u)\n",
+			ret, try, LSH_RESTART_TRIES);
+		msleep(LSH_RESTART_PAUSE_MS);
 	}
+	h->pm_err = ret;
+	h->pm_restart = ret != 0;
+	if (ret)
+		return;
 	h->booted = true;
-	dev_info(h->scp->dev, "SCP attached again after suspend\n");
+	dev_info(h->scp->dev, "SCP attached again after suspend%s\n",
+		 try > 1 ? " (after a failed try)" : "");
 }
 
 /*
@@ -1450,8 +1469,12 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
-		/* a start still running would leave the SCP on during the suspend */
+		/*
+		 * A start or a restart still running would leave the SCP on during the
+		 * suspend, or attach it while the AP sleeps
+		 */
 		flush_work(&h->boot_work);
+		flush_work(&h->resume_work);
 		if (h->rproc->state != RPROC_ATTACHED)
 			return NOTIFY_DONE;
 		if (!suspend_detach) {
@@ -1476,7 +1499,7 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 		WRITE_ONCE(h->pm_sensors_off, false);
-		if (h->pm_detached) {
+		if (h->pm_detached || h->pm_restart) {
 			h->pm_detached = false;
 			schedule_work(&h->resume_work);
 		}
