@@ -1406,43 +1406,32 @@ static void lsh_boot_work(struct work_struct *work)
 	h->booted = true;
 }
 
-#define LSH_RESTART_TRIES	3
-#define LSH_RESTART_PAUSE_MS	100
-
 /*
- * A restart that gets no READY leaves the core in reset; a new attach copies the loader
- * again and releases the reset. A restart that still fails is tried again after the next
- * system suspend instead of leaving the hub off until the next boot.
+ * The attach of mtk_scp resets the whole SCP subsystem when a core restart fails. If
+ * the SCP still does not start, try again after the next system suspend instead of
+ * leaving the hub off until the next boot.
  */
 static void lsh_resume_work(struct work_struct *work)
 {
 	struct lsh *h = container_of(work, struct lsh, resume_work);
-	unsigned int try;
 	int ret = 0;
 
-	for (try = 1; try <= LSH_RESTART_TRIES; try++) {
-		if (h->rproc->state == RPROC_ATTACHED)
-			break;
+	if (h->rproc->state != RPROC_ATTACHED)
 		ret = rproc_boot(h->rproc);
-		if (!ret)
-			break;
-		dev_err(h->scp->dev, "SCP restart after suspend failed: %d (try %u of %u)\n",
-			ret, try, LSH_RESTART_TRIES);
-		msleep(LSH_RESTART_PAUSE_MS);
-	}
 	h->pm_err = ret;
 	h->pm_restart = ret != 0;
-	if (ret)
+	if (ret) {
+		dev_err(h->scp->dev, "SCP restart after suspend failed: %d\n", ret);
 		return;
+	}
 	h->booted = true;
-	dev_info(h->scp->dev, "SCP attached again after suspend%s\n",
-		 try > 1 ? " (after a failed try)" : "");
+	dev_info(h->scp->dev, "SCP attached again after suspend\n");
 }
 
 /*
- * The detached SCP keeps running while the AP sleeps, and so does every sensor left
- * enabled: the hub then samples it and writes its events to the FIFO in DRAM. Switch all
- * sensors off before the detach; the first read after the resume enables a sensor again.
+ * The detach holds the SCP core in reset during the suspend, so a sensor left enabled
+ * would keep sampling in its last mode until the next restart. Switch all sensors off
+ * before the detach; the first read after the resume enables a sensor again.
  */
 static void lsh_sensors_off(struct lsh *h)
 {
@@ -1656,6 +1645,8 @@ static int lsh_status_show(struct seq_file *m, void *v)
 	seq_printf(m, "ipi: rx=%u rx_unhandled=%u last_rx=%u tx=%u tx_timeout=%u last_tx=%u wdt=%u\n",
 		   scp->ipi_rx_count, scp->ipi_rx_unhandled, scp->ipi_last_rx_id,
 		   scp->ipi_tx_count, scp->ipi_tx_timeout, scp->ipi_last_tx_id, scp->wdt_count);
+	seq_printf(m, "subsystem resets: %u failed: %u\n", scp->sys_reset_count,
+		   scp->sys_reset_fail);
 
 	spin_lock_irqsave(&h->rx_lock, flags);
 	seq_printf(m, "hub: rx=%u unmatched=%u init_done=%d notify(init/fifo/notify/batch/push)=%u/%u/%u/%u/%u queries=%u\n",
