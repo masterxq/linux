@@ -863,8 +863,26 @@ static int mtu3_ep0_queue(struct usb_ep *ep,
 
 static int mtu3_ep0_dequeue(struct usb_ep *ep, struct usb_request *req)
 {
-	/* we just won't support this */
-	return -EINVAL;
+	struct mtu3_ep *mep;
+	struct mtu3 *mtu;
+	unsigned long flags;
+	int ret = -EINVAL;
+
+	if (!ep || !req)
+		return -EINVAL;
+
+	mep = to_mtu3_ep(ep);
+	mtu = mep->mtu;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	/* ep0 holds one request at most; its data moves by PIO */
+	if (next_ep0_request(mtu) == to_mtu3_request(req)) {
+		mtu3_req_complete(mep, req, -ECONNRESET);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&mtu->lock, flags);
+
+	return ret;
 }
 
 static int mtu3_ep0_halt(struct usb_ep *ep, int value)
