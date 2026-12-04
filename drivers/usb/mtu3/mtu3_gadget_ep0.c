@@ -511,44 +511,47 @@ static void ep0_rx_state(struct mtu3 *mtu)
 	struct mtu3_request *mreq;
 	struct usb_request *req;
 	void __iomem *mbase = mtu->mac_base;
+	unsigned int len;
 	u32 maxp;
 	u32 csr;
-	u16 count = 0;
+	u16 count;
 
 	dev_dbg(mtu->dev, "%s\n", __func__);
 
-	csr = mtu3_readl(mbase, U3D_EP0CSR) & EP0_W1C_BITS;
+	/*
+	 * The gadget driver may queue the request of the data stage after its
+	 * setup() callback returned, e.g. FunctionFS from user space. Until
+	 * then RXPKTRDY stays set: the packet remains in the FIFO, and further
+	 * data and the status stage are NAKed. ep0_queue() reads it.
+	 */
 	mreq = next_ep0_request(mtu);
+	if (!mreq) {
+		dev_dbg(mtu->dev, "%s: no request yet\n", __func__);
+		return;
+	}
+
 	req = &mreq->request;
+	csr = mtu3_readl(mbase, U3D_EP0CSR) & EP0_W1C_BITS;
+	len = req->length - req->actual;
 
-	/* read packet and ack; or stall because of gadget driver bug */
-	if (req) {
-		void *buf = req->buf + req->actual;
-		unsigned int len = req->length - req->actual;
+	/* read the buffer */
+	count = mtu3_readl(mbase, U3D_RXCOUNT0);
+	if (count > len) {
+		req->status = -EOVERFLOW;
+		count = len;
+	}
+	ep0_read_fifo(mtu->ep0, req->buf + req->actual, count);
+	req->actual += count;
+	csr |= EP0_RXPKTRDY;
 
-		/* read the buffer */
-		count = mtu3_readl(mbase, U3D_RXCOUNT0);
-		if (count > len) {
-			req->status = -EOVERFLOW;
-			count = len;
-		}
-		ep0_read_fifo(mtu->ep0, buf, count);
-		req->actual += count;
-		csr |= EP0_RXPKTRDY;
+	maxp = mtu->g.ep0->maxpacket;
+	if (count < maxp || req->actual == req->length) {
+		mtu->ep0_state = MU3D_EP0_STATE_SETUP;
+		dev_dbg(mtu->dev, "ep0 state: %s\n", decode_ep0_state(mtu));
 
-		maxp = mtu->g.ep0->maxpacket;
-		if (count < maxp || req->actual == req->length) {
-			mtu->ep0_state = MU3D_EP0_STATE_SETUP;
-			dev_dbg(mtu->dev, "ep0 state: %s\n",
-				decode_ep0_state(mtu));
-
-			csr |= EP0_DATAEND;
-		} else {
-			req = NULL;
-		}
+		csr |= EP0_DATAEND;
 	} else {
-		csr |= EP0_RXPKTRDY | EP0_SENDSTALL;
-		dev_dbg(mtu->dev, "%s: SENDSTALL\n", __func__);
+		req = NULL;
 	}
 
 	mtu3_writel(mbase, U3D_EP0CSR, csr);
@@ -556,7 +559,6 @@ static void ep0_rx_state(struct mtu3 *mtu)
 	/* give back the request if have received all data */
 	if (req)
 		ep0_req_giveback(mtu, req);
-
 }
 
 /* transmitting to the host (IN) */
@@ -829,6 +831,10 @@ static int ep0_queue(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	/* sequence #1, IN ... start writing the data */
 	if (mtu->ep0_state == MU3D_EP0_STATE_TX)
 		ep0_tx_state(mtu);
+	/* OUT ... data that arrived before the request */
+	else if (mtu->ep0_state == MU3D_EP0_STATE_RX &&
+		 (mtu3_readl(mtu->mac_base, U3D_EP0CSR) & EP0_RXPKTRDY))
+		ep0_rx_state(mtu);
 
 	return 0;
 }
