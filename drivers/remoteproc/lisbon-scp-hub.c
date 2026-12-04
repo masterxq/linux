@@ -18,9 +18,11 @@
  *  - it sets up the SCP logger (ring buffer in the shared DRAM region) and exposes the log of
  *    the SCP, both the SRAM ring and the DRAM buffer,
  *  - it shows the SCP state (reset, clocks, registers, loader parameters, IPI counters),
- *  - before system suspend it detaches the SCP (the PMIC, SPM and DVFS setup the vendor
- *    makes for a hub that runs while the AP sleeps is missing) and attaches it again
- *    afterwards; with suspend_detach=0 it refuses the suspend instead,
+ *  - before system suspend it switches all sensors off and leaves the SCP running: the
+ *    firmware requests the clock, bus and DRAM from the SPM itself while the AP sleeps.
+ *    After the suspend it syncs the time base; an SCP that does not answer is restarted
+ *    (suspend_detach=1 instead detaches the SCP for the suspend and starts it again
+ *    afterwards),
  *  - after each hub setup it hands the factory calibration of the light/proximity sensor
  *    to the hub (config data, see ps_cali/als_cali) and switches the proximity driver of
  *    the hub to the mode the Android HAL uses while an app listens (config data 6),
@@ -290,9 +292,9 @@ static unsigned int first_ms = 1000;
 module_param(first_ms, uint, 0644);
 MODULE_PARM_DESC(first_ms, "wait this long for the first sample after enabling a sensor");
 
-static bool suspend_detach = true;
+static bool suspend_detach;
 module_param(suspend_detach, bool, 0644);
-MODULE_PARM_DESC(suspend_detach, "detach the SCP before system suspend (0: refuse the suspend)");
+MODULE_PARM_DESC(suspend_detach, "detach the SCP for system suspend (0: keep it running)");
 
 static bool dramlog = true;
 module_param(dramlog, bool, 0444);
@@ -409,6 +411,7 @@ struct lsh {
 	/* system suspend */
 	struct work_struct resume_work;
 	bool pm_detached;
+	bool pm_kept;		/* the SCP ran through the suspend */
 	bool pm_restart;	/* restart failed: try again after the next suspend */
 	bool pm_sensors_off;	/* no sensor enables until the SCP is detached */
 	int pm_err;
@@ -1407,14 +1410,38 @@ static void lsh_boot_work(struct work_struct *work)
 }
 
 /*
- * The attach of mtk_scp resets the whole SCP subsystem when a core restart fails. If
- * the SCP still does not start, try again after the next system suspend instead of
- * leaving the hub off until the next boot.
+ * After a suspend the SCP ran through, sync the time base; an SCP that does not answer
+ * hangs and is restarted. The attach of mtk_scp resets the whole SCP subsystem when a
+ * core restart fails. If the SCP still does not start, try again after the next system
+ * suspend instead of leaving the hub off until the next boot.
  */
 static void lsh_resume_work(struct work_struct *work)
 {
 	struct lsh *h = container_of(work, struct lsh, resume_work);
 	int ret = 0;
+
+	if (h->pm_kept) {
+		h->pm_kept = false;
+		if (h->rproc->state == RPROC_ATTACHED) {
+			if (!READ_ONCE(h->hub_ready))
+				return;
+			ret = lsh_send_timestamp(h);
+			if (!ret) {
+				schedule_delayed_work(&h->sync_work,
+						      msecs_to_jiffies(LSH_SYNC_PERIOD_MS));
+				return;
+			}
+			dev_err(h->scp->dev, "SCP does not answer after suspend (%d), restarting it\n",
+				ret);
+			ret = rproc_detach(h->rproc);
+			if (ret) {
+				dev_err(h->scp->dev, "SCP detach failed: %d\n", ret);
+				h->pm_err = ret;
+				return;
+			}
+			h->booted = false;
+		}
+	}
 
 	if (h->rproc->state != RPROC_ATTACHED)
 		ret = rproc_boot(h->rproc);
@@ -1429,9 +1456,10 @@ static void lsh_resume_work(struct work_struct *work)
 }
 
 /*
- * The detach holds the SCP core in reset during the suspend, so a sensor left enabled
- * would keep sampling in its last mode until the next restart. Switch all sensors off
- * before the detach; the first read after the resume enables a sensor again.
+ * A sensor left enabled would keep sampling through the suspend: the running hub writes
+ * its events to the FIFO in DRAM and interrupts the AP, a detached hub leaves the sensor
+ * in its last mode. Switch all sensors off before the suspend; the first read after the
+ * resume enables a sensor again.
  */
 static void lsh_sensors_off(struct lsh *h)
 {
@@ -1466,12 +1494,13 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 		flush_work(&h->resume_work);
 		if (h->rproc->state != RPROC_ATTACHED)
 			return NOTIFY_DONE;
-		if (!suspend_detach) {
-			dev_warn(h->scp->dev, "SCP running, suspend refused (detach it first)\n");
-			return notifier_from_errno(-EBUSY);
-		}
 		lsh_sensors_off(h);
-		/* without PMIC/SPM/DVFS setup the hub must not run while the AP sleeps */
+		if (!suspend_detach) {
+			/* no time base requests to the SCP while the AP sleeps */
+			cancel_delayed_work_sync(&h->sync_work);
+			h->pm_kept = true;
+			return NOTIFY_OK;
+		}
 		ret = rproc_detach(h->rproc);
 		if (!ret && h->rproc->state == RPROC_ATTACHED)
 			ret = -EBUSY;	/* someone else still holds the rproc */
@@ -1488,7 +1517,7 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 		WRITE_ONCE(h->pm_sensors_off, false);
-		if (h->pm_detached || h->pm_restart) {
+		if (h->pm_kept || h->pm_detached || h->pm_restart) {
 			h->pm_detached = false;
 			schedule_work(&h->resume_work);
 		}
