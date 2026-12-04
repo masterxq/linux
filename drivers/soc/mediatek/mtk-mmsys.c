@@ -207,6 +207,38 @@ int mtk_mmsys_mdp_linear_route(struct device *dev, bool enable)
 }
 EXPORT_SYMBOL_GPL(mtk_mmsys_mdp_linear_route);
 
+#define MT6785_MMSYS_MOUT_RST		0x050
+#define MT6785_MMSYS_MOUT_RST_MDP_RDMA0	BIT(12)
+#define MT6785_MMSYS_SW0_RST_B		0x140
+#define MT6785_MMSYS_SW0_RST_MDP_RDMA0	BIT(5)
+#define MT6785_MMSYS_SW0_RST_MDP_WROT0	BIT(10)
+
+/*
+ * Recover the memory path when the engines' own soft resets do not complete:
+ * pulse the subsystem resets of MDP_RDMA0 and MDP_WROT0 (active low) and the
+ * reset of the RDMA0 output switch. Display engines are not affected.
+ */
+int mtk_mmsys_mdp_linear_reset(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+	u32 engines = MT6785_MMSYS_SW0_RST_MDP_RDMA0 | MT6785_MMSYS_SW0_RST_MDP_WROT0;
+	unsigned long flags;
+
+	if (mmsys->data != &mt6785_mmsys_driver_data)
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&mmsys->lock, flags);
+	mtk_mmsys_update_bits(mmsys, MT6785_MMSYS_SW0_RST_B, engines, 0, NULL);
+	mtk_mmsys_update_bits(mmsys, MT6785_MMSYS_SW0_RST_B, engines, engines, NULL);
+	mtk_mmsys_update_bits(mmsys, MT6785_MMSYS_MOUT_RST, MT6785_MMSYS_MOUT_RST_MDP_RDMA0,
+			      MT6785_MMSYS_MOUT_RST_MDP_RDMA0, NULL);
+	mtk_mmsys_update_bits(mmsys, MT6785_MMSYS_MOUT_RST, MT6785_MMSYS_MOUT_RST_MDP_RDMA0,
+			      0, NULL);
+	spin_unlock_irqrestore(&mmsys->lock, flags);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_mdp_linear_reset);
+
 void mtk_mmsys_ddp_connect(struct device *dev,
 			   enum mtk_ddp_comp_id cur,
 			   enum mtk_ddp_comp_id next)
@@ -431,10 +463,9 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 	}
 
 	mmsys->data = of_device_get_match_data(&pdev->dev);
+	spin_lock_init(&mmsys->lock);
 
 	if (mmsys->data->num_resets > 0) {
-		spin_lock_init(&mmsys->lock);
-
 		mmsys->rcdev.owner = THIS_MODULE;
 		mmsys->rcdev.nr_resets = mmsys->data->num_resets;
 		mmsys->rcdev.ops = &mtk_mmsys_reset_ops;
