@@ -25,6 +25,8 @@
 #define MT6785_SCP_DEBUG_PC		0xb4
 #define MT6785_SCP_SLEEP_STATUS		0x114
 #define MT6785_SCP_A_IS_SLEEP		BIT(0)
+#define MT6785_SCP_SYS_CTRL		0xe4
+#define MT6785_SCP_SYS_CTRL_CORE_EN	BIT(1)
 #define MT8183_WDT_CFG			0x84
 #define MT8183_SCP_CLK_SW_SEL		0x4000
 #define MT8183_SCP_CLK_DIV_SEL		0x4024
@@ -37,6 +39,12 @@
 #define MT8183_SCP_DCACHE_CON		MT8183_SCP_CACHE_SEL(1)
 #define MT8183_SCP_CACHESIZE_8KB	BIT(8)
 #define MT8183_SCP_CACHE_CON_WAYEN	BIT(10)
+
+#define MT6785_SCP_CACHE_SIZE		GENMASK(9, 8)
+#define MT6785_SCP_CACHE_REGION_EN(x)	(MT8183_SCP_CACHE_SEL(x) + 0x2c)
+#define MT6785_SCP_CACHE_ENTRY(x)	(MT8183_SCP_CACHE_SEL(x) + 0x2000)
+#define MT6785_SCP_CACHE_END_ENTRY(x)	(MT8183_SCP_CACHE_SEL(x) + 0x2040)
+#define MT6785_SCP_CACHE_ENTRY_C	BIT(8)
 
 #define MT8186_SCP_L1_SRAM_PD_P1	0x40B0
 #define MT8186_SCP_L1_SRAM_PD_p2	0x40B4
@@ -213,6 +221,8 @@ struct mtk_scp {
 	struct regmap *infracfg;
 	u32 ready_info;
 	bool running;
+	/* the "cfg" region covers the cache controller */
+	bool cache_regs;
 
 	/* scp_awake_get()/scp_awake_put() */
 	struct mutex awake_lock;
@@ -225,6 +235,8 @@ struct mtk_scp {
 	unsigned int ipi_tx_timeout;
 	unsigned int awake_fail;
 	unsigned int wdt_count;
+	unsigned int sys_reset_count;
+	unsigned int sys_reset_fail;
 	u32 ipi_last_rx_id;
 	u32 ipi_last_tx_id;
 };
