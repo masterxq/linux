@@ -29,13 +29,22 @@
  *  - then it has the hub calibrate the crosstalk offset of the proximity sensor, unless the
  *    sensor is covered at that moment (ps_xtalk),
  *  - after the first hub setup it adds the auxiliary device "lisbon_scp_hub.iio" for the
- *    IIO devices of lisbon-scp-iio.
+ *    IIO devices of lisbon-scp-iio,
+ *  - it enables the gesture sensors of the hub that the module parameter "gestures" lists and
+ *    reports their events on two input devices: "SCP gestures" sends KEY_CAMERA (camera
+ *    gesture, a double twist) and KEY_WAKEUP (lift to view, glance), "SCP gesture events"
+ *    EV_MSC events for all gestures (MSC_GESTURE = Android sensor type of the gesture,
+ *    MSC_RAW = first data word). The gesture sensors stay enabled through system suspend while
+ *    the hub device may wake the system (power/wakeup); the interrupt of the SCP is then a wakeup
+ *    interrupt and each gesture a wakeup event of the input device that reports it.
+ *    Parameter blocks of the gesture detectors (thresholds) come from user space through
+ *    the attribute gesture_config of the hub device.
  *
  * debugfs: /sys/kernel/debug/lisbon-scp/{status,sensors,hub,log,dramlog,eint}
  *   echo query > sensors          ask the hub again
  *   echo "on accel" > hub         enable a sensor until "off accel" (also gyro, mag, light,
  *                                 prox), "sync" sends the time base again
- *   echo "cfg prox 6 1" > hub     send config data (up to 8 integers) to a sensor
+ *   echo "cfg prox 6 1" > hub     send config data (up to 11 integers) to a sensor
  *   echo "cali prox" > hub        start the calibration of a sensor; the result comes back
  *                                 as calibration event (hub: "cali" values)
  *   echo "get prox" > hub         ask the hub for the current data of a sensor (GET_DATA),
@@ -58,6 +67,8 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/firmware.h>
+#include <linux/input.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kstrtox.h>
@@ -65,6 +76,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/remoteproc.h>
 #include <linux/seq_file.h>
@@ -157,7 +169,9 @@
 #define LSH_CONFIG_CFG_DATA	3
 #define LSH_CONFIG_CALIBRATE	4
 #define LSH_CONFIG_SIZE		20
-#define LSH_CFG_MAX		8
+#define LSH_CFG_MAX		11
+/* rate of on-change sensors in the config command */
+#define LSH_RATE_ONCHANGE	0xffffff01
 
 /*
  * Config data of the TMD2755 driver in the hub (first word = type): proximity 0 = factory
@@ -238,6 +252,47 @@ struct lsh_fifo {
 };
 
 struct lsh;
+
+/*
+ * Gesture and state sensors of the hub (Android sensor types; the hub takes the type in the
+ * config command and reports handle = type - 1 in its events). All wake the AP except lift
+ * to silence. The first data word is the probability of the gesture or the state.
+ */
+enum lsh_gesture_dev {
+	LSH_GDEV_KEYS,		/* "SCP gestures": keys */
+	LSH_GDEV_EVENTS,	/* "SCP gesture events": EV_MSC only */
+	LSH_GDEV_NUM,
+};
+
+static const struct lsh_gesture_desc {
+	u8 type;
+	const char *label;
+	unsigned int key;	/* key on "SCP gestures", 0: only EV_MSC on "SCP gesture events" */
+} lsh_gestures[] = {
+	{ 76, "camgest", KEY_CAMERA },		/* camera gesture: double twist */
+	{ 77, "chopchop", 0 },			/* double chop */
+	{ 78, "glance", KEY_WAKEUP },		/* approach or movement while in view */
+	{ 79, "ltv", KEY_WAKEUP },		/* lift to view */
+	{ 80, "ftm", 0 },			/* flip to mute (turned face down) */
+	{ 82, "lts", 0 },			/* lift to silence */
+	{ 74, "flatup", 0 },			/* lying flat, display up */
+	{ 75, "flatdown", 0 },			/* lying flat, display down */
+	{ 73, "stowed", 0 },			/* in a pocket or bag */
+	{ 27, "orient", 0 },			/* display orientation */
+};
+
+#define LSH_NUM_GESTURES	ARRAY_SIZE(lsh_gestures)
+#define LSH_GESTURE_WAKE_MS	500
+
+struct lsh_gesture_state {
+	unsigned int events;
+	s32 last[3];
+	u64 timestamp;
+	/* parameter block from user space, protected by gest_lock */
+	u32 cfg[LSH_CFG_MAX];
+	unsigned int cfg_len;
+	int cfg_result;
+};
 
 /* one sensor type of the hub */
 struct lsh_sensor {
@@ -332,6 +387,58 @@ static bool ps_xtalk = true;
 module_param(ps_xtalk, bool, 0644);
 MODULE_PARM_DESC(ps_xtalk, "proximity crosstalk calibration after each hub setup");
 
+/* gestures to enable, bit n = lsh_gestures[n] */
+static unsigned long gestures_mask;
+static void lsh_gestures_changed(void);
+
+static int lsh_gestures_set(const char *val, const struct kernel_param *kp)
+{
+	char buf[160], *p = buf, *tok;
+	unsigned long mask = 0;
+	unsigned int i;
+
+	if (strscpy(buf, val, sizeof(buf)) < 0)
+		return -EINVAL;
+	while ((tok = strsep(&p, " ,\n")) != NULL) {
+		if (!*tok || !strcmp(tok, "none"))
+			continue;
+		if (!strcmp(tok, "all")) {
+			mask = GENMASK(LSH_NUM_GESTURES - 1, 0);
+			continue;
+		}
+		for (i = 0; i < LSH_NUM_GESTURES; i++)
+			if (!strcmp(tok, lsh_gestures[i].label))
+				break;
+		if (i == LSH_NUM_GESTURES)
+			return -EINVAL;
+		mask |= BIT(i);
+	}
+	WRITE_ONCE(gestures_mask, mask);
+	lsh_gestures_changed();
+
+	return 0;
+}
+
+static int lsh_gestures_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long mask = READ_ONCE(gestures_mask);
+	unsigned int i;
+	int n = 0;
+
+	for (i = 0; i < LSH_NUM_GESTURES; i++)
+		if (mask & BIT(i))
+			n += sysfs_emit_at(buf, n, "%s%s", n ? "," : "", lsh_gestures[i].label);
+
+	return n + sysfs_emit_at(buf, n, "%s\n", n ? "" : "none");
+}
+
+static const struct kernel_param_ops lsh_gestures_ops = {
+	.set = lsh_gestures_set,
+	.get = lsh_gestures_get,
+};
+module_param_cb(gestures, &lsh_gestures_ops, NULL, 0644);
+MODULE_PARM_DESC(gestures, "gesture sensors to enable: none, all or a list of camgest,chopchop,glance,ltv,ftm,lts,flatup,flatdown,stowed,orient");
+
 struct lsh {
 	struct mtk_scp *scp;
 	struct rproc *rproc;
@@ -372,7 +479,6 @@ struct lsh {
 	phys_addr_t fifo_phys;
 	u32 fifo_size;
 	u32 wp_pending;
-	struct work_struct fifo_work;
 	/* protects the FIFO read side and the newest samples of the sensors */
 	spinlock_t data_lock;
 	unsigned int fifo_bad;
@@ -403,6 +509,23 @@ struct lsh {
 
 	/* IIO devices, added after the first hub setup */
 	struct auxiliary_device *iio;
+
+	/* gestures: enable state in the hub (bit per lsh_gestures entry), protected by gest_lock */
+	struct mutex gest_lock;
+	unsigned long gest_on;
+	unsigned long gest_cfg_pending;	/* parameter blocks still to send */
+	int gest_err;
+	struct work_struct gest_work;
+	struct input_dev *gdev[LSH_GDEV_NUM];
+	/* events of each gesture, protected by data_lock */
+	struct lsh_gesture_state gest[LSH_NUM_GESTURES];
+	/* interrupt of the SCP: a wakeup interrupt while the gestures are armed for suspend */
+	int irq;
+	bool irq_wake;
+	bool pm_armed;		/* the gestures stay enabled through this suspend */
+	bool pm_asleep;		/* from the device suspend to the end of the system suspend */
+	unsigned int wakes_gesture;
+	unsigned int wakes_other;
 
 	/* factory calibration from the firmware files, 0 if there is none */
 	int fw_ps_cali[4];
@@ -451,6 +574,15 @@ static bool lsh_running(struct lsh *h)
 	return h->scp->running && h->rproc->state == RPROC_ATTACHED;
 }
 
+static void lsh_fifo_read(struct lsh *h);
+
+/* an IPI while the system suspends or sleeps: count it, a gesture counts on its own */
+static void lsh_note_wake(struct lsh *h)
+{
+	if (READ_ONCE(h->pm_asleep))
+		WRITE_ONCE(h->wakes_other, h->wakes_other + 1);
+}
+
 /* ---- sensor IPI 8: requests and notifications ---- */
 
 static void lsh_sensor_ipi(void *data, unsigned int len, void *priv)
@@ -460,6 +592,7 @@ static void lsh_sensor_ipi(void *data, unsigned int len, void *priv)
 	unsigned long flags;
 	bool setup = false, fifo = false;
 
+	lsh_note_wake(h);
 	if (len < 4 || len > LSH_PKT_SIZE)
 		return;
 
@@ -490,8 +623,12 @@ static void lsh_sensor_ipi(void *data, unsigned int len, void *priv)
 
 	if (setup)
 		schedule_work(&h->setup_work);
+	/*
+	 * read the events here (threaded interrupt): after a wakeup by the SCP the gesture is
+	 * reported as wakeup event before user space runs again
+	 */
 	if (fifo)
-		schedule_work(&h->fifo_work);
+		lsh_fifo_read(h);
 }
 
 /* send one sensor IPI request and wait for the answer of the same type and action */
@@ -665,6 +802,55 @@ static struct lsh_sensor *lsh_by_handle(struct lsh *h, u8 handle)
 	return NULL;
 }
 
+static int lsh_gesture_by_handle(u8 handle)
+{
+	unsigned int i;
+
+	for (i = 0; i < LSH_NUM_GESTURES; i++)
+		if (lsh_gestures[i].type == handle + 1)
+			return i;
+	return -ENOENT;
+}
+
+/*
+ * One gesture event: MSC_GESTURE/MSC_RAW on "SCP gesture events", the key of the gesture on
+ * "SCP gestures", and a wakeup event of the input device that carries the key (or of the event
+ * device for gestures without a key). While the system suspends, the wakeup event aborts the
+ * suspend.
+ */
+static void lsh_gesture_event(struct lsh *h, unsigned int g, const u8 *e)
+{
+	const struct lsh_gesture_desc *d = &lsh_gestures[g];
+	struct lsh_gesture_state *st = &h->gest[g];
+	struct input_dev *in;
+	bool asleep = READ_ONCE(h->pm_asleep);
+	int i;
+
+	lockdep_assert_held(&h->data_lock);
+
+	st->events++;
+	for (i = 0; i < ARRAY_SIZE(st->last); i++)
+		st->last[i] = get_unaligned_le32(&e[LSH_EVT_DATA + 4 * i]);
+	st->timestamp = get_unaligned_le64(&e[LSH_EVT_TIME]);
+	if (!(READ_ONCE(h->gest_on) & BIT(g)))
+		return;
+
+	in = h->gdev[LSH_GDEV_EVENTS];
+	input_event(in, EV_MSC, MSC_GESTURE, d->type);
+	input_event(in, EV_MSC, MSC_RAW, st->last[0]);
+	input_sync(in);
+	if (d->key) {
+		in = h->gdev[LSH_GDEV_KEYS];
+		input_report_key(in, d->key, 1);
+		input_sync(in);
+		input_report_key(in, d->key, 0);
+		input_sync(in);
+	}
+	pm_wakeup_dev_event(&in->dev, LSH_GESTURE_WAKE_MS, asleep);
+	if (asleep)
+		h->wakes_gesture++;
+}
+
 static void lsh_fifo_event(struct lsh *h, const u8 *e)
 {
 	struct lsh_sensor *s = lsh_by_handle(h, e[LSH_EVT_TYPE]);
@@ -673,7 +859,11 @@ static void lsh_fifo_event(struct lsh *h, const u8 *e)
 
 	h->fifo_events++;
 	if (!s) {
-		h->fifo_unknown++;
+		i = lsh_gesture_by_handle(e[LSH_EVT_TYPE]);
+		if (i >= 0 && action == LSH_EVT_ACTION_DATA)
+			lsh_gesture_event(h, i, e);
+		else if (i < 0)
+			h->fifo_unknown++;
 		return;
 	}
 	if (action < LSH_EVT_ACTIONS)
@@ -698,9 +888,8 @@ static bool lsh_fifo_pos_ok(struct lsh *h, u32 pos)
 	return pos < h->fifo_size && !(pos % LSH_EVT_SIZE);
 }
 
-static void lsh_fifo_work(struct work_struct *work)
+static void lsh_fifo_read(struct lsh *h)
 {
-	struct lsh *h = container_of(work, struct lsh, fifo_work);
 	struct lsh_fifo *f = h->fifo;
 	u8 e[LSH_EVT_SIZE];
 	unsigned long flags;
@@ -774,6 +963,7 @@ static void lsh_chre_ipi(void *data, unsigned int len, void *priv)
 	unsigned long flags;
 	bool ack = false;
 
+	lsh_note_wake(h);
 	spin_lock_irqsave(&h->rx_lock, flags);
 	h->chre_rx++;
 	if (h->chre_wait && !h->chre_len && len <= sizeof(h->chre_buf)) {
@@ -931,7 +1121,7 @@ static int lsh_chre_write(struct lsh *h, const void *data, u8 len, u8 *result)
  * type, command, flags, then the config data of CFG_DATA as little endian words.
  * Return: answer byte of the hub (>= 0) or a negative error
  */
-static int lsh_sensor_cmd(struct lsh *h, struct lsh_sensor *s, u8 command,
+static int lsh_config_cmd(struct lsh *h, u8 type, u32 rate, u8 command,
 			  const s32 *data, unsigned int n)
 {
 	u8 cmd[LSH_CONFIG_SIZE + 4 * LSH_CFG_MAX] = {};
@@ -944,8 +1134,8 @@ static int lsh_sensor_cmd(struct lsh *h, struct lsh_sensor *s, u8 command,
 
 	put_unaligned_le32(LSH_EVT_NO_SENSOR_CONFIG, &cmd[0]);
 	put_unaligned_le64(0, &cmd[4]);			/* latency: report every sample */
-	put_unaligned_le32(rates[s - h->sensors], &cmd[12]);
-	cmd[16] = s->handle + 1;			/* Android sensor type */
+	put_unaligned_le32(rate, &cmd[12]);
+	cmd[16] = type;					/* Android sensor type */
 	cmd[17] = command;
 	for (i = 0; i < n; i++)
 		put_unaligned_le32(data[i], &cmd[LSH_CONFIG_SIZE + 4 * i]);
@@ -954,6 +1144,152 @@ static int lsh_sensor_cmd(struct lsh *h, struct lsh_sensor *s, u8 command,
 
 	return ret ? ret : result;
 }
+
+static int lsh_sensor_cmd(struct lsh *h, struct lsh_sensor *s, u8 command,
+			  const s32 *data, unsigned int n)
+{
+	return lsh_config_cmd(h, s->handle + 1, rates[s - h->sensors], command, data, n);
+}
+
+/* ---- gestures ---- */
+
+/*
+ * Bring the gesture sensors of the hub to the wanted state: the "gestures" parameter, or none
+ * while the sensors are off for a system suspend without wakeup by gestures.
+ */
+static void lsh_gestures_apply(struct lsh *h)
+{
+	unsigned long want, diff;
+	unsigned int g;
+	int ret, err = 0;
+
+	mutex_lock(&h->gest_lock);
+	want = READ_ONCE(h->pm_sensors_off) && !h->pm_armed ? 0 : READ_ONCE(gestures_mask);
+	if (!READ_ONCE(h->hub_ready))
+		goto out;
+	for_each_set_bit(g, &h->gest_cfg_pending, LSH_NUM_GESTURES) {
+		struct lsh_gesture_state *st = &h->gest[g];
+
+		ret = lsh_config_cmd(h, lsh_gestures[g].type, LSH_RATE_ONCHANGE,
+				     LSH_CONFIG_CFG_DATA, (const s32 *)st->cfg, st->cfg_len);
+		st->cfg_result = ret;
+		if (ret < 0) {
+			dev_warn(h->scp->dev, "%s parameters failed: %d\n",
+				 lsh_gestures[g].label, ret);
+			err = ret;
+		}
+		clear_bit(g, &h->gest_cfg_pending);
+	}
+	diff = want ^ h->gest_on;
+	for_each_set_bit(g, &diff, LSH_NUM_GESTURES) {
+		bool on = want & BIT(g);
+
+		/* state sensors report their state right after the enable */
+		WRITE_ONCE(h->gest_on, h->gest_on ^ BIT(g));
+		ret = lsh_config_cmd(h, lsh_gestures[g].type, LSH_RATE_ONCHANGE,
+				     on ? LSH_CONFIG_ENABLE : LSH_CONFIG_DISABLE, NULL, 0);
+		if (ret < 0) {
+			dev_warn(h->scp->dev, "%s %s failed: %d\n", on ? "enable" : "disable",
+				 lsh_gestures[g].label, ret);
+			WRITE_ONCE(h->gest_on, h->gest_on ^ BIT(g));
+			err = ret;
+		}
+	}
+	h->gest_err = err;
+out:
+	mutex_unlock(&h->gest_lock);
+}
+
+static void lsh_gest_work(struct work_struct *work)
+{
+	lsh_gestures_apply(container_of(work, struct lsh, gest_work));
+}
+
+static void lsh_gestures_changed(void)
+{
+	struct lsh *h = lsh_dev;
+
+	/* parameter writes and the removal of the driver hold the parameter lock */
+	if (h)
+		schedule_work(&h->gest_work);
+}
+
+/*
+ * gesture_config: parameter block of a gesture detector as the hub takes it with the config
+ * data command, e.g. thresholds as IEEE 754 single precision values: "<gesture> <word> ...",
+ * up to 11 32-bit words, "<gesture>" alone drops the block (the hub keeps its values until
+ * the next start of the SCP). The driver sends a block when it is written and again after
+ * each start of the SCP, before it enables the gesture.
+ */
+static ssize_t gesture_config_store(struct device *dev, struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct lsh *h = dev_get_drvdata(dev);
+	u32 cfg[LSH_CFG_MAX];
+	char tmp[256], *p = tmp, *tok;
+	unsigned int g, n = 0;
+
+	if (strscpy(tmp, buf, sizeof(tmp)) < 0)
+		return -EINVAL;
+	tok = strsep(&p, "\n ");
+	for (g = 0; g < LSH_NUM_GESTURES; g++)
+		if (!strcmp(tok, lsh_gestures[g].label))
+			break;
+	if (g == LSH_NUM_GESTURES)
+		return -EINVAL;
+	while (p && (tok = strsep(&p, "\n ")) != NULL) {
+		if (!*tok)
+			continue;
+		if (n == LSH_CFG_MAX || kstrtou32(tok, 0, &cfg[n]))
+			return -EINVAL;
+		n++;
+	}
+
+	mutex_lock(&h->gest_lock);
+	memcpy(h->gest[g].cfg, cfg, n * sizeof(*cfg));
+	h->gest[g].cfg_len = n;
+	h->gest[g].cfg_result = 0;
+	if (n)
+		set_bit(g, &h->gest_cfg_pending);
+	else
+		clear_bit(g, &h->gest_cfg_pending);
+	mutex_unlock(&h->gest_lock);
+	schedule_work(&h->gest_work);
+
+	return count;
+}
+
+static ssize_t gesture_config_show(struct device *dev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct lsh *h = dev_get_drvdata(dev);
+	unsigned int g, i;
+	int n = 0;
+
+	mutex_lock(&h->gest_lock);
+	for (g = 0; g < LSH_NUM_GESTURES; g++) {
+		struct lsh_gesture_state *st = &h->gest[g];
+
+		if (!st->cfg_len)
+			continue;
+		n += sysfs_emit_at(buf, n, "%s", lsh_gestures[g].label);
+		for (i = 0; i < st->cfg_len; i++)
+			n += sysfs_emit_at(buf, n, " %#x", st->cfg[i]);
+		n += sysfs_emit_at(buf, n, " (%s%d)\n",
+				   test_bit(g, &h->gest_cfg_pending) ? "pending, " : "",
+				   st->cfg_result);
+	}
+	mutex_unlock(&h->gest_lock);
+
+	return n;
+}
+static DEVICE_ATTR_RW(gesture_config);
+
+static struct attribute *lsh_attrs[] = {
+	&dev_attr_gesture_config.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(lsh);
 
 /*
  * GET_DATA (sensor IPI action 2): the hub answers with its current data of the sensor
@@ -1274,6 +1610,7 @@ static void lsh_setup_work(struct work_struct *work)
 		 h->fifo_size, h->cali_err);
 	if (READ_ONCE(ps_xtalk) && !h->sensors[LISBON_SCP_PROX].err)
 		schedule_work(&h->xtalk_work);
+	schedule_work(&h->gest_work);
 
 	/* the sensor list stays the same for later runs of the SCP */
 	if (!h->iio) {
@@ -1292,9 +1629,17 @@ static void lsh_subdev_stop(struct rproc_subdev *subdev, bool crashed)
 {
 	struct lsh *h = container_of(subdev, struct lsh, subdev);
 	unsigned long flags;
+	int i;
 
 	WRITE_ONCE(h->hub_ready, false);
 	WRITE_ONCE(h->gen, h->gen + 1);
+	/* a new run of the SCP starts with all sensors off and default parameters */
+	mutex_lock(&h->gest_lock);
+	WRITE_ONCE(h->gest_on, 0);
+	for (i = 0; i < LSH_NUM_GESTURES; i++)
+		if (h->gest[i].cfg_len)
+			set_bit(i, &h->gest_cfg_pending);
+	mutex_unlock(&h->gest_lock);
 	spin_lock_irqsave(&h->rx_lock, flags);
 	h->init_done = false;
 	spin_unlock_irqrestore(&h->rx_lock, flags);
@@ -1492,9 +1837,18 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 		 */
 		flush_work(&h->boot_work);
 		flush_work(&h->resume_work);
+		h->pm_armed = false;
 		if (h->rproc->state != RPROC_ATTACHED)
 			return NOTIFY_DONE;
 		lsh_sensors_off(h);
+		/*
+		 * Gestures that wake the system keep their sensors on, the others go off with
+		 * the plain sensors
+		 */
+		h->pm_armed = !suspend_detach && h->irq > 0 && device_may_wakeup(h->dev) &&
+			      READ_ONCE(gestures_mask) && READ_ONCE(h->hub_ready);
+		cancel_work_sync(&h->gest_work);
+		lsh_gestures_apply(h);
 		if (!suspend_detach) {
 			/* no time base requests to the SCP while the AP sleeps */
 			cancel_delayed_work_sync(&h->sync_work);
@@ -1516,15 +1870,83 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
+		WRITE_ONCE(h->pm_asleep, false);
 		WRITE_ONCE(h->pm_sensors_off, false);
+		h->pm_armed = false;
 		if (h->pm_kept || h->pm_detached || h->pm_restart) {
 			h->pm_detached = false;
 			schedule_work(&h->resume_work);
 		}
+		schedule_work(&h->gest_work);
 		return NOTIFY_OK;
 	}
 
 	return NOTIFY_DONE;
+}
+
+/*
+ * With gestures armed for the suspend the SCP interrupt wakes the system: the hub pushes a
+ * gesture event to the AP at once and raises the interrupt.
+ */
+static int lsh_suspend(struct device *dev)
+{
+	struct lsh *h = dev_get_drvdata(dev);
+
+	WRITE_ONCE(h->pm_asleep, true);
+	if (h->pm_armed && !enable_irq_wake(h->irq))
+		h->irq_wake = true;
+
+	return 0;
+}
+
+static int lsh_resume(struct device *dev)
+{
+	struct lsh *h = dev_get_drvdata(dev);
+
+	if (h->irq_wake) {
+		disable_irq_wake(h->irq);
+		h->irq_wake = false;
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(lsh_pm_ops, lsh_suspend, lsh_resume);
+
+static int lsh_input_init(struct lsh *h)
+{
+	static const char * const names[LSH_GDEV_NUM] = {
+		[LSH_GDEV_KEYS] = "SCP gestures",
+		[LSH_GDEV_EVENTS] = "SCP gesture events",
+	};
+	unsigned int i, g;
+	int ret;
+
+	for (i = 0; i < LSH_GDEV_NUM; i++) {
+		struct input_dev *in = devm_input_allocate_device(h->dev);
+
+		if (!in)
+			return -ENOMEM;
+		in->name = names[i];
+		in->phys = "lisbon-scp-hub/input" __stringify(i);
+		in->id.bustype = BUS_HOST;
+		if (i == LSH_GDEV_KEYS) {
+			for (g = 0; g < LSH_NUM_GESTURES; g++)
+				if (lsh_gestures[g].key)
+					input_set_capability(in, EV_KEY, lsh_gestures[g].key);
+		} else {
+			input_set_capability(in, EV_MSC, MSC_GESTURE);
+			input_set_capability(in, EV_MSC, MSC_RAW);
+		}
+		ret = input_register_device(in);
+		if (ret)
+			return ret;
+		/* wakeup source of the gestures this device reports */
+		device_init_wakeup(&in->dev, true);
+		h->gdev[i] = in;
+	}
+
+	return 0;
 }
 
 /* ---- logger and diagnostics ---- */
@@ -1567,6 +1989,7 @@ static void lsh_logger_wakeup_ipi(void *data, unsigned int len, void *priv)
 {
 	struct lsh *h = priv;
 
+	lsh_note_wake(h);
 	h->logger_wakeups++;
 }
 
@@ -1574,6 +1997,7 @@ static void lsh_pll_ipi(void *data, unsigned int len, void *priv)
 {
 	struct lsh *h = priv;
 
+	lsh_note_wake(h);
 	h->pll_requests++;
 	if (len >= 8) {
 		h->pll_last[0] = get_unaligned_le32(data);
@@ -1811,6 +2235,21 @@ static int lsh_hub_show(struct seq_file *m, void *v)
 		   h->boot_err, h->iio ? dev_name(&h->iio->dev) : "-");
 	seq_printf(m, "crosstalk: ps_xtalk=%d result=%d raw_before=%d\n", READ_ONCE(ps_xtalk),
 		   h->xtalk_err, h->xtalk_raw);
+	seq_printf(m, "gestures: on=%#lx want=%#lx err=%d irq=%d wakeup=%d armed=%d wakes gesture=%u other=%u\n",
+		   READ_ONCE(h->gest_on), READ_ONCE(gestures_mask), h->gest_err, h->irq,
+		   device_may_wakeup(h->dev), h->pm_armed, h->wakes_gesture, h->wakes_other);
+	spin_lock_irqsave(&h->data_lock, flags);
+	for (i = 0; i < LSH_NUM_GESTURES; i++) {
+		struct lsh_gesture_state *st = &h->gest[i];
+
+		seq_printf(m, "  %-8s type=%2u on=%d events=%u", lsh_gestures[i].label,
+			   lsh_gestures[i].type, !!(READ_ONCE(h->gest_on) & BIT(i)), st->events);
+		if (st->events)
+			seq_printf(m, " t=%llu v=%d %d %d", st->timestamp, st->last[0],
+				   st->last[1], st->last[2]);
+		seq_putc(m, '\n');
+	}
+	spin_unlock_irqrestore(&h->data_lock, flags);
 	if (h->gets)
 		seq_printf(m, "get: n=%u err=%d %*ph\n", h->gets, h->get_err, LSH_PKT_SIZE,
 			   h->get_rsp);
@@ -2034,7 +2473,7 @@ static void lsh_cancel_works(struct lsh *h)
 
 	cancel_work_sync(&h->setup_work);
 	cancel_delayed_work_sync(&h->sync_work);
-	cancel_work_sync(&h->fifo_work);
+	cancel_work_sync(&h->gest_work);
 	cancel_work_sync(&h->chre_ack_work);
 	cancel_work_sync(&h->resume_work);
 	cancel_work_sync(&h->logger_work);
@@ -2068,6 +2507,7 @@ static int lsh_probe(struct platform_device *pdev)
 	mutex_init(&h->xfer_lock);
 	mutex_init(&h->log_lock);
 	mutex_init(&h->chre_lock);
+	mutex_init(&h->gest_lock);
 	spin_lock_init(&h->rx_lock);
 	spin_lock_init(&h->data_lock);
 	init_completion(&h->rx_done);
@@ -2075,7 +2515,7 @@ static int lsh_probe(struct platform_device *pdev)
 	init_waitqueue_head(&h->data_wq);
 	INIT_WORK(&h->setup_work, lsh_setup_work);
 	INIT_DELAYED_WORK(&h->sync_work, lsh_sync_work);
-	INIT_WORK(&h->fifo_work, lsh_fifo_work);
+	INIT_WORK(&h->gest_work, lsh_gest_work);
 	INIT_WORK(&h->chre_ack_work, lsh_chre_ack_work);
 	INIT_WORK(&h->boot_work, lsh_boot_work);
 	INIT_WORK(&h->resume_work, lsh_resume_work);
@@ -2102,6 +2542,15 @@ static int lsh_probe(struct platform_device *pdev)
 	lsh_fifo_setup(h);
 	h->eint = ioremap(LSH_EINT_BASE, LSH_EINT_SIZE);
 
+	platform_set_drvdata(pdev, h);
+	ret = lsh_input_init(h);
+	if (ret) {
+		dev_err_probe(dev, ret, "cannot add the gesture input devices\n");
+		goto unmap;
+	}
+	h->irq = platform_get_irq(to_platform_device(dev->parent), 0);
+	device_init_wakeup(dev, h->irq > 0);
+
 	for (i = 0; i < ARRAY_SIZE(lsh_ipis); i++) {
 		ret = scp_ipi_register(scp, lsh_ipis[i].id, lsh_ipis[i].handler, h);
 		if (ret)
@@ -2126,8 +2575,9 @@ static int lsh_probe(struct platform_device *pdev)
 	if (h->log_ctl)
 		debugfs_create_file("dramlog", 0400, h->dir, h, &lsh_dramlog_fops);
 
+	kernel_param_lock(THIS_MODULE);
 	lsh_dev = h;
-	platform_set_drvdata(pdev, h);
+	kernel_param_unlock(THIS_MODULE);
 	dev_info(scp->dev, "sensor hub ready for start (rproc %s, dram log %s, fifo %s, autostart %d)\n",
 		 dev_name(&h->rproc->dev), h->log_ctl ? "on" : "off", h->fifo ? "on" : "off",
 		 autostart);
@@ -2143,6 +2593,7 @@ unregister:
 	while (--i >= 0)
 		scp_ipi_unregister(scp, lsh_ipis[i].id);
 	lsh_cancel_works(h);
+unmap:
 	if (h->eint)
 		iounmap(h->eint);
 	kfree(h);
@@ -2157,6 +2608,7 @@ static void lsh_remove(struct platform_device *pdev)
 	/* no start or suspend handling from here on */
 	cancel_work_sync(&h->boot_work);
 	unregister_pm_notifier(&h->pm_nb);
+	device_init_wakeup(&pdev->dev, false);
 	cancel_work_sync(&h->resume_work);
 	/* detach, not stop: a stopped SCP would need a firmware file for the next start */
 	if (h->booted && h->rproc->state == RPROC_ATTACHED)
@@ -2172,12 +2624,15 @@ static void lsh_remove(struct platform_device *pdev)
 	WRITE_ONCE(h->hub_ready, false);
 	for (i = 0; i < ARRAY_SIZE(lsh_ipis); i++)
 		scp_ipi_unregister(h->scp, lsh_ipis[i].id);
-	lsh_cancel_works(h);
+	kernel_param_lock(THIS_MODULE);
 	lsh_dev = NULL;
+	kernel_param_unlock(THIS_MODULE);
+	lsh_cancel_works(h);
 	if (h->eint)
 		iounmap(h->eint);
 	for (i = 0; i < ARRAY_SIZE(h->sensors); i++)
 		mutex_destroy(&h->sensors[i].lock);
+	mutex_destroy(&h->gest_lock);
 	mutex_destroy(&h->chre_lock);
 	mutex_destroy(&h->log_lock);
 	mutex_destroy(&h->xfer_lock);
@@ -2196,6 +2651,8 @@ static struct platform_driver lsh_driver = {
 	.driver = {
 		.name = "lisbon-scp-hub",
 		.of_match_table = lsh_of_match,
+		.pm = pm_sleep_ptr(&lsh_pm_ops),
+		.dev_groups = lsh_groups,
 	},
 };
 module_platform_driver(lsh_driver);
