@@ -52,10 +52,26 @@ struct mdp_linear_ctx {
 	u32 sequence;
 };
 
+/**
+ * struct mdp_linear_rgb - packed RGB input format of the memory reader
+ * @fourcc: V4L2 pixel format
+ * @cpp: bytes per pixel
+ * @code: reader input format code (SRC_CON bits 3:0)
+ * @swap: exchange the first and the third colour component
+ */
+struct mdp_linear_rgb {
+	u32 fourcc;
+	u8 cpp;
+	u8 code;
+	bool swap;
+};
+
 static inline bool mdp_linear_tenbit(u32 format)
 {
 	return format == V4L2_PIX_FMT_MT2110T || format == V4L2_PIX_FMT_MT2110R;
 }
+
+const struct mdp_linear_rgb *mdp_linear_rgb_format(u32 format);
 
 int mdp_linear_process(struct mdp_linear_ctx *ctx, struct vb2_buffer *source,
 		       struct vb2_buffer *target);
