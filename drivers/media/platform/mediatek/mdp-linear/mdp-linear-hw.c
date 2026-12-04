@@ -3,6 +3,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
+#include <linux/bitfield.h>
 #include <linux/iopoll.h>
 #include <linux/mailbox_client.h>
 #include <linux/mailbox_controller.h>
@@ -33,6 +34,21 @@
 #define READER_PRECISION	0x2a0
 #define READER_RESET_STATE	0x408
 #define READER_PLANE_BASE(n)	(0xf00 + (n) * 8)
+
+#define READER_PIXEL_FIXED	0xa0600
+#define READER_PIXEL_YUV420	0xc
+#define READER_PIXEL_SWAP	BIT(14)
+#define READER_PIXEL_BLOCK	BIT(15)
+#define READER_PIXEL_10BIT	BIT(22)
+#define READER_PIXEL_COLUMNS	BIT(23)
+#define READER_LAYOUT_LINEAR	0x1010
+#define READER_TRANSFORM_ENABLE	BIT(16)
+#define READER_TRANSFORM_MATRIX	GENMASK(27, 24)
+/* Built-in reader matrices from full range RGB. */
+#define READER_RGB_TO_FULL601	0
+#define READER_RGB_TO_FULL709	1
+#define READER_RGB_TO_BT601	2
+#define READER_RGB_TO_BT709	3
 
 #define WRITER_PIXEL_CONTROL	0x000
 #define WRITER_LINE_BUFFER	0x008
@@ -77,6 +93,9 @@ static void mdp_linear_write(struct mdp_linear_commands *cmd, u16 window,
 		cmd->error = cmdq_pkt_write_mask(&cmd->packet, cmd->mdp->subsys,
 						 window + reg, value, mask);
 }
+
+#define R(reg, value, mask) mdp_linear_write(cmd, READER_WINDOW, reg, value, mask)
+#define W(reg, value, mask) mdp_linear_write(cmd, WRITER_WINDOW, reg, value, mask)
 
 static void mdp_linear_event(struct mdp_linear_commands *cmd, unsigned int index,
 			     bool wait)
@@ -144,39 +163,74 @@ void mdp_linear_cmdq_done(struct mbox_client *client, void *message)
 	complete(&mdp->done);
 }
 
-static void mdp_linear_frame(struct mdp_linear_commands *cmd,
-			     struct mdp_linear_ctx *ctx,
-			     struct vb2_buffer *source, struct vb2_buffer *target)
+static u32 mdp_linear_matrix(const struct v4l2_pix_format_mplane *dst)
 {
-	struct v4l2_pix_format_mplane *src = &ctx->source;
-	struct v4l2_pix_format_mplane *dst = &ctx->target;
-	bool ten = mdp_linear_tenbit(src->pixelformat);
-	u32 pitch = src->plane_fmt[0].bytesperline;
-	u32 target_pitch = dst->plane_fmt[0].bytesperline;
-	dma_addr_t input[2], output;
-	u32 pixel = 0xa860c;
+	bool full = dst->quantization == V4L2_QUANTIZATION_FULL_RANGE;
+
+	if (dst->ycbcr_enc == V4L2_YCBCR_ENC_709)
+		return full ? READER_RGB_TO_FULL709 : READER_RGB_TO_BT709;
+	return full ? READER_RGB_TO_FULL601 : READER_RGB_TO_BT601;
+}
+
+static void mdp_linear_rgb_frame(struct mdp_linear_commands *cmd,
+				 struct mdp_linear_ctx *ctx,
+				 const struct mdp_linear_rgb *rgb, dma_addr_t input)
+{
+	u32 pitch = ctx->source.plane_fmt[0].bytesperline;
+	u32 end = input + ctx->source.plane_fmt[0].sizeimage;
 	unsigned int i;
 
-	for (i = 0; i < 2; i++)
-		input[i] = vb2_dma_contig_plane_dma_addr(source, i) +
-			   source->planes[i].data_offset;
-	output = vb2_dma_contig_plane_dma_addr(target, 0);
-	if (ten)
-		pixel |= BIT(22);
-	if (src->pixelformat == V4L2_PIX_FMT_MT2110T)
-		pixel |= BIT(23);
+	R(READER_PRECISION, 0, 7);
+	R(READER_BUS_CONTROL, 0x10371, 0x30071);
+	R(READER_PIXEL_CONTROL, READER_PIXEL_FIXED | rgb->code |
+	  (rgb->swap ? READER_PIXEL_SWAP : 0), 0x03c8fe0f);
+	R(READER_FORMAT_EXTENSION, 0, GENMASK(31, 28));
+	R(READER_LAYOUT, READER_LAYOUT_LINEAR, U32_MAX);
+	/* Single plane: keep the unused plane windows inside the same buffer. */
+	for (i = 0; i < 3; i++) {
+		R(READER_PLANE_BASE(i), input, U32_MAX);
+		R(READER_PLANE_END(i), end, U32_MAX);
+	}
+	R(READER_LUMA_BLOCK_PITCH, pitch, U32_MAX);
+	R(READER_CHROMA_BLOCK_PITCH, pitch, U32_MAX);
+	R(READER_COLOR_CONTROL, READER_TRANSFORM_ENABLE |
+	  FIELD_PREP(READER_TRANSFORM_MATRIX, mdp_linear_matrix(&ctx->target)),
+	  0x0f110000);
+	/* FIFO thresholds for packed RGB, by bytes per pixel. */
+	R(READER_BUFFER_CONTROL0, 0x03000020, U32_MAX);
+	R(READER_BUFFER_HIGH0, rgb->cpp == 4 ? 0xe9009c00 : 0x7a005200, U32_MAX);
+	R(READER_BUFFER_LOW0, 0, U32_MAX);
+	R(READER_BUFFER_CONTROL1, 0, U32_MAX);
+	R(READER_BUFFER_HIGH1, 0, U32_MAX);
+	R(READER_BUFFER_LOW1, rgb->cpp == 4 ? 0 : 0x02000100, U32_MAX);
+	R(READER_BUFFER_HIGH3, 0, U32_MAX);
+}
 
-#define R(reg, value, mask) mdp_linear_write(cmd, READER_WINDOW, reg, value, mask)
-#define W(reg, value, mask) mdp_linear_write(cmd, WRITER_WINDOW, reg, value, mask)
+static void mdp_linear_yuv_frame(struct mdp_linear_commands *cmd,
+				 struct mdp_linear_ctx *ctx, struct vb2_buffer *source)
+{
+	struct v4l2_pix_format_mplane *src = &ctx->source;
+	bool ten = mdp_linear_tenbit(src->pixelformat);
+	u32 pitch = src->plane_fmt[0].bytesperline;
+	u32 pixel = READER_PIXEL_FIXED | READER_PIXEL_BLOCK | READER_PIXEL_YUV420;
+	dma_addr_t input;
+	unsigned int i;
+
+	if (ten)
+		pixel |= READER_PIXEL_10BIT;
+	if (src->pixelformat == V4L2_PIX_FMT_MT2110T)
+		pixel |= READER_PIXEL_COLUMNS;
 	R(READER_PRECISION, ten ? 7 : 0, 7);
 	R(READER_BUS_CONTROL, 0x10371, 0x30071);
 	R(READER_PIXEL_CONTROL, pixel, 0x03c8fe0f);
 	R(READER_FORMAT_EXTENSION, 0, GENMASK(31, 28));
 	R(READER_LAYOUT, ten ? 0x30 : 0x10, U32_MAX);
 	for (i = 0; i < 3; i++) {
-		R(READER_PLANE_BASE(i), i < 2 ? input[i] : 0, U32_MAX);
-		R(READER_PLANE_END(i), i < 2 ?
-		  input[i] + src->plane_fmt[i].sizeimage : 0, U32_MAX);
+		input = i < 2 ? vb2_dma_contig_plane_dma_addr(source, i) +
+				source->planes[i].data_offset : 0;
+		R(READER_PLANE_BASE(i), input, U32_MAX);
+		R(READER_PLANE_END(i), i < 2 ? input + src->plane_fmt[i].sizeimage : 0,
+		  U32_MAX);
 	}
 	R(READER_LUMA_BLOCK_PITCH, pitch * 32, U32_MAX);
 	R(READER_CHROMA_BLOCK_PITCH, pitch * 16, U32_MAX);
@@ -189,6 +243,23 @@ static void mdp_linear_frame(struct mdp_linear_commands *cmd,
 	R(READER_BUFFER_HIGH1, 0, U32_MAX);
 	R(READER_BUFFER_LOW1, 0, U32_MAX);
 	R(READER_BUFFER_HIGH3, 0, U32_MAX);
+}
+
+static void mdp_linear_frame(struct mdp_linear_commands *cmd,
+			     struct mdp_linear_ctx *ctx,
+			     struct vb2_buffer *source, struct vb2_buffer *target)
+{
+	const struct mdp_linear_rgb *rgb = mdp_linear_rgb_format(ctx->source.pixelformat);
+	struct v4l2_pix_format_mplane *dst = &ctx->target;
+	bool ten = mdp_linear_tenbit(ctx->source.pixelformat);
+	u32 target_pitch = dst->plane_fmt[0].bytesperline;
+	dma_addr_t output = vb2_dma_contig_plane_dma_addr(target, 0);
+
+	if (rgb)
+		mdp_linear_rgb_frame(cmd, ctx, rgb, vb2_dma_contig_plane_dma_addr(source, 0) +
+					   source->planes[0].data_offset);
+	else
+		mdp_linear_yuv_frame(cmd, ctx, source);
 	W(WRITER_PLANE_BASE(0), output, U32_MAX);
 	W(WRITER_PLANE_BASE(1), output + target_pitch * dst->height, U32_MAX);
 	W(WRITER_PLANE_BASE(2), 0, U32_MAX);
@@ -210,6 +281,7 @@ static void mdp_linear_frame(struct mdp_linear_commands *cmd,
 static void mdp_linear_stripes(struct mdp_linear_commands *cmd,
 			       struct mdp_linear_ctx *ctx)
 {
+	const struct mdp_linear_rgb *rgb = mdp_linear_rgb_format(ctx->source.pixelformat);
 	bool ten = mdp_linear_tenbit(ctx->source.pixelformat);
 	u32 x, width = ctx->crop.width, height = ctx->crop.height;
 	u32 bytes = ten ? 2 : 1;
@@ -221,6 +293,13 @@ static void mdp_linear_stripes(struct mdp_linear_commands *cmd,
 		/* Keep at least three writer lines, bounded by its FIFO capacity. */
 		u32 lines = min(4U, 2048U / stripe);
 		u32 luma_offset = x * 32 * (ten ? 5 : 4) / 4;
+		u32 chroma_offset = luma_offset / 2;
+
+		if (rgb) {
+			read_size = visible;
+			luma_offset = x * rgb->cpp;
+			chroma_offset = luma_offset;
+		}
 
 		W(WRITER_LUMA_OFFSET, x * bytes, U32_MAX);
 		W(WRITER_CHROMA_OFFSET, x * bytes, U32_MAX);
@@ -234,8 +313,8 @@ static void mdp_linear_stripes(struct mdp_linear_commands *cmd,
 		W(WRITER_RUN, 1, U32_MAX);
 		R(READER_RUN, 1, BIT(0));
 		R(READER_PLANE_OFFSET(0), luma_offset, U32_MAX);
-		R(READER_PLANE_OFFSET(1), luma_offset / 2, U32_MAX);
-		R(READER_PLANE_OFFSET(2), luma_offset / 2, U32_MAX);
+		R(READER_PLANE_OFFSET(1), chroma_offset, U32_MAX);
+		R(READER_PLANE_OFFSET(2), chroma_offset, U32_MAX);
 		R(READER_READ_SIZE, read_size, U32_MAX);
 		R(READER_VISIBLE_SIZE, visible, U32_MAX);
 		R(READER_CLIP_ORIGIN, 0, U32_MAX);
