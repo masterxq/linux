@@ -77,7 +77,7 @@ config MTK_SCP
 
 config LISBON_SCP_HUB
 	tristate "lisbon: MT6785 SCP sensor hub protocol and diagnostics"
-	depends on MTK_SCP && ARM_ARCH_TIMER
+	depends on MTK_SCP && ARM_ARCH_TIMER && INPUT
 	select AUXILIARY_BUS
 	select CRC32
 	help
@@ -86,9 +86,11 @@ config LISBON_SCP_HUB
 	  sensor hub firmware: asks which chips it drives, hands it the
 	  sensor FIFO in the shared DRAM region, syncs its time base, enables
 	  sensors on request and keeps their newest samples. Adds an
-	  auxiliary device for the IIO devices. Shows the SCP state, its IPI
-	  counters and its log in debugfs and detaches the SCP before system
-	  suspend.
+	  auxiliary device for the IIO devices and reports the gesture
+	  sensors of the hub (camera gesture, double chop, lift to view and
+	  others) on two input devices, also as wakeup from system suspend.
+	  Shows the SCP state, its IPI counters and its log in debugfs and
+	  switches the sensors off for system suspend.
 
 	  If unsure say N.
 
