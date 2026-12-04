@@ -5,8 +5,8 @@
  * The bootloader loads the scp partition (loader, firmware and DRAM part) into the SCP SRAM and its
  * own reservation, writes the loader parameters to SRAM offset 0x400 and keeps the core in reset;
  * it uses the "mediatek,scp" node of the common dtsi for that, which therefore stays as it is. This
- * node is the one for the driver: same SRAM, CFG block up to and including the clock control
- * registers at 0x4000, interrupt GIC_SPI 201 level high, SRAM size 0xc0000.
+ * node is the one for the driver: same SRAM, CFG block up to and including the cache controller at
+ * 0x14000, interrupt GIC_SPI 201 level high, SRAM size 0xc0000.
  *
  * Shared DRAM for the firmware (logger, sensor FIFO, ...): the firmware uses 3 MiB, 16 MiB aligned,
  * below 0x90000000; the SCP reaches only 0x40000000..0x8fffffff through its address remap. The
@@ -32,7 +32,22 @@
  *
  * vio28: 3.0 V as in the vendor configuration (the bootloader leaves 2.8 V). The hub and its
  * sensors work the same with 2.8 V and 3.0 V.
+ *
+ * The SCP keeps running while the AP sleeps. The SSHUB settings of the MT6359 hold Vcore at 0.575 V
+ * and VSRAM_OTHERS at 0.8 V while the SCP requests them, instead of the sleep voltages of the AP.
  */
+
+&mt6359_vcore_sshub_buck_reg {
+	regulator-min-microvolt = <575000>;
+	regulator-max-microvolt = <575000>;
+	regulator-always-on;
+};
+
+&mt6359_vsram_others_sshub_ldo {
+	regulator-min-microvolt = <800000>;
+	regulator-max-microvolt = <800000>;
+	regulator-always-on;
+};
 
 &mt6360 {
 	regulator {
