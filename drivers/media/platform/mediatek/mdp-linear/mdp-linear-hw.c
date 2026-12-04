@@ -261,7 +261,10 @@ static void mdp_linear_frame(struct mdp_linear_commands *cmd,
 	else
 		mdp_linear_yuv_frame(cmd, ctx, source);
 	W(WRITER_PLANE_BASE(0), output, U32_MAX);
-	W(WRITER_PLANE_BASE(1), output + target_pitch * dst->height, U32_MAX);
+	if (target->num_planes == 2)
+		W(WRITER_PLANE_BASE(1), vb2_dma_contig_plane_dma_addr(target, 1), U32_MAX);
+	else
+		W(WRITER_PLANE_BASE(1), output + target_pitch * dst->height, U32_MAX);
 	W(WRITER_PLANE_BASE(2), 0, U32_MAX);
 	W(WRITER_PIXEL_CONTROL, 0x500c, 0xf131510f);
 	W(WRITER_SAMPLE_STORAGE, ten ? 1 : 0, U32_MAX);
@@ -341,8 +344,10 @@ static int mdp_linear_wait_buffers(struct vb2_buffer *source, struct vb2_buffer 
 	unsigned int i, p;
 
 	for (i = 0; i < source->num_planes; i++)
-		if (source->planes[i].dbuf && source->planes[i].dbuf == target->planes[0].dbuf)
-			return -EINVAL;
+		for (p = 0; p < target->num_planes; p++)
+			if (source->planes[i].dbuf &&
+			    source->planes[i].dbuf == target->planes[p].dbuf)
+				return -EINVAL;
 	for (i = 0; i < 2; i++) {
 		struct vb2_buffer *buffer = i ? target : source;
 

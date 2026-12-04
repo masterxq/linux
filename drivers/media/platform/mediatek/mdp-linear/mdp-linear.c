@@ -94,8 +94,9 @@ static int mdp_linear_adjust(struct mdp_linear_ctx *ctx,
 
 	if (source && !rgb && !mdp_linear_source_format(pix->pixelformat))
 		pix->pixelformat = V4L2_PIX_FMT_MM21;
-	if (!source && (rgb_source || (pix->pixelformat != V4L2_PIX_FMT_NV12 &&
-				       pix->pixelformat != V4L2_PIX_FMT_P010)))
+	if (!source && pix->pixelformat != V4L2_PIX_FMT_NV12 &&
+	    pix->pixelformat != V4L2_PIX_FMT_NV12M &&
+	    (rgb_source || pix->pixelformat != V4L2_PIX_FMT_P010))
 		pix->pixelformat = V4L2_PIX_FMT_NV12;
 	if (source && !rgb) {
 		/* Block layouts: whole 16x32 luma tiles. */
@@ -106,7 +107,7 @@ static int mdp_linear_adjust(struct mdp_linear_ctx *ctx,
 		pix->height = ALIGN(clamp(pix->height, 64U, MDP_LINEAR_MAX_HEIGHT), 2);
 	}
 	pix->field = V4L2_FIELD_NONE;
-	pix->num_planes = source && !rgb ? 2 : 1;
+	pix->num_planes = (source && !rgb) || pix->pixelformat == V4L2_PIX_FMT_NV12M ? 2 : 1;
 	bytes = pix->width;
 	if (rgb) {
 		bytes *= rgb->cpp;
@@ -124,8 +125,9 @@ static int mdp_linear_adjust(struct mdp_linear_ctx *ctx,
 	height = pix->height;
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = stride;
-	pix->plane_fmt[0].sizeimage = source ? stride * height : stride * height * 3 / 2;
-	if (source && !rgb) {
+	pix->plane_fmt[0].sizeimage = pix->num_planes == 2 || source ? stride * height :
+				      stride * height * 3 / 2;
+	if (pix->num_planes == 2) {
 		pix->plane_fmt[1].bytesperline = stride;
 		pix->plane_fmt[1].sizeimage = stride * height / 2;
 	}
@@ -209,7 +211,7 @@ static int mdp_linear_set_format(struct file *file, void *priv, struct v4l2_form
 static int mdp_linear_enum_format(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
 	struct mdp_linear_ctx *ctx = mdp_linear_context(file_to_v4l2_fh(file));
-	static const u32 target[] = { V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_P010 };
+	static const u32 target[] = { V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12M, V4L2_PIX_FMT_P010 };
 	unsigned int yuv = ARRAY_SIZE(mdp_linear_yuv_formats);
 
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
@@ -222,9 +224,9 @@ static int mdp_linear_enum_format(struct file *file, void *priv, struct v4l2_fmt
 		return 0;
 	}
 	if (mdp_linear_rgb_format(ctx->source.pixelformat)) {
-		if (f->index)
+		if (f->index > 1)
 			return -EINVAL;
-		f->pixelformat = V4L2_PIX_FMT_NV12;
+		f->pixelformat = target[f->index];
 		f->flags = V4L2_FMT_FLAG_CSC_YCBCR_ENC | V4L2_FMT_FLAG_CSC_QUANTIZATION;
 		return 0;
 	}
@@ -383,7 +385,8 @@ static int mdp_linear_start_streaming(struct vb2_queue *q, unsigned int count)
 	bool ten = mdp_linear_tenbit(ctx->source.pixelformat);
 	struct vb2_v4l2_buffer *buffer;
 
-	if ((ten ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12) == ctx->target.pixelformat &&
+	if ((ten ? ctx->target.pixelformat == V4L2_PIX_FMT_P010 :
+		   ctx->target.pixelformat != V4L2_PIX_FMT_P010) &&
 	    ctx->target.width >= ctx->crop.width && ctx->target.height >= ctx->crop.height) {
 		WRITE_ONCE(ctx->aborting, false);
 		ctx->sequence = 0;
