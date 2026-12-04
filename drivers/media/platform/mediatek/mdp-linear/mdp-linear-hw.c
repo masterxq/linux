@@ -89,7 +89,7 @@ static void mdp_linear_event(struct mdp_linear_commands *cmd, unsigned int index
 		cmd->error = cmdq_pkt_clear_event(&cmd->packet, cmd->mdp->events[index]);
 }
 
-static int mdp_linear_reset(struct mdp_linear_dev *mdp)
+static int mdp_linear_engine_reset(struct mdp_linear_dev *mdp)
 {
 	u32 value;
 	int ret;
@@ -100,20 +100,36 @@ static int mdp_linear_reset(struct mdp_linear_dev *mdp)
 	ret = readl_poll_timeout(mdp->reader + READER_RESET_STATE, value,
 				 (value & GENMASK(18, 8)) == BIT(8), 10, 10000);
 	writel(0, mdp->reader + READER_RESET);
-	if (ret) {
-		dev_err_ratelimited(mdp->dev, "reader reset timeout: %#x\n", value);
+	if (ret)
 		return ret;
-	}
 	writel(1, mdp->writer + WRITER_RESET);
 	ret = readl_poll_timeout(mdp->writer + WRITER_RESET_STATE, value,
 				 value & BIT(0), 10, 10000);
 	writel(0, mdp->writer + WRITER_RESET);
-	if (ret) {
-		dev_err_ratelimited(mdp->dev, "writer reset timeout: %#x\n", value);
+	if (ret)
 		return ret;
-	}
 	return readl_poll_timeout(mdp->writer + WRITER_RESET_STATE, value,
 				 !(value & BIT(0)), 10, 10000);
+}
+
+/*
+ * A stalled frame can leave an engine unable to complete its own soft reset;
+ * then reset both engines and the reader output switch through MMSYS.
+ */
+static int mdp_linear_reset(struct mdp_linear_dev *mdp)
+{
+	int ret = mdp_linear_engine_reset(mdp);
+
+	if (!ret)
+		return 0;
+	dev_warn_ratelimited(mdp->dev, "engine reset failed (%d), resetting through MMSYS\n",
+			     ret);
+	ret = mtk_mmsys_mdp_linear_reset(mdp->mmsys);
+	if (!ret)
+		ret = mdp_linear_engine_reset(mdp);
+	if (ret)
+		dev_err_ratelimited(mdp->dev, "memory path reset failed: %d\n", ret);
+	return ret;
 }
 
 void mdp_linear_cmdq_done(struct mbox_client *client, void *message)
@@ -200,11 +216,10 @@ static void mdp_linear_stripes(struct mdp_linear_commands *cmd,
 
 	for (x = 0; x < width; x += MDP_LINEAR_STRIPE_WIDTH) {
 		u32 stripe = min(width - x, MDP_LINEAR_STRIPE_WIDTH);
-		u32 aligned = ALIGN(stripe, 16);
-		u32 read_size = ALIGN(height, 32) << 16 | aligned;
+		u32 read_size = ALIGN(height, 32) << 16 | ALIGN(stripe, 16);
 		u32 visible = height << 16 | stripe;
 		/* Keep at least three writer lines, bounded by its FIFO capacity. */
-		u32 lines = min(4U, 2048U / aligned);
+		u32 lines = min(4U, 2048U / stripe);
 		u32 luma_offset = x * 32 * (ten ? 5 : 4) / 4;
 
 		W(WRITER_LUMA_OFFSET, x * bytes, U32_MAX);
@@ -213,7 +228,8 @@ static void mdp_linear_stripes(struct mdp_linear_commands *cmd,
 		W(WRITER_INPUT_SIZE, visible, U32_MAX);
 		W(WRITER_VISIBLE_SIZE, visible, U32_MAX);
 		W(WRITER_CLIP_ORIGIN, 0, U32_MAX);
-		W(WRITER_LINE_BUFFER, aligned << 16 | lines << 12, 0xffff7f00);
+		/* The line buffer width must equal the incoming stripe width. */
+		W(WRITER_LINE_BUFFER, stripe << 16 | lines << 12, 0xffff7f00);
 		W(WRITER_INTERRUPT, 1, U32_MAX);
 		W(WRITER_RUN, 1, U32_MAX);
 		R(READER_RUN, 1, BIT(0));
