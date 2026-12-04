@@ -360,6 +360,16 @@ static int mdp_linear_buffer_prepare(struct vb2_buffer *vb)
 	return 0;
 }
 
+/* Progressive frames only; an output buffer without a field is progressive. */
+static int mdp_linear_buffer_out_validate(struct vb2_buffer *vb)
+{
+	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+
+	if (vbuf->field == V4L2_FIELD_ANY)
+		vbuf->field = V4L2_FIELD_NONE;
+	return vbuf->field == V4L2_FIELD_NONE ? 0 : -EINVAL;
+}
+
 static void mdp_linear_buffer_queue(struct vb2_buffer *vb)
 {
 	struct mdp_linear_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -404,6 +414,7 @@ static const struct vb2_ops mdp_linear_queue_ops = {
 	.queue_setup = mdp_linear_queue_setup,
 	.buf_init = mdp_linear_buffer_init,
 	.buf_cleanup = mdp_linear_buffer_cleanup,
+	.buf_out_validate = mdp_linear_buffer_out_validate,
 	.buf_prepare = mdp_linear_buffer_prepare,
 	.buf_queue = mdp_linear_buffer_queue,
 	.start_streaming = mdp_linear_start_streaming,
