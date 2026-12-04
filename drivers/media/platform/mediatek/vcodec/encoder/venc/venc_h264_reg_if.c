@@ -137,6 +137,8 @@
  * @h_mb: height in macroblocks
  * @y_pitch: luma line pitch of the source in bytes
  * @c_offset: offset of the chroma plane in a one-plane source
+ * @crop_y: offset of the encoded rectangle in the luma plane
+ * @crop_c: offset of the encoded rectangle in the chroma plane
  * @scan: source scan type of the core
  * @two_planes: luma and chroma in separate buffers
  * @profile: profile of the core
@@ -169,6 +171,8 @@ struct venc_h264_reg_inst {
 	unsigned int h_mb;
 	unsigned int y_pitch;
 	unsigned int c_offset;
+	unsigned int crop_y;
+	unsigned int crop_c;
 	unsigned int scan;
 	bool two_planes;
 	unsigned int profile;
@@ -418,7 +422,7 @@ static void venc_h264_set_regs(struct venc_h264_reg_inst *inst, bool idr,
 		   FIELD_PREP(VENC_SRC_FMT_C_PITCH, inst->y_pitch / 16) |
 		   FIELD_PREP(VENC_SRC_FMT_Y_PITCH, inst->y_pitch / 16) |
 		   FIELD_PREP(VENC_SRC_FMT_PAD_R,
-			      (inst->y_pitch - inst->width) % 16) |
+			      inst->w_mb * 16 - inst->width) |
 		   FIELD_PREP(VENC_SRC_FMT_PAD_B,
 			      inst->h_mb * 16 - inst->height));
 	venc_write(inst, VENC_PIC_MBS, inst->w_mb * inst->h_mb);
@@ -527,8 +531,9 @@ static int venc_h264_encode_frame(struct venc_h264_reg_inst *inst,
 	u32 bytes = 0;
 	int qp, ret;
 
-	src_c = inst->two_planes ? frm_buf->fb_addr[1].dma_addr :
-		src_y + inst->c_offset;
+	src_c = (inst->two_planes ? frm_buf->fb_addr[1].dma_addr :
+		 src_y + inst->c_offset) + inst->crop_c;
+	src_y += inst->crop_y;
 	if (!IS_ALIGNED(src_y | src_c, VENC_H264_ADDR_ALIGN) ||
 	    !IS_ALIGNED(bs_buf->dma_addr, VENC_H264_BS_ALIGN)) {
 		mtk_venc_err(ctx, "buffer address not aligned");
@@ -672,10 +677,13 @@ static int venc_h264_set_enc(struct venc_h264_reg_inst *inst,
 	inst->y_pitch = q->bytesperline[0];
 	inst->two_planes = q->fmt->num_planes == 2;
 	inst->c_offset = q->bytesperline[0] * q->coded_height;
-	if (!IS_ALIGNED(inst->y_pitch, 16) ||
-	    inst->y_pitch < ALIGN(inst->width, 16) ||
-	    inst->y_pitch > ALIGN(inst->width, 16) + 16 ||
-	    inst->height % 2 || inst->width % 2)
+	/* the core reads whole macroblock columns of the rectangle */
+	inst->crop_y = q->visible_top * inst->y_pitch + q->visible_left;
+	inst->crop_c = q->visible_top / 2 * inst->y_pitch + q->visible_left;
+	if (!IS_ALIGNED(inst->y_pitch | q->visible_left, 16) ||
+	    q->visible_left + ALIGN(inst->width, 16) > inst->y_pitch ||
+	    q->visible_top + inst->height > q->coded_height ||
+	    inst->height % 2 || inst->width % 2 || q->visible_top % 2)
 		return -EINVAL;
 
 	switch (param->h264_profile) {

@@ -381,6 +381,11 @@ static void vidioc_try_fmt_cap(struct v4l2_format *f)
 	f->fmt.pix_mp.flags = 0;
 }
 
+/* Largest source line pitch of encoders without firmware, in 16-byte units */
+#define MTK_VENC_NO_FW_MAX_PITCH	(511 * 16)
+/* Source plane addresses of encoders without firmware */
+#define MTK_VENC_NO_FW_SRC_ALIGN	16
+
 /*
  * Encoders without firmware read the source with a line pitch of a multiple
  * of 16 bytes and any even height, up to the size of the coded format. The
@@ -398,7 +403,8 @@ static void mtk_venc_try_fmt_out_no_fw(struct mtk_vcodec_enc_ctx *ctx,
 				  fs.min_width, fs.max_width);
 	pix_fmt_mp->height = clamp(ALIGN(pix_fmt_mp->height, fs.step_height),
 				   fs.min_height, fs.max_height);
-	bpl = pix_fmt_mp->width;
+	bpl = clamp(ALIGN(pix_fmt_mp->plane_fmt[0].bytesperline, 16),
+		    pix_fmt_mp->width, MTK_VENC_NO_FW_MAX_PITCH);
 
 	pix_fmt_mp->num_planes = fmt->num_planes;
 	memset(pix_fmt_mp->plane_fmt, 0, sizeof(pix_fmt_mp->plane_fmt));
@@ -443,6 +449,8 @@ static void mtk_venc_set_src_no_fw(struct mtk_vcodec_enc_ctx *ctx,
 	f.fmt.pix_mp.width = width;
 	f.fmt.pix_mp.height = height;
 	mtk_venc_try_fmt_out_no_fw(ctx, &f.fmt.pix_mp, q_data->fmt);
+	q_data->visible_left = 0;
+	q_data->visible_top = 0;
 	q_data->visible_width = f.fmt.pix_mp.width;
 	q_data->visible_height = f.fmt.pix_mp.height;
 	q_data->coded_width = f.fmt.pix_mp.width;
@@ -703,6 +711,8 @@ static int vidioc_venc_s_fmt_out(struct file *file, void *priv,
 		return ret;
 
 	q_data->fmt = fmt;
+	q_data->visible_left = 0;
+	q_data->visible_top = 0;
 	q_data->visible_width = f->fmt.pix_mp.width;
 	q_data->visible_height = f->fmt.pix_mp.height;
 	q_data->coded_width = f->fmt.pix_mp.width;
@@ -816,14 +826,50 @@ static int vidioc_venc_g_selection(struct file *file, void *priv,
 		s->r.height = q_data->coded_height;
 		break;
 	case V4L2_SEL_TGT_CROP:
-		s->r.top = 0;
-		s->r.left = 0;
+		s->r.top = q_data->visible_top;
+		s->r.left = q_data->visible_left;
 		s->r.width = q_data->visible_width;
 		s->r.height = q_data->visible_height;
 		break;
 	default:
 		return -EINVAL;
 	}
+
+	return 0;
+}
+
+/*
+ * Encoders without firmware encode a rectangle of at least one macroblock at
+ * any even height and width; it starts at a multiple of 16 columns, the
+ * alignment of the source plane addresses, and at an even line.
+ */
+static int mtk_venc_s_crop_no_fw(struct mtk_vcodec_enc_ctx *ctx,
+				 struct v4l2_selection *s)
+{
+	struct mtk_q_data *q_data = &ctx->q_data[MTK_Q_DATA_SRC];
+	struct v4l2_rect r = s->r;
+
+	if (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->m2m_ctx)))
+		return -EBUSY;
+
+	r.width = clamp(r.width, 16U, q_data->coded_width) & ~1U;
+	r.height = clamp(r.height, 16U, q_data->coded_height) & ~1U;
+	r.left = ALIGN_DOWN(clamp_t(s32, r.left, 0,
+				    q_data->coded_width - r.width),
+			    MTK_VENC_NO_FW_SRC_ALIGN);
+	r.top = ALIGN_DOWN(clamp_t(s32, r.top, 0,
+				   q_data->coded_height - r.height), 2);
+	if ((s->flags & V4L2_SEL_FLAG_GE &&
+	     (r.width < s->r.width || r.height < s->r.height)) ||
+	    (s->flags & V4L2_SEL_FLAG_LE &&
+	     (r.width > s->r.width || r.height > s->r.height)))
+		return -ERANGE;
+
+	q_data->visible_left = r.left;
+	q_data->visible_top = r.top;
+	q_data->visible_width = r.width;
+	q_data->visible_height = r.height;
+	s->r = r;
 
 	return 0;
 }
@@ -836,6 +882,10 @@ static int vidioc_venc_s_selection(struct file *file, void *priv,
 
 	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return -EINVAL;
+
+	if (MTK_ENC_CTX_NO_FW(ctx))
+		return s->target == V4L2_SEL_TGT_CROP ?
+		       mtk_venc_s_crop_no_fw(ctx, s) : -EINVAL;
 
 	switch (s->target) {
 	case V4L2_SEL_TGT_CROP:
@@ -1039,12 +1089,24 @@ static int vb2ops_venc_buf_prepare(struct vb2_buffer *vb)
 {
 	struct mtk_vcodec_enc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct mtk_q_data *q_data = mtk_venc_get_q_data(ctx, vb->vb2_queue->type);
+	bool output = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type);
 	int i;
 
 	for (i = 0; i < q_data->fmt->num_planes; i++) {
-		if (vb2_plane_size(vb, i) < q_data->sizeimage[i]) {
-			mtk_v4l2_venc_err(ctx, "data will not fit into plane %d (%lu < %d)",
-					  i, vb2_plane_size(vb, i), q_data->sizeimage[i]);
+		/* the source of a plane starts at its data offset */
+		unsigned int offset = output ? vb->planes[i].data_offset : 0;
+
+		if (offset > vb2_plane_size(vb, i) ||
+		    vb2_plane_size(vb, i) - offset < q_data->sizeimage[i]) {
+			mtk_v4l2_venc_err(ctx, "data will not fit into plane %d (%lu - %u < %d)",
+					  i, vb2_plane_size(vb, i), offset,
+					  q_data->sizeimage[i]);
+			return -EINVAL;
+		}
+		if (output && MTK_ENC_CTX_NO_FW(ctx) &&
+		    !IS_ALIGNED(vb2_dma_contig_plane_dma_addr(vb, i) + offset,
+				MTK_VENC_NO_FW_SRC_ALIGN)) {
+			mtk_v4l2_venc_err(ctx, "plane %d not aligned", i);
 			return -EINVAL;
 		}
 	}
@@ -1414,10 +1476,13 @@ static void mtk_venc_worker(struct work_struct *work)
 	}
 
 	for (i = 0; i < src_buf->vb2_buf.num_planes ; i++) {
+		unsigned int offset = src_buf->vb2_buf.planes[i].data_offset;
+
 		frm_buf.fb_addr[i].dma_addr =
-				vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i);
+				vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i) +
+				offset;
 		frm_buf.fb_addr[i].size =
-				(size_t)src_buf->vb2_buf.planes[i].length;
+				(size_t)src_buf->vb2_buf.planes[i].length - offset;
 	}
 	bs_buf.va = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
 	bs_buf.dma_addr = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);

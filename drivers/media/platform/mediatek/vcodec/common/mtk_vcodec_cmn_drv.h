@@ -126,6 +126,8 @@ struct mtk_video_fmt {
  * struct mtk_q_data - Structure used to store information about queue
  */
 struct mtk_q_data {
+	unsigned int	visible_left;
+	unsigned int	visible_top;
 	unsigned int	visible_width;
 	unsigned int	visible_height;
 	unsigned int	coded_width;
