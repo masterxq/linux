@@ -326,6 +326,9 @@ static inline struct ssusb_mtk *dev_to_ssusb(struct device *dev)
  * @ep0_req: dummy request used while handling standard USB requests
  *		for GET_STATUS and SET_SEL
  * @setup_buf: ep0 response buffer for GET_STATUS and SET_SEL requests
+ * @ep0_status_req: request that continued a delayed status stage, given
+ *		back by @ep0_status_work
+ * @ep0_status_work: gives back @ep0_status_req outside of usb_ep_queue()
  * @u3_capable: is capable of supporting USB3
  */
 struct mtu3 {
@@ -353,6 +356,8 @@ struct mtu3 {
 	struct usb_gadget_driver *gadget_driver;
 	struct mtu3_request ep0_req;
 	u8 setup_buf[EP0_RESPONSE_BUF];
+	struct mtu3_request *ep0_status_req;
+	struct work_struct ep0_status_work;
 	enum usb_device_speed max_speed;
 	enum usb_device_speed speed;
 
@@ -446,6 +451,7 @@ void mtu3_gadget_disconnect(struct mtu3 *mtu);
 void mtu3_gadget_suspend_bus(struct mtu3 *mtu);
 
 irqreturn_t mtu3_ep0_isr(struct mtu3 *mtu);
+void mtu3_ep0_status_work(struct work_struct *work);
 extern const struct usb_ep_ops mtu3_ep0_ops;
 
 #endif

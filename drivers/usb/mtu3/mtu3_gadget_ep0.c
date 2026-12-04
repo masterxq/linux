@@ -619,6 +619,7 @@ static void ep0_read_setup(struct mtu3 *mtu, struct usb_ctrlrequest *setup)
 		 le16_to_cpu(setup->wLength));
 
 	/* clean up any leftover transfers */
+	mtu->ep0_status_req = NULL;
 	mreq = next_ep0_request(mtu);
 	if (mreq)
 		ep0_req_giveback(mtu, &mreq->request);
@@ -819,7 +820,14 @@ static int ep0_queue(struct mtu3_ep *mep, struct mtu3_request *mreq)
 
 		mtu->delayed_status = false;
 		ep0_do_status_stage(mtu);
-		/* needn't giveback the request for handling delay STATUS */
+		/*
+		 * The controller completes the status stage without an
+		 * interrupt. The request must not be given back from within
+		 * usb_ep_queue(), so a work item does it.
+		 */
+		list_add_tail(&mreq->list, &mep->req_list);
+		mtu->ep0_status_req = mreq;
+		schedule_work(&mtu->ep0_status_work);
 		return 0;
 	}
 
@@ -861,6 +869,21 @@ static int mtu3_ep0_queue(struct usb_ep *ep,
 	return ret;
 }
 
+void mtu3_ep0_status_work(struct work_struct *work)
+{
+	struct mtu3 *mtu = container_of(work, struct mtu3, ep0_status_work);
+	struct mtu3_request *mreq;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	mreq = next_ep0_request(mtu);
+	if (mreq && mreq == mtu->ep0_status_req) {
+		mtu->ep0_status_req = NULL;
+		ep0_req_giveback(mtu, &mreq->request);
+	}
+	spin_unlock_irqrestore(&mtu->lock, flags);
+}
+
 static int mtu3_ep0_dequeue(struct usb_ep *ep, struct usb_request *req)
 {
 	struct mtu3_ep *mep;
@@ -877,6 +900,7 @@ static int mtu3_ep0_dequeue(struct usb_ep *ep, struct usb_request *req)
 	spin_lock_irqsave(&mtu->lock, flags);
 	/* ep0 holds one request at most; its data moves by PIO */
 	if (next_ep0_request(mtu) == to_mtu3_request(req)) {
+		mtu->ep0_status_req = NULL;
 		mtu3_req_complete(mep, req, -ECONNRESET);
 		ret = 0;
 	}

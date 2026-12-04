@@ -642,6 +642,7 @@ static void mtu3_state_reset(struct mtu3 *mtu)
 	mtu->u1_enable = 0;
 	mtu->u2_enable = 0;
 	mtu->delayed_status = false;
+	mtu->ep0_status_req = NULL;
 	mtu->test_mode = false;
 }
 
@@ -730,6 +731,7 @@ int mtu3_gadget_setup(struct mtu3 *mtu)
 	mtu->g.irq = mtu->irq;
 	mtu->is_active = 0;
 	mtu->delayed_status = false;
+	INIT_WORK(&mtu->ep0_status_work, mtu3_ep0_status_work);
 
 	mtu3_gadget_init_eps(mtu);
 
@@ -739,6 +741,7 @@ int mtu3_gadget_setup(struct mtu3 *mtu)
 void mtu3_gadget_cleanup(struct mtu3 *mtu)
 {
 	usb_del_gadget_udc(&mtu->g);
+	cancel_work_sync(&mtu->ep0_status_work);
 }
 
 void mtu3_gadget_resume(struct mtu3 *mtu)
