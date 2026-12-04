@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* V4L2 memory-to-memory detiler for MT6785 decoder output. */
+/* V4L2 memory-to-memory converter for MT6785 decoder output and RGB images. */
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
@@ -18,6 +18,39 @@ static struct mdp_linear_ctx *mdp_linear_context(void *priv)
 	return container_of(priv, struct mdp_linear_ctx, fh);
 }
 
+/*
+ * Reader format codes: 0 is 16-bit 5:6:5, 1 is 24-bit, 2 is 32-bit with the
+ * unused or alpha byte last and 3 is 32-bit with it first. Without swap the
+ * colour bytes are stored blue first. Alpha is ignored.
+ */
+static const struct mdp_linear_rgb mdp_linear_rgb_formats[] = {
+	{ V4L2_PIX_FMT_XBGR32, 4, 2, false },
+	{ V4L2_PIX_FMT_ABGR32, 4, 2, false },
+	{ V4L2_PIX_FMT_RGBX32, 4, 2, true },
+	{ V4L2_PIX_FMT_RGBA32, 4, 2, true },
+	{ V4L2_PIX_FMT_XRGB32, 4, 3, true },
+	{ V4L2_PIX_FMT_ARGB32, 4, 3, true },
+	{ V4L2_PIX_FMT_BGRX32, 4, 3, false },
+	{ V4L2_PIX_FMT_BGRA32, 4, 3, false },
+	{ V4L2_PIX_FMT_RGB24, 3, 1, true },
+	{ V4L2_PIX_FMT_BGR24, 3, 1, false },
+	{ V4L2_PIX_FMT_RGB565, 2, 0, false },
+};
+
+static const u32 mdp_linear_yuv_formats[] = {
+	V4L2_PIX_FMT_MM21, V4L2_PIX_FMT_MT2110R, V4L2_PIX_FMT_MT2110T,
+};
+
+const struct mdp_linear_rgb *mdp_linear_rgb_format(u32 format)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(mdp_linear_rgb_formats); i++)
+		if (mdp_linear_rgb_formats[i].fourcc == format)
+			return &mdp_linear_rgb_formats[i];
+	return NULL;
+}
+
 static bool mdp_linear_source_format(u32 format)
 {
 	return format == V4L2_PIX_FMT_MM21 || mdp_linear_tenbit(format);
@@ -29,49 +62,81 @@ static struct v4l2_pix_format_mplane *mdp_linear_format(struct mdp_linear_ctx *c
 	return V4L2_TYPE_IS_OUTPUT(type) ? &ctx->source : &ctx->target;
 }
 
-static int mdp_linear_try_format(struct file *file, void *priv, struct v4l2_format *f)
+/*
+ * The reader converts RGB with a fixed BT.601 or BT.709 matrix into limited or
+ * full range Y'CbCr. Primaries and transfer function pass through unchanged.
+ */
+static void mdp_linear_rgb_colorimetry(struct v4l2_pix_format_mplane *pix,
+				       const struct v4l2_pix_format_mplane *src)
 {
-	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	bool source = V4L2_TYPE_IS_OUTPUT(f->type);
-	u32 stride, height;
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT ||
+	    pix->colorspace > V4L2_COLORSPACE_DCI_P3)
+		pix->colorspace = src->colorspace;
+	if (pix->xfer_func == V4L2_XFER_FUNC_DEFAULT ||
+	    pix->xfer_func > V4L2_XFER_FUNC_SMPTE2084)
+		pix->xfer_func = src->xfer_func;
+	if (pix->ycbcr_enc != V4L2_YCBCR_ENC_601 && pix->ycbcr_enc != V4L2_YCBCR_ENC_709)
+		pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace) ==
+				 V4L2_YCBCR_ENC_601 ? V4L2_YCBCR_ENC_601 : V4L2_YCBCR_ENC_709;
+	if (pix->quantization != V4L2_QUANTIZATION_FULL_RANGE &&
+	    pix->quantization != V4L2_QUANTIZATION_LIM_RANGE)
+		pix->quantization =
+			V4L2_MAP_QUANTIZATION_DEFAULT(false, pix->colorspace, pix->ycbcr_enc);
+}
 
-	if (f->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
-	    f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-		return -EINVAL;
-	if (source && !mdp_linear_source_format(pix->pixelformat))
+static int mdp_linear_adjust(struct mdp_linear_ctx *ctx,
+			     struct v4l2_pix_format_mplane *pix, bool source)
+{
+	const struct mdp_linear_rgb *rgb = source ? mdp_linear_rgb_format(pix->pixelformat) : NULL;
+	bool rgb_source = !source && mdp_linear_rgb_format(ctx->source.pixelformat);
+	bool ten = source && mdp_linear_tenbit(pix->pixelformat);
+	u32 stride, height, bytes, align = 16, limit = MDP_LINEAR_MAX_WIDTH * 2;
+
+	if (source && !rgb && !mdp_linear_source_format(pix->pixelformat))
 		pix->pixelformat = V4L2_PIX_FMT_MM21;
-	if (!source && pix->pixelformat != V4L2_PIX_FMT_NV12 &&
-	    pix->pixelformat != V4L2_PIX_FMT_P010)
+	if (!source && (rgb_source || (pix->pixelformat != V4L2_PIX_FMT_NV12 &&
+				       pix->pixelformat != V4L2_PIX_FMT_P010)))
 		pix->pixelformat = V4L2_PIX_FMT_NV12;
-	pix->width = ALIGN(clamp(pix->width, 64U, MDP_LINEAR_MAX_WIDTH), 16);
-	pix->height = ALIGN(clamp(pix->height, 64U, ALIGN(MDP_LINEAR_MAX_HEIGHT, 32)),
-			    source ? 32 : 2);
+	if (source && !rgb) {
+		/* Block layouts: whole 16x32 luma tiles. */
+		pix->width = ALIGN(clamp(pix->width, 64U, MDP_LINEAR_MAX_WIDTH), 16);
+		pix->height = ALIGN(clamp(pix->height, 64U, MDP_LINEAR_MAX_HEIGHT), 32);
+	} else {
+		pix->width = ALIGN(clamp(pix->width, 64U, MDP_LINEAR_MAX_WIDTH), 2);
+		pix->height = ALIGN(clamp(pix->height, 64U, MDP_LINEAR_MAX_HEIGHT), 2);
+	}
 	pix->field = V4L2_FIELD_NONE;
-	pix->num_planes = source ? 2 : 1;
-	stride = pix->width;
-	if (source && mdp_linear_tenbit(pix->pixelformat))
-		stride = stride * 5 / 4;
-	else if (pix->pixelformat == V4L2_PIX_FMT_P010)
-		stride *= 2;
-	stride = max(stride, min(pix->plane_fmt[0].bytesperline,
-				 MDP_LINEAR_MAX_WIDTH * 2));
-	stride = roundup(stride, source && mdp_linear_tenbit(pix->pixelformat) ? 20 : 16);
-	if (stride > MDP_LINEAR_MAX_WIDTH * 2)
+	pix->num_planes = source && !rgb ? 2 : 1;
+	bytes = pix->width;
+	if (rgb) {
+		bytes *= rgb->cpp;
+		align = 1;
+		limit = MDP_LINEAR_MAX_WIDTH * 4;
+	} else if (ten) {
+		bytes = bytes * 5 / 4;
+		align = 20;
+	} else if (pix->pixelformat == V4L2_PIX_FMT_P010) {
+		bytes *= 2;
+	}
+	stride = roundup(max(bytes, min(pix->plane_fmt[0].bytesperline, limit)), align);
+	if (stride > limit)
 		return -EINVAL;
 	height = pix->height;
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = stride;
 	pix->plane_fmt[0].sizeimage = source ? stride * height : stride * height * 3 / 2;
-	if (source) {
+	if (source && !rgb) {
 		pix->plane_fmt[1].bytesperline = stride;
 		pix->plane_fmt[1].sizeimage = stride * height / 2;
 	}
 	if (source) {
 		if (!pix->colorspace)
-			pix->colorspace = V4L2_COLORSPACE_REC709;
+			pix->colorspace = rgb ? V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_REC709;
+		if (rgb)
+			pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	} else if (rgb_source) {
+		mdp_linear_rgb_colorimetry(pix, &ctx->source);
 	} else {
-		struct mdp_linear_ctx *ctx = mdp_linear_context(file_to_v4l2_fh(file));
-
 		pix->colorspace = ctx->source.colorspace;
 		pix->ycbcr_enc = ctx->source.ycbcr_enc;
 		pix->quantization = ctx->source.quantization;
@@ -79,6 +144,16 @@ static int mdp_linear_try_format(struct file *file, void *priv, struct v4l2_form
 	}
 	memset(pix->reserved, 0, sizeof(pix->reserved));
 	return 0;
+}
+
+static int mdp_linear_try_format(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct mdp_linear_ctx *ctx = mdp_linear_context(file_to_v4l2_fh(file));
+
+	if (f->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
+	    f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		return -EINVAL;
+	return mdp_linear_adjust(ctx, &f->fmt.pix_mp, V4L2_TYPE_IS_OUTPUT(f->type));
 }
 
 static int mdp_linear_get_format(struct file *file, void *priv, struct v4l2_format *f)
@@ -102,30 +177,60 @@ static int mdp_linear_set_format(struct file *file, void *priv, struct v4l2_form
 	ret = mdp_linear_try_format(file, priv, f);
 	if (ret)
 		return ret;
-	*mdp_linear_format(ctx, f->type) = f->fmt.pix_mp;
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
-		ctx->target.colorspace = ctx->source.colorspace;
-		ctx->target.ycbcr_enc = ctx->source.ycbcr_enc;
-		ctx->target.quantization = ctx->source.quantization;
-		ctx->target.xfer_func = ctx->source.xfer_func;
+		struct vb2_queue *capture = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+		struct v4l2_pix_format_mplane target = ctx->target;
+		struct v4l2_pix_format_mplane source = ctx->source;
+
+		/* The capture colorimetry follows a new source. */
+		target.colorspace = V4L2_COLORSPACE_DEFAULT;
+		target.xfer_func = V4L2_XFER_FUNC_DEFAULT;
+		target.ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		target.quantization = V4L2_QUANTIZATION_DEFAULT;
+		ctx->source = f->fmt.pix_mp;
+		mdp_linear_adjust(ctx, &target, false);
+		if (vb2_is_busy(capture) &&
+		    (target.pixelformat != ctx->target.pixelformat ||
+		     target.plane_fmt[0].sizeimage != ctx->target.plane_fmt[0].sizeimage)) {
+			ctx->source = source;
+			return -EBUSY;
+		}
+		ctx->target = target;
 		ctx->crop = (struct v4l2_rect) {
 			.width = f->fmt.pix_mp.width,
 			.height = min(f->fmt.pix_mp.height, MDP_LINEAR_MAX_HEIGHT),
 		};
+	} else {
+		ctx->target = f->fmt.pix_mp;
 	}
 	return 0;
 }
 
 static int mdp_linear_enum_format(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	static const u32 source[] = { V4L2_PIX_FMT_MM21, V4L2_PIX_FMT_MT2110R,
-				     V4L2_PIX_FMT_MT2110T };
+	struct mdp_linear_ctx *ctx = mdp_linear_context(file_to_v4l2_fh(file));
 	static const u32 target[] = { V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_P010 };
-	bool output = V4L2_TYPE_IS_OUTPUT(f->type);
+	unsigned int yuv = ARRAY_SIZE(mdp_linear_yuv_formats);
 
-	if (f->index >= (output ? ARRAY_SIZE(source) : ARRAY_SIZE(target)))
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		if (f->index < yuv)
+			f->pixelformat = mdp_linear_yuv_formats[f->index];
+		else if (f->index - yuv < ARRAY_SIZE(mdp_linear_rgb_formats))
+			f->pixelformat = mdp_linear_rgb_formats[f->index - yuv].fourcc;
+		else
+			return -EINVAL;
+		return 0;
+	}
+	if (mdp_linear_rgb_format(ctx->source.pixelformat)) {
+		if (f->index)
+			return -EINVAL;
+		f->pixelformat = V4L2_PIX_FMT_NV12;
+		f->flags = V4L2_FMT_FLAG_CSC_YCBCR_ENC | V4L2_FMT_FLAG_CSC_QUANTIZATION;
+		return 0;
+	}
+	if (f->index >= ARRAY_SIZE(target))
 		return -EINVAL;
-	f->pixelformat = output ? source[f->index] : target[f->index];
+	f->pixelformat = target[f->index];
 	return 0;
 }
 
@@ -632,5 +737,5 @@ static struct platform_driver mdp_linear_driver = {
 	},
 };
 module_platform_driver(mdp_linear_driver);
-MODULE_DESCRIPTION("MediaTek memory-to-memory video detiler");
+MODULE_DESCRIPTION("MediaTek memory-to-memory video converter");
 MODULE_LICENSE("GPL");
