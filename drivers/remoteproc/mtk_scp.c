@@ -2120,14 +2120,13 @@ static int __maybe_unused scp_suspend(struct device *dev)
 
 	/*
 	 * Only the MT6785 ops attach to a firmware loaded by the boot loader.
-	 * Such a SCP keeps running on its own clock and power setup, and its
-	 * sleep handshake with the SPM and the PMIC is not implemented: refuse
-	 * to suspend until it is detached.
+	 * Such a SCP keeps running through the suspend: it requests the 26 MHz
+	 * clock, the bus and DRAM from the SPM itself, and the PMIC supplies it
+	 * through the SSHUB settings of Vcore and its SRAM rail. Its clock
+	 * gate stays enabled.
 	 */
-	if (rproc->state == RPROC_ATTACHED) {
-		dev_warn(dev, "SCP is running, detach it before suspend\n");
-		return -EBUSY;
-	}
+	if (rproc->state == RPROC_ATTACHED)
+		return 0;
 
 	/*
 	 * Only unprepare if the SCP is running and holding the clock.
