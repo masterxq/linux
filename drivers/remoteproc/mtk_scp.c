@@ -998,6 +998,18 @@ static const struct rproc_ops scp_ops = {
 #define MT6785_AWAKE_TIMEOUT_US		(1000 * USEC_PER_MSEC)
 #define MT6785_HALT_TIMEOUT_US		(1000 * USEC_PER_MSEC)
 #define MT6785_READY_TIMEOUT_MS		2000
+#define MT6785_INFRA_RST_SET		0x140
+#define MT6785_INFRA_RST_CLR		0x144
+#define MT6785_INFRA_RST_STA		0x148
+#define MT6785_INFRA_RST_SCP		BIT(3)
+#define MT6785_INFRA_PROT_STA		0x228
+#define MT6785_INFRA_PROT_SET		0x2a0
+#define MT6785_INFRA_PROT_CLR		0x2a4
+#define MT6785_INFRA_PROT_SCP		BIT(30)
+#define MT6785_SYS_RESET_TIMEOUT_US	(10 * USEC_PER_MSEC)
+/* SCP address range the caches serve, as set up at power-on */
+#define MT6785_SCP_CACHE_REGION_START	0x80000
+#define MT6785_SCP_CACHE_REGION_END	0x10000000
 
 static void mt6785_scp_irq_handler(struct mtk_scp *scp)
 {
@@ -1066,8 +1078,13 @@ static int mt6785_scp_preload_init(struct mtk_scp *scp)
 	struct mtk_scp_region_info *ri = &scp->region_info;
 	struct device *dev = scp->dev;
 	void __iomem *base = scp->cluster->reg_base;
+	struct resource *res;
 	void *loader;
 	int ret;
+
+	res = platform_get_resource_byname(to_platform_device(dev), IORESOURCE_MEM, "cfg");
+	scp->cache_regs = res &&
+			  resource_size(res) >= MT6785_SCP_CACHE_END_ENTRY(1) + sizeof(u32);
 
 	scp->infracfg = syscon_regmap_lookup_by_phandle(dev->of_node,
 							"mediatek,infracfg");
@@ -1093,7 +1110,7 @@ static int mt6785_scp_preload_init(struct mtk_scp *scp)
 	memcpy_fromio(ri, scp->sram_base + MTK_SCP_REGION_INFO_OFFSET, sizeof(*ri));
 	ri->platform[MTK_SCP_PLATFORM_LEN - 1] = '\0';
 
-	if (!ri->ap_loader_start || !ri->ap_loader_size ||
+	if (!ri->ap_loader_start || ri->ap_loader_size < 2 * sizeof(u32) ||
 	    ri->ap_loader_size > MTK_SCP_REGION_INFO_OFFSET + sizeof(*ri) ||
 	    !ri->ap_firmware_start || !ri->ap_firmware_size ||
 	    ri->ap_firmware_size > scp->sram_size - MTK_SCP_RTOS_START) {
@@ -1177,33 +1194,47 @@ static void mt6785_scp_dump(struct mtk_scp *scp, int ret)
 		readl(base + MT6785_SCP_GPR(6)), readl(base + MT6785_SCP_GPR(7)));
 }
 
-static int mt6785_scp_attach(struct rproc *rproc)
+/*
+ * Copy the loader and its parameters back to SRAM and check that the reset
+ * vector reads back. After a system suspend the SRAM can stay inaccessible
+ * from the AP: every address then returns the same word and writes are lost.
+ */
+static int mt6785_scp_load(struct mtk_scp *scp)
 {
-	struct mtk_scp *scp = rproc->priv;
 	struct mtk_scp_region_info *ri = &scp->region_info;
+	const __le32 *vectors = scp->loader;
+	void __iomem *sram = scp->sram_base;
+	u32 stack, entry;
+
+	scp_memcpy_aligned(sram, scp->loader, ri->ap_loader_size);
+	scp_memcpy_aligned(sram + MTK_SCP_REGION_INFO_OFFSET, ri, sizeof(*ri));
+
+	stack = readl(sram);
+	entry = readl(sram + sizeof(*vectors));
+	if (stack != le32_to_cpu(vectors[0]) || entry != le32_to_cpu(vectors[1])) {
+		dev_warn(scp->dev, "SCP SRAM not writable (vectors read %#x %#x)\n",
+			 stack, entry);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/* load, release the core and wait for READY; the core is in reset on error */
+static int mt6785_scp_boot(struct mtk_scp *scp)
+{
 	void __iomem *base = scp->cluster->reg_base;
 	struct device *dev = scp->dev;
 	long timeout;
 	int ret;
 
-	ret = clk_enable(scp->clk);
+	ret = mt6785_scp_load(scp);
 	if (ret)
 		return ret;
 
-	if (readl(base + MT8183_SW_RSTN) & MT8183_SW_RSTN_BIT) {
-		dev_err(dev, "SCP is not in reset\n");
-		ret = -EBUSY;
-		goto disable_clk;
-	}
-
-	/* same as the vendor recovery: loader and parameters back to SRAM */
-	scp_memcpy_aligned(scp->sram_base, scp->loader, ri->ap_loader_size);
-	scp_memcpy_aligned(scp->sram_base + MTK_SCP_REGION_INFO_OFFSET, ri,
-			   sizeof(*ri));
-
 	ret = scp_ipi_init(scp, NULL);
 	if (ret)
-		goto disable_clk;
+		return ret;
 
 	writel(MT8183_SCP_IPC_INT_BIT | MT8183_SCP_WDT_INT_BIT,
 	       base + MT8183_SCP_TO_HOST);
@@ -1221,12 +1252,128 @@ static int mt6785_scp_attach(struct rproc *rproc)
 
 	timeout = wait_event_interruptible_timeout(scp->run.wq, scp->run.signaled,
 						   msecs_to_jiffies(MT6785_READY_TIMEOUT_MS));
-	if (timeout <= 0) {
-		ret = timeout ? timeout : -ETIMEDOUT;
-		mt6785_scp_dump(scp, ret);
-		mt8183_scp_reset_assert(scp);
+	if (timeout > 0)
+		return 0;
+
+	ret = timeout ? timeout : -ETIMEDOUT;
+	mt6785_scp_dump(scp, ret);
+	mt8183_scp_reset_assert(scp);
+	return ret;
+}
+
+static void mt6785_scp_cache_init(struct mtk_scp *scp, unsigned int sel, u32 con)
+{
+	void __iomem *base = scp->cluster->reg_base;
+
+	writel(con & MT6785_SCP_CACHE_SIZE, base + MT8183_SCP_CACHE_SEL(sel));
+	writel(MT6785_SCP_CACHE_REGION_START, base + MT6785_SCP_CACHE_ENTRY(sel));
+	writel(MT6785_SCP_CACHE_REGION_END, base + MT6785_SCP_CACHE_END_ENTRY(sel));
+	writel(MT6785_SCP_CACHE_REGION_START | MT6785_SCP_CACHE_ENTRY_C,
+	       base + MT6785_SCP_CACHE_ENTRY(sel));
+	writel(readl(base + MT6785_SCP_CACHE_REGION_EN(sel)) | BIT(0),
+	       base + MT6785_SCP_CACHE_REGION_EN(sel));
+}
+
+/*
+ * Reset the whole SCP subsystem (core, SRAM controller, caches, clock control
+ * and peripherals) with the SCP bus to infra isolated, and set it up again the
+ * way the bootloader does at power-on: SRAM on, the core enabled in SYS_CTRL
+ * and the caches configured from the loader parameters. Without the enable
+ * bit the core does not run once its reset is released, and the AP then reads
+ * the SCP registers and SRAM as 0.
+ */
+static int mt6785_scp_sys_reset(struct mtk_scp *scp)
+{
+	struct mtk_scp_region_info *ri = &scp->region_info;
+	void __iomem *base = scp->cluster->reg_base;
+	struct regmap *infra = scp->infracfg;
+	u32 val;
+	int ret, ret2;
+
+	regmap_write(infra, MT6785_INFRA_PROT_SET, MT6785_INFRA_PROT_SCP);
+	ret = regmap_read_poll_timeout(infra, MT6785_INFRA_PROT_STA, val,
+				       val & MT6785_INFRA_PROT_SCP, 10,
+				       MT6785_SYS_RESET_TIMEOUT_US);
+	if (ret) {
+		dev_err(scp->dev, "SCP bus protection not acknowledged\n");
+		goto unprotect;
+	}
+
+	regmap_write(infra, MT6785_INFRA_RST_SET, MT6785_INFRA_RST_SCP);
+	ret = regmap_read_poll_timeout(infra, MT6785_INFRA_RST_STA, val,
+				       val & MT6785_INFRA_RST_SCP, 10,
+				       MT6785_SYS_RESET_TIMEOUT_US);
+	regmap_write(infra, MT6785_INFRA_RST_CLR, MT6785_INFRA_RST_SCP);
+	ret2 = regmap_read_poll_timeout(infra, MT6785_INFRA_RST_STA, val,
+					!(val & MT6785_INFRA_RST_SCP), 10,
+					MT6785_SYS_RESET_TIMEOUT_US);
+	if (ret || ret2) {
+		dev_err(scp->dev, "SCP subsystem reset not acknowledged\n");
+		ret = ret ?: ret2;
+	}
+
+unprotect:
+	regmap_write(infra, MT6785_INFRA_PROT_CLR, MT6785_INFRA_PROT_SCP);
+	ret2 = regmap_read_poll_timeout(infra, MT6785_INFRA_PROT_STA, val,
+					!(val & MT6785_INFRA_PROT_SCP), 10,
+					MT6785_SYS_RESET_TIMEOUT_US);
+	if (ret2)
+		dev_err(scp->dev, "SCP bus protection not released\n");
+	if (ret || ret2)
+		return ret ?: ret2;
+
+	if (readl(base + MT8183_SCP_SRAM_PDN))
+		scp_sram_power_on(base + MT8183_SCP_SRAM_PDN, 0);
+	writel(0, base + MT8183_SCP_L1_SRAM_PD);
+	writel(0, base + MT8183_SCP_TCM_TAIL_SRAM_PD);
+
+	writel(readl(base + MT6785_SCP_SYS_CTRL) | MT6785_SCP_SYS_CTRL_CORE_EN,
+	       base + MT6785_SCP_SYS_CTRL);
+
+	if (scp->cache_regs) {
+		mt6785_scp_cache_init(scp, 0, ri->il1c_con);
+		mt6785_scp_cache_init(scp, 1, ri->dl1c_con);
+	}
+
+	return 0;
+}
+
+static int mt6785_scp_attach(struct rproc *rproc)
+{
+	struct mtk_scp *scp = rproc->priv;
+	void __iomem *base = scp->cluster->reg_base;
+	struct device *dev = scp->dev;
+	int ret;
+
+	ret = clk_enable(scp->clk);
+	if (ret)
+		return ret;
+
+	if (readl(base + MT8183_SW_RSTN) & MT8183_SW_RSTN_BIT) {
+		dev_err(dev, "SCP is not in reset\n");
+		ret = -EBUSY;
 		goto disable_clk;
 	}
+
+	/*
+	 * Restarting only the core can leave the SCP without READY or with an
+	 * SRAM the AP cannot write; another core restart does not help then.
+	 * Reset the whole subsystem and start once more.
+	 */
+	ret = mt6785_scp_boot(scp);
+	if (ret && ret != -ERESTARTSYS) {
+		dev_warn(dev, "SCP start failed (%d), resetting the SCP subsystem\n", ret);
+		ret = mt6785_scp_sys_reset(scp);
+		if (!ret)
+			ret = mt6785_scp_boot(scp);
+		if (!ret)
+			dev_info(dev, "SCP started after a subsystem reset\n");
+		else
+			scp->sys_reset_fail++;
+		scp->sys_reset_count++;
+	}
+	if (ret)
+		goto disable_clk;
 
 	/* clear the SPM request the firmware raises while it boots */
 	writel(0xff, base + MT6785_SCP_TO_SPM);
