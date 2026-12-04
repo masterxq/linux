@@ -205,6 +205,10 @@ static int mdp_linear_set_format(struct file *file, void *priv, struct v4l2_form
 	} else {
 		ctx->target = f->fmt.pix_mp;
 	}
+	/* A new format resets the composing rectangle to its default. */
+	ctx->compose = (struct v4l2_rect) {
+		.width = ctx->crop.width, .height = ctx->crop.height,
+	};
 	return 0;
 }
 
@@ -243,41 +247,135 @@ static int mdp_linear_querycap(struct file *file, void *priv, struct v4l2_capabi
 	return 0;
 }
 
+/*
+ * Source crop: block layouts and YUV sources start at even pixels, packed RGB
+ * at any pixel. Sizes are even and at least 64 pixels.
+ */
+static unsigned int mdp_linear_crop_step(struct mdp_linear_ctx *ctx)
+{
+	return mdp_linear_rgb_format(ctx->source.pixelformat) ? 1 : 2;
+}
+
+/* Rounds a size to a multiple of two within min..max as the flags demand. */
+static int mdp_linear_round_size(u32 *size, u32 min, u32 max, u32 flags)
+{
+	u32 value = clamp(*size, min, max & ~1U);
+	u32 down = value & ~1U, up = min(ALIGN(value, 2), max & ~1U);
+
+	if (flags & V4L2_SEL_FLAG_GE && flags & V4L2_SEL_FLAG_LE)
+		value = *size == down ? down : U32_MAX;
+	else if (flags & V4L2_SEL_FLAG_GE)
+		value = up >= *size ? up : U32_MAX;
+	else if (flags & V4L2_SEL_FLAG_LE)
+		value = down <= *size ? down : U32_MAX;
+	else
+		value = down;
+	if (value == U32_MAX)
+		return -ERANGE;
+	*size = value;
+	return 0;
+}
+
+/* Moves the rectangle inside width x height, at a multiple of step. */
+static void mdp_linear_place(struct v4l2_rect *r, u32 width, u32 height,
+			     unsigned int step)
+{
+	s32 right = width > r->width ? width - r->width : 0;
+	s32 bottom = height > r->height ? height - r->height : 0;
+
+	r->left = rounddown(clamp(r->left, 0, right), step);
+	r->top = rounddown(clamp(r->top, 0, bottom), step);
+}
+
 static int mdp_linear_get_selection(struct file *file, void *priv, struct v4l2_selection *s)
 {
 	struct mdp_linear_ctx *ctx = mdp_linear_context(file_to_v4l2_fh(file));
 
-	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
-		return -EINVAL;
-	switch (s->target) {
-	case V4L2_SEL_TGT_CROP:
-		s->r = ctx->crop;
-		break;
-	case V4L2_SEL_TGT_CROP_DEFAULT:
-	case V4L2_SEL_TGT_CROP_BOUNDS:
-		s->r = (struct v4l2_rect) { .width = ctx->source.width,
-			.height = min(ctx->source.height, MDP_LINEAR_MAX_HEIGHT) };
-		break;
-	default:
+	if (s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT) {
+		switch (s->target) {
+		case V4L2_SEL_TGT_CROP:
+			s->r = ctx->crop;
+			return 0;
+		case V4L2_SEL_TGT_CROP_DEFAULT:
+		case V4L2_SEL_TGT_CROP_BOUNDS:
+			s->r = (struct v4l2_rect) { .width = ctx->source.width,
+				.height = min(ctx->source.height, MDP_LINEAR_MAX_HEIGHT) };
+			return 0;
+		}
 		return -EINVAL;
 	}
-	return 0;
+	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+	switch (s->target) {
+	case V4L2_SEL_TGT_COMPOSE:
+	case V4L2_SEL_TGT_COMPOSE_PADDED:
+		/* Only the composed pixels are written. */
+		s->r = ctx->compose;
+		return 0;
+	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+		s->r = (struct v4l2_rect) { .width = ctx->crop.width,
+			.height = ctx->crop.height };
+		return 0;
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+		s->r = (struct v4l2_rect) { .width = ctx->target.width,
+			.height = ctx->target.height };
+		return 0;
+	}
+	return -EINVAL;
 }
 
+/*
+ * The path does not scale: the composing rectangle has the size of the crop
+ * rectangle, and setting the crop rectangle resizes it. The writer places it
+ * at any even position inside the capture image and leaves the remaining
+ * pixels of the capture buffer untouched.
+ */
 static int mdp_linear_set_selection(struct file *file, void *priv, struct v4l2_selection *s)
 {
 	struct mdp_linear_ctx *ctx = mdp_linear_context(file_to_v4l2_fh(file));
+	struct v4l2_rect r = s->r;
+	int ret;
 
-	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT || s->target != V4L2_SEL_TGT_CROP ||
-	    s->r.left || s->r.top || s->r.width < 64 || s->r.height < 64 ||
-	    s->r.width > ctx->source.width || s->r.height > ctx->source.height ||
-	    s->r.width > MDP_LINEAR_MAX_WIDTH || s->r.height > MDP_LINEAR_MAX_HEIGHT ||
-	    (s->r.width | s->r.height) & 1)
+	if (s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT) {
+		if (s->target != V4L2_SEL_TGT_CROP)
+			return -EINVAL;
+		ret = mdp_linear_round_size(&r.width, 64,
+					    min(ctx->source.width, MDP_LINEAR_MAX_WIDTH),
+					    s->flags);
+		if (!ret)
+			ret = mdp_linear_round_size(&r.height, 64,
+						    min(ctx->source.height, MDP_LINEAR_MAX_HEIGHT),
+						    s->flags);
+		if (ret)
+			return ret;
+		mdp_linear_place(&r, ctx->source.width, ctx->source.height,
+				 mdp_linear_crop_step(ctx));
+	} else if (s->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+		if (s->target != V4L2_SEL_TGT_COMPOSE)
+			return -EINVAL;
+		r.width = ctx->crop.width;
+		r.height = ctx->crop.height;
+		if ((s->flags & V4L2_SEL_FLAG_GE &&
+		     (r.width < s->r.width || r.height < s->r.height)) ||
+		    (s->flags & V4L2_SEL_FLAG_LE &&
+		     (r.width > s->r.width || r.height > s->r.height)))
+			return -ERANGE;
+		mdp_linear_place(&r, ctx->target.width, ctx->target.height, 2);
+	} else {
 		return -EINVAL;
+	}
 	if (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
 	    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
-	ctx->crop = s->r;
+	if (s->type == V4L2_BUF_TYPE_VIDEO_OUTPUT) {
+		ctx->crop = r;
+		ctx->compose.width = r.width;
+		ctx->compose.height = r.height;
+		mdp_linear_place(&ctx->compose, ctx->target.width, ctx->target.height, 2);
+	} else {
+		ctx->compose = r;
+	}
+	s->r = r;
 	return 0;
 }
 
@@ -387,7 +485,8 @@ static int mdp_linear_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	if ((ten ? ctx->target.pixelformat == V4L2_PIX_FMT_P010 :
 		   ctx->target.pixelformat != V4L2_PIX_FMT_P010) &&
-	    ctx->target.width >= ctx->crop.width && ctx->target.height >= ctx->crop.height) {
+	    ctx->target.width >= ctx->compose.left + ctx->crop.width &&
+	    ctx->target.height >= ctx->compose.top + ctx->crop.height) {
 		WRITE_ONCE(ctx->aborting, false);
 		ctx->sequence = 0;
 		return 0;
@@ -519,6 +618,7 @@ static int mdp_linear_open(struct file *file)
 	mdp_linear_try_format(file, &ctx->fh, &f);
 	ctx->target = f.fmt.pix_mp;
 	ctx->crop = (struct v4l2_rect) { .width = 640, .height = 480 };
+	ctx->compose = ctx->crop;
 	mutex_lock(&mdp->lock);
 	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(mdp->m2m, ctx, mdp_linear_queue_init);
 	mutex_unlock(&mdp->lock);

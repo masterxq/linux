@@ -281,32 +281,57 @@ static void mdp_linear_frame(struct mdp_linear_commands *cmd,
 	W(WRITER_RUN, 0x900000, 0x900000);
 }
 
+/*
+ * The frame is processed in stripes of up to 640 pixels. Each stripe gives the
+ * reader the byte offset of its first pixel in every plane and the writer the
+ * byte offset of its first output pixel: the source crop rectangle and the
+ * capture composing rectangle become plane offsets. Block layouts are addressed
+ * per 16x32 luma block; the position inside the first block is the clip
+ * origin of the reader, and the read area spans whole blocks.
+ */
 static void mdp_linear_stripes(struct mdp_linear_commands *cmd,
 			       struct mdp_linear_ctx *ctx)
 {
 	const struct mdp_linear_rgb *rgb = mdp_linear_rgb_format(ctx->source.pixelformat);
 	bool ten = mdp_linear_tenbit(ctx->source.pixelformat);
 	u32 x, width = ctx->crop.width, height = ctx->crop.height;
-	u32 bytes = ten ? 2 : 1;
+	u32 pitch = ctx->source.plane_fmt[0].bytesperline;
+	u32 target_pitch = ctx->target.plane_fmt[0].bytesperline;
+	u32 bytes = ctx->target.pixelformat == V4L2_PIX_FMT_P010 ? 2 : 1;
+	u32 clip_y = rgb ? 0 : ctx->crop.top % 32;
+	u32 block_row = ctx->crop.top - clip_y;
+	u32 luma_row = (rgb ? ctx->crop.top : block_row) * pitch;
+	u32 chroma_row = rgb ? luma_row : block_row / 2 * pitch;
+	u32 target_luma = ctx->compose.top * target_pitch;
+	u32 target_chroma = ctx->compose.top / 2 * target_pitch;
+	u32 stripe;
 
-	for (x = 0; x < width; x += MDP_LINEAR_STRIPE_WIDTH) {
-		u32 stripe = min(width - x, MDP_LINEAR_STRIPE_WIDTH);
-		u32 read_size = ALIGN(height, 32) << 16 | ALIGN(stripe, 16);
-		u32 visible = height << 16 | stripe;
+	for (x = 0; x < width; x += stripe) {
+		u32 source_x = ctx->crop.left + x;
+		u32 clip_x = rgb ? 0 : source_x % 16;
+		u32 visible, read_size, lines, luma_offset, chroma_offset;
+		u32 target_x = (ctx->compose.left + x) * bytes;
+
+		/* Stripes after the first one start at a block boundary. */
+		stripe = min(width - x, MDP_LINEAR_STRIPE_WIDTH - clip_x);
+		visible = height << 16 | stripe;
 		/* Keep at least three writer lines, bounded by its FIFO capacity. */
-		u32 lines = min(4U, 2048U / stripe);
-		u32 luma_offset = x * 32 * (ten ? 5 : 4) / 4;
-		u32 chroma_offset = luma_offset / 2;
-
+		lines = min(4U, 2048U / stripe);
 		if (rgb) {
 			read_size = visible;
-			luma_offset = x * rgb->cpp;
+			luma_offset = luma_row + source_x * rgb->cpp;
 			chroma_offset = luma_offset;
+		} else {
+			u32 column = (source_x - clip_x) * 32 * (ten ? 5 : 4) / 4;
+
+			read_size = ALIGN(clip_y + height, 32) << 16 | ALIGN(clip_x + stripe, 16);
+			luma_offset = luma_row + column;
+			chroma_offset = chroma_row + column / 2;
 		}
 
-		W(WRITER_LUMA_OFFSET, x * bytes, U32_MAX);
-		W(WRITER_CHROMA_OFFSET, x * bytes, U32_MAX);
-		W(WRITER_AUX_OFFSET, x * bytes, U32_MAX);
+		W(WRITER_LUMA_OFFSET, target_luma + target_x, U32_MAX);
+		W(WRITER_CHROMA_OFFSET, target_chroma + target_x, U32_MAX);
+		W(WRITER_AUX_OFFSET, target_chroma + target_x, U32_MAX);
 		W(WRITER_INPUT_SIZE, visible, U32_MAX);
 		W(WRITER_VISIBLE_SIZE, visible, U32_MAX);
 		W(WRITER_CLIP_ORIGIN, 0, U32_MAX);
@@ -320,7 +345,7 @@ static void mdp_linear_stripes(struct mdp_linear_commands *cmd,
 		R(READER_PLANE_OFFSET(2), chroma_offset, U32_MAX);
 		R(READER_READ_SIZE, read_size, U32_MAX);
 		R(READER_VISIBLE_SIZE, visible, U32_MAX);
-		R(READER_CLIP_ORIGIN, 0, U32_MAX);
+		R(READER_CLIP_ORIGIN, clip_y << 16 | clip_x, U32_MAX);
 		mdp_linear_event(cmd, 0, false);
 		mdp_linear_event(cmd, 1, false);
 		mdp_linear_event(cmd, 2, false);

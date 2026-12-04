@@ -48,6 +48,7 @@ struct mdp_linear_ctx {
 	struct v4l2_pix_format_mplane source;
 	struct v4l2_pix_format_mplane target;
 	struct v4l2_rect crop;
+	struct v4l2_rect compose;
 	bool aborting;
 	u32 sequence;
 };
