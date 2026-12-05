@@ -27,16 +27,6 @@
 	};
 
 	/*
-	 * Bluetooth part of the consys: no registers of its own, HCI travels over the BTIF/STP
-	 * link of the consys node.
-	 */
-	bluetooth: bluetooth {
-		compatible = "mediatek,mt6785-bluetooth";
-		mediatek,consys = <&consys>;
-		status = "disabled";
-	};
-
-	/*
 	 * GNSS part of the consys: no registers of its own, the GNSS DSP stream travels over the
 	 * BTIF/STP link of the consys node. The board adds the external LNA enable.
 	 */
@@ -2336,6 +2326,23 @@
 			mediatek,scpsys = <&scpsys>;
 			mediatek,infracfg = <&infracfg>;
 			mediatek,pericfg = <&pericfg>;
+			status = "disabled";
+		};
+
+		/*
+		 * Bluetooth part of the consys. HCI travels over the BTIF/STP link of the consys
+		 * node; SCO audio goes through the packet interface: indicator and packet
+		 * addresses (PKV) and packet buffers in Bluetooth SRAM bank 2. Its interrupt is
+		 * gated in INFRA_MISC.
+		 */
+		bluetooth: bluetooth@18050000 {
+			compatible = "mediatek,mt6785-bluetooth";
+			reg = <0 0x18050000 0 0x1000>,
+			      <0 0x18080000 0 0x10000>;
+			reg-names = "pkv", "sram";
+			interrupts = <GIC_SPI 320 IRQ_TYPE_LEVEL_LOW>;
+			mediatek,consys = <&consys>;
+			mediatek,infracfg = <&infracfg>;
 			status = "disabled";
 		};
 
