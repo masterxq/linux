@@ -10,6 +10,9 @@
  * memory at power-on, so there is no firmware download here. Independent implementation, no
  * vendor code copied.
  *
+ * SCO audio does not travel over HCI on this controller; btmtkstp_sco.c serves it through the
+ * packet interface of the Bluetooth subsystem and presents it as HCI SCO packets.
+ *
  * The controller address: if the controller reports none (zero or all ones), a stable
  * locally administered one derived from the serial number of the bootloader command line is
  * set (bdaddr_mode=1, default) or the device stays unconfigured until user space sets one
@@ -28,7 +31,9 @@
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
-#define VERSION "0.2"
+#include "btmtkstp.h"
+
+#define VERSION "0.3"
 
 static int bdaddr_mode = 1;
 module_param(bdaddr_mode, int, 0644);
@@ -48,6 +53,7 @@ struct btmtkstp_dev {
 	struct device *dev;
 	struct hci_dev *hdev;
 	struct consys *cs;
+	struct btmtkstp_sco *sco;	/* NULL without the SCO packet interface */
 	bool on;
 
 	struct sk_buff_head txq;
@@ -150,6 +156,8 @@ static void btmtkstp_recv(void *priv, const u8 *data, size_t len)
 		}
 
 		bdev->rx_skb = NULL;
+		if (hci_skb_pkt_type(skb) == HCI_EVENT_PKT)
+			btmtkstp_sco_event(bdev->sco, skb);
 		hci_recv_frame(hdev, skb);
 	}
 }
@@ -192,6 +200,8 @@ static int btmtkstp_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 		break;
 	case HCI_SCODATA_PKT:
 		hdev->stat.sco_tx++;
+		if (btmtkstp_sco_send(bdev->sco, skb))
+			return 0;
 		break;
 	case HCI_ISODATA_PKT:
 		break;
@@ -224,6 +234,8 @@ static int btmtkstp_close(struct hci_dev *hdev)
 {
 	struct btmtkstp_dev *bdev = hci_get_drvdata(hdev);
 
+	/* before BT off: the packet interface is only reachable while the function is on */
+	btmtkstp_sco_stop(bdev->sco);
 	cancel_work_sync(&bdev->tx_work);
 	skb_queue_purge(&bdev->txq);
 	if (bdev->on) {
@@ -442,6 +454,17 @@ static int btmtkstp_probe(struct platform_device *pdev)
 	}
 	SET_HCIDEV_DEV(hdev, dev);
 	platform_set_drvdata(pdev, bdev);
+
+	bdev->sco = btmtkstp_sco_probe(dev, hdev);
+	if (IS_ERR(bdev->sco)) {
+		ret = PTR_ERR(bdev->sco);
+		goto err_free;
+	}
+	if (bdev->sco)
+		/* transparent air mode works through the packet interface (mSBC) */
+		hci_set_quirk(hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
+	else
+		dev_info(dev, "no SCO packet interface, voice links without audio\n");
 
 	ret = hci_register_dev(hdev);
 	if (ret < 0) {
