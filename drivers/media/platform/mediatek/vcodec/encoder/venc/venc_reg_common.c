@@ -20,6 +20,7 @@
 #define RC_QP_ONE			256	/* 1 << RC_QP_SHIFT, signed */
 #define RC_MAX_STEP			3	/* QP change per picture */
 #define RC_I_OFFSET			3	/* I pictures this much below P */
+#define RC_FILL_SHIFT			1	/* plan a picture for half the buffer */
 
 /* ---- parameter sets ---- */
 
@@ -159,7 +160,23 @@ static int rc_clamp(struct venc_reg_rc *rc, int qp)
 }
 
 /*
- * QP for the next picture. The complexity of a picture kind, measured as
+ * Lowest QP at which a picture of the measured complexity of its kind takes
+ * at most half of @max_bits, the space of the bitstream buffer; 0 without a
+ * measurement.
+ */
+static int rc_size_qp(struct venc_reg_rc *rc, enum venc_reg_kind kind,
+		      u32 max_bits)
+{
+	s32 q;
+
+	if (!rc->cplx_valid[kind] || !max_bits)
+		return 0;
+	q = rc->cplx[kind] - rc_log(max(max_bits >> RC_FILL_SHIFT, 1U));
+	return q > 0 ? DIV_ROUND_UP(q, RC_QP_ONE) : 0;
+}
+
+/*
+ * QP for the bit target. The complexity of a picture kind, measured as
  * QP + 6 * log2(bits) of the last pictures, gives the QP that meets a bit
  * target. The target is the share of one picture of the bitrate, less the
  * surplus of the bits produced so far spread over one second. The change
@@ -167,30 +184,24 @@ static int rc_clamp(struct venc_reg_rc *rc, int qp)
  * QP comes from the bits per pixel, and I pictures in a stream with P
  * pictures take the QP of the P pictures less a fixed offset.
  */
-int venc_reg_rc_qp(struct venc_reg_rc *rc, bool intra, bool all_intra)
+static int rc_target_qp(struct venc_reg_rc *rc, enum venc_reg_kind kind,
+			bool intra, bool all_intra)
 {
-	enum venc_reg_kind kind = intra ? VENC_REG_KIND_I : VENC_REG_KIND_P;
 	s64 target, fps;
 	int qp;
 
-	if (!rc->enabled)
-		return rc_clamp(rc, rc->fixed_qp[kind]);
-
 	if (intra && !all_intra) {
 		if (rc->qp_valid[VENC_REG_KIND_P])
-			qp = rc->qp[VENC_REG_KIND_P] - RC_I_OFFSET;
-		else if (rc->qp_valid[VENC_REG_KIND_I])
-			qp = rc->qp[VENC_REG_KIND_I];
-		else
-			goto estimate;
-		return rc_clamp(rc, qp);
+			return rc->qp[VENC_REG_KIND_P] - RC_I_OFFSET;
+		if (rc->qp_valid[VENC_REG_KIND_I])
+			return rc->qp[VENC_REG_KIND_I];
+		goto estimate;
 	}
 
 	if (!rc->cplx_valid[kind]) {
 		/* first P picture after the first I picture */
 		if (!intra && rc->qp_valid[VENC_REG_KIND_I])
-			return rc_clamp(rc, rc->qp[VENC_REG_KIND_I] +
-					RC_I_OFFSET);
+			return rc->qp[VENC_REG_KIND_I] + RC_I_OFFSET;
 		goto estimate;
 	}
 
@@ -202,16 +213,35 @@ int venc_reg_rc_qp(struct venc_reg_rc *rc, bool intra, bool all_intra)
 	if (rc->qp_valid[kind])
 		qp = clamp(qp, rc->qp[kind] - RC_MAX_STEP,
 			   rc->qp[kind] + RC_MAX_STEP);
-	return rc_clamp(rc, qp);
+	return qp;
 
 estimate:
 	/*
 	 * About QP 30 at 1/8 bit per pixel, six steps per factor of two:
 	 * QP = 12 - 6 * log2(bits per pixel).
 	 */
-	qp = DIV_ROUND_CLOSEST(12 * RC_QP_ONE - rc_log(rc_frame_bits(rc)) +
-			       rc_log(rc->pixels), RC_QP_ONE);
-	return rc_clamp(rc, qp);
+	return DIV_ROUND_CLOSEST(12 * RC_QP_ONE - rc_log(rc_frame_bits(rc)) +
+				 rc_log(rc->pixels), RC_QP_ONE);
+}
+
+/*
+ * QP for the next picture: the QP for the bit target, but at least the QP
+ * at which a picture of the measured complexity of its kind fills half of
+ * @max_bits, the space for the picture in the bitstream buffer. The bit
+ * target alone does not bound the size of a picture: a quiet stream lowers
+ * the QP of the P pictures step by step, and an I picture of detailed
+ * content at that QP does not fit.
+ */
+int venc_reg_rc_qp(struct venc_reg_rc *rc, bool intra, bool all_intra,
+		   u32 max_bits)
+{
+	enum venc_reg_kind kind = intra ? VENC_REG_KIND_I : VENC_REG_KIND_P;
+
+	if (!rc->enabled)
+		return rc_clamp(rc, rc->fixed_qp[kind]);
+
+	return rc_clamp(rc, max(rc_target_qp(rc, kind, intra, all_intra),
+				rc_size_qp(rc, kind, max_bits)));
 }
 
 void venc_reg_rc_update(struct venc_reg_rc *rc, bool intra, int qp, u32 bits)
@@ -229,11 +259,19 @@ void venc_reg_rc_update(struct venc_reg_rc *rc, bool intra, int qp, u32 bits)
 			   limit);
 }
 
-/* the picture did not fit into the buffer: assume it was more complex */
-void venc_reg_rc_overflow(struct venc_reg_rc *rc, bool intra)
+/*
+ * The picture coded with @qp did not fit into @max_bits: its complexity is
+ * at least QP + 6 * log2(@max_bits). Taken as the complexity of its kind,
+ * the next QP for that kind is planned for half the buffer, six steps
+ * higher.
+ */
+void venc_reg_rc_overflow(struct venc_reg_rc *rc, bool intra, int qp,
+			  u32 max_bits)
 {
 	enum venc_reg_kind kind = intra ? VENC_REG_KIND_I : VENC_REG_KIND_P;
+	s32 cplx = qp * RC_QP_ONE + rc_log(max_bits);
 
-	if (rc->cplx_valid[kind])
-		rc->cplx[kind] += 6 * RC_QP_ONE;
+	if (!rc->cplx_valid[kind] || rc->cplx[kind] < cplx)
+		rc->cplx[kind] = cplx;
+	rc->cplx_valid[kind] = true;
 }

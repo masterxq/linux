@@ -149,6 +149,8 @@
 #define VENC_HEVC_BS_ALIGN		128
 #define VENC_HEVC_ADDR_ALIGN		16
 #define VENC_HEVC_MAX_QP		51
+/* runs of one picture whose bitstream did not fit, each with a higher QP */
+#define VENC_HEVC_OVERFLOW_RUNS		8
 #define VENC_HEVC_CTB			32
 #define VENC_HEVC_MERGE_CAND		3
 #define VENC_HEVC_QLIM			6
@@ -592,8 +594,6 @@ static void venc_hevc_set_pic(struct venc_hevc_reg_inst *inst, bool idr,
 	u32 type = VENC_FRAME_TYPE_REF, tools;
 
 	if (idr) {
-		/* the flag alternates only between consecutive IDR pictures */
-		inst->idr_alt = inst->prev_idr ? !inst->idr_alt : true;
 		type |= FIELD_PREP(VENC_FRAME_TYPE_SLICE,
 				   VENC_FRAME_TYPE_SLICE_I) |
 			VENC_FRAME_TYPE_IDR |
@@ -707,8 +707,9 @@ static int venc_hevc_encode_frame(struct venc_hevc_reg_inst *inst,
 	struct mtk_vcodec_enc_ctx *ctx = inst->ctx;
 	dma_addr_t src_y = frm_buf->fb_addr[0].dma_addr, src_c;
 	size_t hdr = 0, bs_size;
-	bool idr;
-	u32 bytes = 0;
+	u32 bytes = 0, idr_idx = inst->idr_idx;
+	bool idr, idr_alt = inst->idr_alt;
+	unsigned int i;
 	int qp, ret;
 
 	src_c = (inst->two_planes ? frm_buf->fb_addr[1].dma_addr :
@@ -740,31 +741,50 @@ static int venc_hevc_encode_frame(struct venc_hevc_reg_inst *inst,
 		return -ENOSPC;
 
 	/* a new IDR picture restarts the picture order count */
-	if (idr)
+	if (idr) {
 		inst->idr_idx = inst->frame_idx;
-	qp = venc_reg_rc_qp(&inst->rc, idr, inst->idr_period == 1);
+		/* the flag alternates only between consecutive IDR pictures */
+		inst->idr_alt = inst->prev_idr ? !inst->idr_alt : true;
+	}
 
-	venc_hevc_reset(inst);
-	venc_hevc_set_seq(inst, qp);
-	venc_hevc_set_pic(inst, idr, qp);
-	venc_hevc_set_bufs(inst, src_y, src_c, bs_buf->dma_addr + hdr,
-			   bs_size);
+	/*
+	 * A run writes the reconstructed picture and the motion data of this
+	 * picture only; the reference picture stays. A bitstream that did not
+	 * fit is coded again with the QP the rate control plans for the
+	 * complexity this shows.
+	 */
+	for (i = 0; ; i++) {
+		qp = venc_reg_rc_qp(&inst->rc, idr, inst->idr_period == 1,
+				    bs_size * 8);
+		venc_hevc_reset(inst);
+		venc_hevc_set_seq(inst, qp);
+		venc_hevc_set_pic(inst, idr, qp);
+		venc_hevc_set_bufs(inst, src_y, src_c, bs_buf->dma_addr + hdr,
+				   bs_size);
 
-	enable_irq(ctx->dev->enc_irq);
-	ret = venc_hevc_run(inst, &bytes, bs_size);
-	disable_irq(ctx->dev->enc_irq);
-	inst->runs++;
-	inst->prev_idr = idr;
+		enable_irq(ctx->dev->enc_irq);
+		ret = venc_hevc_run(inst, &bytes, bs_size);
+		disable_irq(ctx->dev->enc_irq);
+
+		if (ret != -ENOSPC || !inst->rc.enabled ||
+		    qp >= inst->rc.max_qp || i + 1 >= VENC_HEVC_OVERFLOW_RUNS)
+			break;
+		venc_reg_rc_overflow(&inst->rc, idr, qp, bs_size * 8);
+		mtk_venc_debug(ctx, "frame %u QP %d does not fit %zu bytes",
+			       inst->frame_idx, qp, bs_size);
+	}
 
 	if (ret) {
-		/* the reference is lost: start again with an IDR picture */
-		inst->force_idr = true;
-		inst->prev_idr = false;
+		/* nothing coded: the next picture uses the same reference */
+		inst->idr_idx = idr_idx;
+		inst->idr_alt = idr_alt;
 		if (ret == -ENOSPC)
-			venc_reg_rc_overflow(&inst->rc, idr);
+			venc_reg_rc_overflow(&inst->rc, idr, qp, bs_size * 8);
 		return ret;
 	}
 
+	inst->runs++;
+	inst->prev_idr = idr;
 	venc_reg_rc_update(&inst->rc, idr, qp, (hdr + bytes) * 8);
 	if (idr) {
 		inst->prepend_once = false;

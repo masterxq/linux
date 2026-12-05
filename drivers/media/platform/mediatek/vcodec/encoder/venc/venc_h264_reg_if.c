@@ -116,6 +116,8 @@
 #define VENC_H264_BS_ALIGN		128
 #define VENC_H264_ADDR_ALIGN		16
 #define VENC_H264_MAX_QP		51
+/* runs of one picture whose bitstream did not fit, each with a higher QP */
+#define VENC_H264_OVERFLOW_RUNS		8
 
 /* H.264 limits used for the parameter sets */
 #define H264_LOG2_MAX_FRAME_NUM		16	/* both fixed by the core */
@@ -527,8 +529,9 @@ static int venc_h264_encode_frame(struct venc_h264_reg_inst *inst,
 	struct mtk_vcodec_enc_ctx *ctx = inst->ctx;
 	dma_addr_t src_y = frm_buf->fb_addr[0].dma_addr, src_c;
 	size_t hdr = 0, bs_size;
+	u32 bytes = 0, idr_idx = inst->idr_idx;
+	unsigned int i;
 	bool idr;
-	u32 bytes = 0;
 	int qp, ret;
 
 	src_c = (inst->two_planes ? frm_buf->fb_addr[1].dma_addr :
@@ -561,25 +564,41 @@ static int venc_h264_encode_frame(struct venc_h264_reg_inst *inst,
 
 	if (idr)
 		inst->idr_idx = inst->frame_idx;
-	qp = venc_reg_rc_qp(&inst->rc, idr, inst->idr_period == 1);
 
-	venc_h264_reset(inst);
-	venc_h264_set_regs(inst, idr, qp, src_y, src_c, bs_buf->dma_addr + hdr,
-			   bs_size);
+	/*
+	 * A run writes the reconstructed picture and the motion data of this
+	 * picture only; the reference picture stays. A bitstream that did not
+	 * fit is coded again with the QP the rate control plans for the
+	 * complexity this shows.
+	 */
+	for (i = 0; ; i++) {
+		qp = venc_reg_rc_qp(&inst->rc, idr, inst->idr_period == 1,
+				    bs_size * 8);
+		venc_h264_reset(inst);
+		venc_h264_set_regs(inst, idr, qp, src_y, src_c,
+				   bs_buf->dma_addr + hdr, bs_size);
 
-	enable_irq(ctx->dev->enc_irq);
-	ret = venc_h264_run(inst, &bytes, bs_size);
-	disable_irq(ctx->dev->enc_irq);
-	inst->runs++;
+		enable_irq(ctx->dev->enc_irq);
+		ret = venc_h264_run(inst, &bytes, bs_size);
+		disable_irq(ctx->dev->enc_irq);
+
+		if (ret != -ENOSPC || !inst->rc.enabled ||
+		    qp >= inst->rc.max_qp || i + 1 >= VENC_H264_OVERFLOW_RUNS)
+			break;
+		venc_reg_rc_overflow(&inst->rc, idr, qp, bs_size * 8);
+		mtk_venc_debug(ctx, "frame %u QP %d does not fit %zu bytes",
+			       inst->frame_idx, qp, bs_size);
+	}
 
 	if (ret) {
-		/* the reference is lost: start again with an IDR picture */
-		inst->force_idr = true;
+		/* nothing coded: the next picture uses the same reference */
+		inst->idr_idx = idr_idx;
 		if (ret == -ENOSPC)
-			venc_reg_rc_overflow(&inst->rc, idr);
+			venc_reg_rc_overflow(&inst->rc, idr, qp, bs_size * 8);
 		return ret;
 	}
 
+	inst->runs++;
 	venc_reg_rc_update(&inst->rc, idr, qp, (hdr + bytes) * 8);
 	if (idr) {
 		inst->idr_pic_id = !inst->idr_pic_id;
