@@ -10,9 +10,12 @@ maintainers:
   - masterxq <masterxq@users.noreply.github.com>
 
 description: |
-  Bluetooth function of the MT6785 connectivity subsystem ("soc1_0"). It has no registers
-  of its own: HCI packets travel over the BTIF/STP link of the consys node referenced with
-  mediatek,consys, which also powers the subsystem and switches the function on and off.
+  Bluetooth function of the MT6785 connectivity subsystem ("soc1_0"). HCI packets travel over
+  the BTIF/STP link of the consys node referenced with mediatek,consys, which also powers the
+  subsystem and switches the function on and off. SCO audio does not use HCI: the controller
+  exchanges the air payload of a voice link through its packet interface, the packet indicator
+  and packet addresses (PKV) and the packet buffers in Bluetooth SRAM bank 2, with an interrupt
+  that is gated in INFRA_MISC of the infracfg block.
 
 allOf:
   - $ref: /schemas/net/bluetooth/bluetooth-controller.yaml#
@@ -21,19 +24,54 @@ properties:
   compatible:
     const: mediatek,mt6785-bluetooth
 
+  reg:
+    items:
+      - description: packet indicator and packet addresses (PKV)
+      - description: Bluetooth SRAM bank 2 with the SCO packet buffers
+
+  reg-names:
+    items:
+      - const: pkv
+      - const: sram
+
+  interrupts:
+    items:
+      - description: SCO packet interface
+
   mediatek,consys:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: The connectivity subsystem (mediatek,mt6785-consys) that carries this function.
 
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The infracfg syscon holding the interrupt gate of the SCO packet interface.
+
 required:
   - compatible
+  - reg
+  - reg-names
+  - interrupts
   - mediatek,consys
+  - mediatek,infracfg
 
 unevaluatedProperties: false
 
 examples:
   - |
-    bluetooth {
-        compatible = "mediatek,mt6785-bluetooth";
-        mediatek,consys = <&consys>;
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        bluetooth@18050000 {
+            compatible = "mediatek,mt6785-bluetooth";
+            reg = <0 0x18050000 0 0x1000>,
+                  <0 0x18080000 0 0x10000>;
+            reg-names = "pkv", "sram";
+            interrupts = <GIC_SPI 320 IRQ_TYPE_LEVEL_LOW>;
+            mediatek,consys = <&consys>;
+            mediatek,infracfg = <&infracfg>;
+        };
     };
