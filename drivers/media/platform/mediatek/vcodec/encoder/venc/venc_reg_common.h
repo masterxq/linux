@@ -88,8 +88,10 @@ struct venc_reg_rc {
 };
 
 void venc_reg_rc_init(struct venc_reg_rc *rc);
-int venc_reg_rc_qp(struct venc_reg_rc *rc, bool intra, bool all_intra);
+int venc_reg_rc_qp(struct venc_reg_rc *rc, bool intra, bool all_intra,
+		   u32 max_bits);
 void venc_reg_rc_update(struct venc_reg_rc *rc, bool intra, int qp, u32 bits);
-void venc_reg_rc_overflow(struct venc_reg_rc *rc, bool intra);
+void venc_reg_rc_overflow(struct venc_reg_rc *rc, bool intra, int qp,
+			  u32 max_bits);
 
 #endif /* _VENC_REG_COMMON_H_ */
