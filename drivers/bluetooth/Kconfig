@@ -421,7 +421,9 @@ config BT_MTKSTP
 	  Bluetooth part of the connectivity subsystem integrated in
 	  MediaTek SoCs with a CONNAC1 consys such as the MT6785. HCI
 	  packets travel over the STP link of the consys driver, which
-	  also switches the Bluetooth function on and off.
+	  also switches the Bluetooth function on and off. SCO audio is
+	  exchanged through the packet interface of the subsystem and
+	  offered as HCI SCO data (CVSD coded in the driver).
 
 	  Say Y here to compile support into the kernel or say M to
 	  compile it as module (btmtkstp).
