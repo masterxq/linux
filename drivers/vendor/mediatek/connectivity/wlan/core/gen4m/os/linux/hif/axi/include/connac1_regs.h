@@ -21,12 +21,12 @@
 #define CONNAC1_WF_PFCR_EN			BIT(0)
 /* independent enable, filter-function selector 1; match semantics unknown */
 #define CONNAC1_WF_PFCR_1			BIT(1)
-/* unknown, set by the firmware suspend mode together with bit 0 */
-#define CONNAC1_WF_PFCR_SUSPEND_2		BIT(2)
+/* ARP/NS filter enable, set by the firmware suspend mode */
+#define CONNAC1_WF_PFCR_ARP_NS_EN		BIT(2)
 /* writes have no effect */
 #define CONNAC1_WF_PFCR_RO			(GENMASK(7, 4) | BIT(11))
-/* enable for the ARP/NS address filters */
-#define CONNAC1_WF_PFCR_ARP_NS_EN		BIT(8)
+/* EAPOL classification; used by GTK rekey offload */
+#define CONNAC1_WF_PFCR_EAPOL_EN		BIT(8)
 /* public name (mt76, mt7615) */
 #define CONNAC1_WF_PFCR_TDLS_EN		BIT(9)
 /* unknown, set by the wake mode; no effect on host delivery while awake */
