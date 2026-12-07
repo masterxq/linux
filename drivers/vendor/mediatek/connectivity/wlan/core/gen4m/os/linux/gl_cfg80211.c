@@ -23,6 +23,7 @@
 #include "gl_os.h"
 #if defined(_HIF_AXI)
 #include "connac1_glue.h"
+#include "connac1_regs.h"
 #endif
 #include "debug.h"
 #include "wlan_lib.h"
@@ -6405,6 +6406,25 @@ module_param(wake_filter, bool, 0644);
 MODULE_PARM_DESC(wake_filter, "WoWLAN: firmware drops frames with an LLC mismatch in sleep (default on)");
 
 static u_int8_t fgSleepWakeMode;
+static uint32_t u4SleepPfcr;
+static u_int8_t fgSleepPfcr;
+
+static uint32_t mtkCfg80211SleepPfcr(struct GLUE_INFO *prGlueInfo,
+				     uint32_t *pu4Val, u_int8_t fgWrite)
+{
+	struct CMD_ACCESS_REG rReg = {
+		.u4Address = CONNAC1_WF_PFCR,
+		.u4Data = *pu4Val,
+	};
+	uint32_t u4BufLen = 0;
+	uint32_t rStatus;
+
+	rStatus = kalIoctl(prGlueInfo,
+			   fgWrite ? wlanoidSetMcrWrite : wlanoidQueryMcrRead,
+			   &rReg, sizeof(rReg), &u4BufLen);
+	*pu4Val = rReg.u4Data;
+	return rStatus;
+}
 
 static void mtkCfg80211SleepWakeMode(struct GLUE_INFO *prGlueInfo,
 				     u_int8_t fgEnable)
@@ -6441,6 +6461,10 @@ static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
 		 * TX done events, i.e. as interrupts in sleep.
 		 */
 		netif_tx_stop_all_queues(prGlueInfo->prDevHandler);
+		if (wake_filter)
+			fgSleepPfcr = mtkCfg80211SleepPfcr(prGlueInfo,
+					&u4SleepPfcr, FALSE) ==
+				WLAN_STATUS_SUCCESS;
 		/* the packet filter reads the glue flag, set it first */
 		prGlueInfo->fgIsInSuspendMode = TRUE;
 		wlanSetSuspendMode(prGlueInfo, TRUE);
@@ -6465,6 +6489,23 @@ static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 		prGlueInfo->fgIsInSuspendMode = FALSE;
 		wlanSetSuspendMode(prGlueInfo, FALSE);
 		netif_tx_wake_all_queues(prGlueInfo->prDevHandler);
+	}
+	/*
+	 * Disabling the wake mode does not undo it in the packet filter: bit 17
+	 * stays set and group addressed frames, ARP requests among them, no
+	 * longer reach the host until the next connection. Put back the bits
+	 * the wake mode changes as they were before the sleep.
+	 */
+	if (fgSleepPfcr) {
+		uint32_t u4Pfcr = 0;
+
+		fgSleepPfcr = FALSE;
+		if (mtkCfg80211SleepPfcr(prGlueInfo, &u4Pfcr, FALSE) ==
+		    WLAN_STATUS_SUCCESS) {
+			u4Pfcr = (u4Pfcr & ~CONNAC1_WF_PFCR_WAKE_MODE) |
+				 (u4SleepPfcr & CONNAC1_WF_PFCR_WAKE_MODE);
+			mtkCfg80211SleepPfcr(prGlueInfo, &u4Pfcr, TRUE);
+		}
 	}
 }
 #endif
