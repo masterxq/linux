@@ -6491,10 +6491,13 @@ static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 		netif_tx_wake_all_queues(prGlueInfo->prDevHandler);
 	}
 	/*
-	 * Disabling the wake mode does not undo it in the packet filter: bit 17
-	 * stays set and group addressed frames, ARP requests among them, no
-	 * longer reach the host until the next connection. Put back the bits
-	 * the wake mode changes as they were before the sleep.
+	 * Disabling the wake mode does not undo it in the packet filter.
+	 * Enabling it sets bits 10, 12 and BMC_NO_HOST and clears bits 21..23
+	 * of PFCR (0x00f10300 -> 0x00131700); disabling it clears bits 10, 12,
+	 * CHECK_NO_LLC and 20 only (-> 0x00020300). BMC_NO_HOST stays set and
+	 * group addressed frames, ARP requests among them, no longer reach the
+	 * host until the next connection. Put back the bits the wake mode
+	 * changes as they were before the sleep.
 	 */
 	if (fgSleepPfcr) {
 		uint32_t u4Pfcr = 0;
