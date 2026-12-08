@@ -97,12 +97,15 @@ config LISBON_SCP_HUB
 config LISBON_SCP_IIO
 	tristate "lisbon: IIO devices for the MT6785 SCP sensor hub"
 	depends on LISBON_SCP_HUB && IIO
+	select IIO_BUFFER
+	select IIO_KFIFO_BUF
 	help
 	  IIO driver for the Motorola Moto G60s (lisbon). Accelerometer,
 	  gyroscope, magnetometer, light and proximity sensor behind the SCP
 	  sensor hub as IIO devices with raw values and scales, read on
-	  demand (for iio-sensor-proxy). Binds to the auxiliary device of
-	  the sensor hub driver.
+	  demand or through a buffer that gets every sample of the hub with
+	  its timestamp, with sampling frequency and hardware FIFO timeout.
+	  Binds to the auxiliary device of the sensor hub driver.
 
 	  If unsure say N.
 
