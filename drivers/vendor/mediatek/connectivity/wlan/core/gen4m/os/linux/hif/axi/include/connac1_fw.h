@@ -27,10 +27,10 @@ struct connac1_packet_drop {
 #define CONNAC1_DROP_IPV4_MDNS		BIT(1)
 #define CONNAC1_DROP_IPV4_LLMNR		BIT(2)
 #define CONNAC1_DROP_IPV4_NETBIOS_DGRAM	BIT(3)
-#define CONNAC1_DROP_IPV4_SSDP		BIT(4)
+#define CONNAC1_DROP_IPV4_UDP_PORT_5246	BIT(4)
 #define CONNAC1_DROP_IPV4_DNS		BIT(5)
 #define CONNAC1_DROP_IPV4_NETBIOS_NS	BIT(6)
-#define CONNAC1_DROP_IPV4_WSD		BIT(7)
+#define CONNAC1_DROP_IPV4_SSDP		BIT(7)
 /* Fallback for UDP not handled by a preceding special case. */
 #define CONNAC1_DROP_IPV4_UDP_OTHER	BIT(8)
 #define CONNAC1_DROP_IPV4_IGMP		BIT(9)
