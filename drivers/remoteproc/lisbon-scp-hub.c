@@ -14,7 +14,10 @@
  *  - it reads the events the hub writes to the FIFO (sensor IPI, NOTIFY DIRECT_PUSH or
  *    FIFO_FULL with the new write pointer) and keeps the newest sample of each sensor for
  *    lisbon-scp-iio, which enables a sensor on its first read and disables it again after
- *    idle_ms without reads,
+ *    idle_ms without reads; for the IIO buffers it passes every sample to a stream consumer
+ *    instead, with the sensor enabled until the stream ends (rate and latency per sensor),
+ *  - it turns the SCP time of the events into CLOCK_BOOTTIME with the SCP time and the arch
+ *    counter of each FIFO notification,
  *  - it sets up the SCP logger (ring buffer in the shared DRAM region) and exposes the log of
  *    the SCP, both the SRAM ring and the DRAM buffer,
  *  - it shows the SCP state (reset, clocks, registers, loader parameters, IPI counters),
@@ -124,6 +127,10 @@
 #define LSH_CFG_AP_TIME		16
 #define LSH_CFG_ARCH_COUNTER	24
 #define LSH_NOTIFY_WP		8
+/* SCP time of the notification (ns) and the arch counter read with it */
+#define LSH_NOTIFY_SCP_TIME	16
+#define LSH_NOTIFY_ARCH_COUNTER	24
+#define LSH_NOTIFY_TIME_LEN	32
 
 /* sensorInfo_t in the "get sensor info" answer, after type/action/err/rsv and the action word */
 #define LSH_INFO_NAME		8
@@ -166,6 +173,7 @@
 #define LSH_EVT_NO_SENSOR_CONFIG 0x300
 #define LSH_CONFIG_DISABLE	0
 #define LSH_CONFIG_ENABLE	1
+#define LSH_CONFIG_FLUSH	2
 #define LSH_CONFIG_CFG_DATA	3
 #define LSH_CONFIG_CALIBRATE	4
 #define LSH_CONFIG_SIZE		20
@@ -309,14 +317,21 @@ struct lsh_sensor {
 	struct mutex lock;
 	bool enabled;
 	bool manual;
+	bool streaming;		/* a consumer takes every sample (lisbon_scp_hub_stream_start) */
 	unsigned int gen;
 	unsigned long last_read;
 	int config_result;
 	struct delayed_work idle_work;
+	u32 rate;		/* Hz * 1024 */
+	u64 latency;		/* ns the hub may hold samples back while streaming */
+	u64 latency_on;		/* latency of the last enable */
 
 	/* newest sample, protected by lsh.data_lock */
 	struct lisbon_scp_sample sample;
 	bool valid;
+	/* consumer of every sample, protected by lsh.data_lock */
+	void (*stream_fn)(void *priv, const struct lisbon_scp_sample *s);
+	void *stream_priv;
 	unsigned int events[LSH_EVT_ACTIONS];
 	/* values of the last calibration or self test event, protected by lsh.data_lock */
 	s32 cali[6];
@@ -332,12 +347,15 @@ static const struct {
 };
 
 /*
- * Firmware rate per sensor: Hz * 1024 (12800 = 12.5 Hz). Light and proximity are on-change sensors,
- * the rate is a request only.
+ * Firmware rate per sensor: Hz * 1024 (12800 = 12.5 Hz), the rate a sensor starts with when the
+ * driver binds; lisbon_scp_hub_set_rate() changes it. The hub samples the accelerometer and the
+ * gyroscope at any rate from 1.5625 to 400 Hz; it rounds the rate of the magnetometer up to
+ * 5, 10, 16, 50 or 100 Hz; with a faster rate a sensor sends no samples. Light and proximity
+ * are on-change sensors, the rate is a request only.
  */
-static unsigned int rates[LISBON_SCP_NUM_SENSORS] = { 12800, 12800, 12800, 5120, 5120 };
-module_param_array(rates, uint, NULL, 0644);
-MODULE_PARM_DESC(rates, "rate per sensor (accel,gyro,mag,light,prox) in Hz * 1024");
+static unsigned int rates[LISBON_SCP_NUM_SENSORS] = { 12800, 12800, 10240, 5120, 5120 };
+module_param_array(rates, uint, NULL, 0444);
+MODULE_PARM_DESC(rates, "initial rate per sensor (accel,gyro,mag,light,prox) in Hz * 1024");
 
 static unsigned int idle_ms = 5000;
 module_param(idle_ms, uint, 0644);
@@ -479,6 +497,13 @@ struct lsh {
 	phys_addr_t fifo_phys;
 	u32 fifo_size;
 	u32 wp_pending;
+	/* CLOCK_BOOTTIME - SCP time, from the last notification (rx_lock), in use (data_lock) */
+	s64 time_offset_pending;
+	bool time_pending;
+	s64 time_offset;
+	bool time_valid;
+	/* re-enables the streamed sensors after a suspend or a restart of the SCP */
+	struct work_struct stream_work;
 	/* protects the FIFO read side and the newest samples of the sensors */
 	spinlock_t data_lock;
 	unsigned int fifo_bad;
@@ -585,16 +610,45 @@ static void lsh_note_wake(struct lsh *h)
 
 /* ---- sensor IPI 8: requests and notifications ---- */
 
+/*
+ * Offset from SCP time to CLOCK_BOOTTIME. A FIFO notification carries the SCP time at which the
+ * hub sent it and the arch counter it read at that moment; the counter runs on in the AP, so
+ * the counter ticks since then give the SCP time now.
+ */
+static s64 lsh_time_offset(const u8 *p)
+{
+	u64 scp_time = get_unaligned_le64(&p[LSH_NOTIFY_SCP_TIME]);
+	u64 sent = get_unaligned_le64(&p[LSH_NOTIFY_ARCH_COUNTER]);
+	unsigned long flags;
+	u64 now, cnt;
+
+	local_irq_save(flags);
+	now = ktime_get_boottime_ns();
+	cnt = arch_timer_read_counter();
+	local_irq_restore(flags);
+	if (cnt > sent)
+		scp_time += mul_u64_u32_div(cnt - sent, NSEC_PER_SEC, arch_timer_get_cntfrq());
+
+	return now - scp_time;
+}
+
 static void lsh_sensor_ipi(void *data, unsigned int len, void *priv)
 {
 	struct lsh *h = priv;
 	u8 *p = data;
 	unsigned long flags;
-	bool setup = false, fifo = false;
+	bool setup = false, fifo = false, timed = false;
+	s64 offset = 0;
 
 	lsh_note_wake(h);
 	if (len < 4 || len > LSH_PKT_SIZE)
 		return;
+
+	if (p[1] == LSH_ACT_NOTIFY && len >= LSH_NOTIFY_TIME_LEN &&
+	    (p[2] == LSH_NOTIFY_DIRECT_PUSH || p[2] == LSH_NOTIFY_FIFO_FULL)) {
+		offset = lsh_time_offset(p);
+		timed = true;
+	}
 
 	spin_lock_irqsave(&h->rx_lock, flags);
 	h->rx_count++;
@@ -609,6 +663,10 @@ static void lsh_sensor_ipi(void *data, unsigned int len, void *priv)
 		} else if ((p[2] == LSH_NOTIFY_DIRECT_PUSH || p[2] == LSH_NOTIFY_FIFO_FULL) &&
 			   len >= LSH_NOTIFY_WP + 4) {
 			h->wp_pending = get_unaligned_le32(&p[LSH_NOTIFY_WP]);
+			if (timed) {
+				h->time_offset_pending = offset;
+				h->time_pending = true;
+			}
 			fifo = true;
 		}
 	} else if (h->waiting && p[0] == h->tx[0] && p[1] == h->tx[1]) {
@@ -767,6 +825,8 @@ static void lsh_fifo_init(struct lsh *h)
 
 	spin_lock_irqsave(&h->data_lock, flags);
 	h->wp_pending = 0;
+	h->time_pending = false;
+	h->time_valid = false;
 	WRITE_ONCE(f->rp, 0);
 	WRITE_ONCE(f->wp, 0);
 	WRITE_ONCE(f->size, h->fifo_size);
@@ -879,8 +939,11 @@ static void lsh_fifo_event(struct lsh *h, const u8 *e)
 	for (i = 0; i < ARRAY_SIZE(s->sample.v); i++)
 		s->sample.v[i] = get_unaligned_le32(&e[LSH_EVT_DATA + 4 * i]);
 	s->sample.timestamp = get_unaligned_le64(&e[LSH_EVT_TIME]);
+	s->sample.time_ns = h->time_valid ? s->sample.timestamp + h->time_offset : 0;
 	s->sample.seq++;
 	s->valid = true;
+	if (s->stream_fn)
+		s->stream_fn(s->stream_priv, &s->sample);
 }
 
 static bool lsh_fifo_pos_ok(struct lsh *h, u32 pos)
@@ -894,16 +957,24 @@ static void lsh_fifo_read(struct lsh *h)
 	u8 e[LSH_EVT_SIZE];
 	unsigned long flags;
 	u32 rp, wp;
-	bool woke = false;
+	bool woke = false, timed;
+	s64 offset;
 
 	if (!READ_ONCE(h->hub_ready))
 		return;
 
 	spin_lock_irqsave(&h->rx_lock, flags);
 	wp = h->wp_pending;
+	offset = h->time_offset_pending;
+	timed = h->time_pending;
+	h->time_pending = false;
 	spin_unlock_irqrestore(&h->rx_lock, flags);
 
 	spin_lock_irqsave(&h->data_lock, flags);
+	if (timed) {
+		h->time_offset = offset;
+		h->time_valid = true;
+	}
 	if (!lsh_fifo_pos_ok(h, wp)) {
 		/* fall back to the write pointer the hub keeps in the header */
 		h->fifo_bad++;
@@ -1117,11 +1188,12 @@ static int lsh_chre_write(struct lsh *h, const void *data, u8 len, u8 *result)
 }
 
 /*
- * nanohub config command for one sensor: event, latency, rate (Hz * 1024), Android sensor
- * type, command, flags, then the config data of CFG_DATA as little endian words.
+ * nanohub config command for one sensor: event, latency (ns the hub may hold samples back in
+ * its FIFO before it pushes them), rate (Hz * 1024), Android sensor type, command, flags, then
+ * the config data of CFG_DATA as little endian words.
  * Return: answer byte of the hub (>= 0) or a negative error
  */
-static int lsh_config_cmd(struct lsh *h, u8 type, u32 rate, u8 command,
+static int lsh_config_cmd(struct lsh *h, u8 type, u32 rate, u64 latency, u8 command,
 			  const s32 *data, unsigned int n)
 {
 	u8 cmd[LSH_CONFIG_SIZE + 4 * LSH_CFG_MAX] = {};
@@ -1133,7 +1205,7 @@ static int lsh_config_cmd(struct lsh *h, u8 type, u32 rate, u8 command,
 		return -EINVAL;
 
 	put_unaligned_le32(LSH_EVT_NO_SENSOR_CONFIG, &cmd[0]);
-	put_unaligned_le64(0, &cmd[4]);			/* latency: report every sample */
+	put_unaligned_le64(latency, &cmd[4]);
 	put_unaligned_le32(rate, &cmd[12]);
 	cmd[16] = type;					/* Android sensor type */
 	cmd[17] = command;
@@ -1145,10 +1217,18 @@ static int lsh_config_cmd(struct lsh *h, u8 type, u32 rate, u8 command,
 	return ret ? ret : result;
 }
 
+/* latency only while a consumer takes every sample: a read wants the newest one */
+static u64 lsh_sensor_latency(struct lsh_sensor *s)
+{
+	return s->streaming ? s->latency : 0;
+}
+
 static int lsh_sensor_cmd(struct lsh *h, struct lsh_sensor *s, u8 command,
 			  const s32 *data, unsigned int n)
 {
-	return lsh_config_cmd(h, s->handle + 1, rates[s - h->sensors], command, data, n);
+	u64 latency = command == LSH_CONFIG_ENABLE ? lsh_sensor_latency(s) : 0;
+
+	return lsh_config_cmd(h, s->handle + 1, s->rate, latency, command, data, n);
 }
 
 /* ---- gestures ---- */
@@ -1170,7 +1250,7 @@ static void lsh_gestures_apply(struct lsh *h)
 	for_each_set_bit(g, &h->gest_cfg_pending, LSH_NUM_GESTURES) {
 		struct lsh_gesture_state *st = &h->gest[g];
 
-		ret = lsh_config_cmd(h, lsh_gestures[g].type, LSH_RATE_ONCHANGE,
+		ret = lsh_config_cmd(h, lsh_gestures[g].type, LSH_RATE_ONCHANGE, 0,
 				     LSH_CONFIG_CFG_DATA, (const s32 *)st->cfg, st->cfg_len);
 		st->cfg_result = ret;
 		if (ret < 0) {
@@ -1186,7 +1266,7 @@ static void lsh_gestures_apply(struct lsh *h)
 
 		/* state sensors report their state right after the enable */
 		WRITE_ONCE(h->gest_on, h->gest_on ^ BIT(g));
-		ret = lsh_config_cmd(h, lsh_gestures[g].type, LSH_RATE_ONCHANGE,
+		ret = lsh_config_cmd(h, lsh_gestures[g].type, LSH_RATE_ONCHANGE, 0,
 				     on ? LSH_CONFIG_ENABLE : LSH_CONFIG_DISABLE, NULL, 0);
 		if (ret < 0) {
 			dev_warn(h->scp->dev, "%s %s failed: %d\n", on ? "enable" : "disable",
@@ -1341,8 +1421,10 @@ static int lsh_sensor_config(struct lsh *h, struct lsh_sensor *s, bool on)
 				     on ? "enable" : "disable", s->label, ret);
 		return ret;
 	}
-	if (on)
+	if (on) {
 		lsh_prox_mode(h, s, true);
+		s->latency_on = lsh_sensor_latency(s);
+	}
 
 	s->enabled = on;
 	s->gen = h->gen;
@@ -1353,8 +1435,8 @@ static int lsh_sensor_config(struct lsh *h, struct lsh_sensor *s, bool on)
 		s->valid = false;
 		spin_unlock_irqrestore(&h->data_lock, flags);
 	}
-	dev_dbg(h->scp->dev, "%s %s (rate %u, answer %d)\n", s->label, on ? "on" : "off",
-		rates[s - h->sensors], ret);
+	dev_dbg(h->scp->dev, "%s %s (rate %u, latency %llu, answer %d)\n", s->label,
+		on ? "on" : "off", s->rate, on ? s->latency_on : 0, ret);
 
 	return 0;
 }
@@ -1379,7 +1461,7 @@ static void lsh_idle_work(struct work_struct *work)
 
 	mutex_lock(&s->lock);
 	lsh_sensor_sync_gen(h, s);
-	if (s->enabled && !s->manual) {
+	if (s->enabled && !s->manual && !s->streaming) {
 		due = s->last_read + msecs_to_jiffies(idle_ms);
 		if (time_before(jiffies, due))
 			mod_delayed_work(system_wq, &s->idle_work, due - jiffies);
@@ -1611,6 +1693,7 @@ static void lsh_setup_work(struct work_struct *work)
 	if (READ_ONCE(ps_xtalk) && !h->sensors[LISBON_SCP_PROX].err)
 		schedule_work(&h->xtalk_work);
 	schedule_work(&h->gest_work);
+	schedule_work(&h->stream_work);
 
 	/* the sensor list stays the same for later runs of the SCP */
 	if (!h->iio) {
@@ -1737,6 +1820,238 @@ out:
 }
 EXPORT_SYMBOL_GPL(lisbon_scp_hub_read);
 
+static void lsh_stream_set(struct lsh *h, struct lsh_sensor *s,
+			   void (*fn)(void *priv, const struct lisbon_scp_sample *s), void *priv)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&h->data_lock, flags);
+	s->stream_fn = fn;
+	s->stream_priv = priv;
+	spin_unlock_irqrestore(&h->data_lock, flags);
+}
+
+/* enable a streamed sensor, or enable it again when its latency is not the one in use */
+static int lsh_stream_apply(struct lsh *h, struct lsh_sensor *s)
+{
+	lockdep_assert_held(&s->lock);
+
+	if (!READ_ONCE(h->hub_ready) || READ_ONCE(h->pm_sensors_off))
+		return 0;
+	if (s->enabled && s->latency_on == lsh_sensor_latency(s))
+		return 0;
+
+	return lsh_sensor_config(h, s, true);
+}
+
+/* streamed sensors after a suspend or a new run of the SCP */
+static void lsh_stream_work(struct work_struct *work)
+{
+	struct lsh *h = container_of(work, struct lsh, stream_work);
+	unsigned int i;
+
+	for (i = 0; i < LISBON_SCP_NUM_SENSORS; i++) {
+		struct lsh_sensor *s = &h->sensors[i];
+
+		mutex_lock(&s->lock);
+		lsh_sensor_sync_gen(h, s);
+		if (s->streaming)
+			lsh_stream_apply(h, s);
+		mutex_unlock(&s->lock);
+	}
+}
+
+/**
+ * lisbon_scp_hub_stream_start() - pass every sample of a sensor to a consumer
+ * @id:	sensor
+ * @fn:	called for each new sample in the order the hub took them, in atomic context
+ * @priv: argument of @fn
+ *
+ * Enables the sensor in the hub with its rate and latency and keeps it enabled until
+ * lisbon_scp_hub_stream_stop(). The sensor is off while the system sleeps and goes on
+ * again after the resume and after a restart of the SCP. An on-change sensor (light,
+ * proximity) reports its state when the hub enables it; if it was enabled already, @fn gets
+ * its newest sample at once. One consumer per sensor. Sleeps.
+ *
+ * Return: 0, -EBUSY if the sensor has a consumer already, other negative errors
+ */
+int lisbon_scp_hub_stream_start(enum lisbon_scp_sensor id,
+				void (*fn)(void *priv, const struct lisbon_scp_sample *s),
+				void *priv)
+{
+	struct lsh *h = lsh_dev;
+	struct lsh_sensor *s;
+	unsigned long flags;
+	bool was_on;
+	int ret;
+
+	if (!h || id >= LISBON_SCP_NUM_SENSORS || !fn)
+		return -EINVAL;
+	s = &h->sensors[id];
+
+	mutex_lock(&s->lock);
+	lsh_sensor_sync_gen(h, s);
+	if (s->streaming) {
+		ret = -EBUSY;
+		goto out;
+	}
+	was_on = s->enabled;
+	lsh_stream_set(h, s, fn, priv);
+	s->streaming = true;
+	ret = lsh_stream_apply(h, s);
+	if (ret) {
+		s->streaming = false;
+		lsh_stream_set(h, s, NULL, NULL);
+		goto out;
+	}
+	if (was_on && (id == LISBON_SCP_LIGHT || id == LISBON_SCP_PROX)) {
+		spin_lock_irqsave(&h->data_lock, flags);
+		if (s->valid)
+			fn(priv, &s->sample);
+		spin_unlock_irqrestore(&h->data_lock, flags);
+	}
+out:
+	mutex_unlock(&s->lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(lisbon_scp_hub_stream_start);
+
+/**
+ * lisbon_scp_hub_stream_stop() - end the stream of lisbon_scp_hub_stream_start()
+ * @id:	sensor
+ *
+ * The consumer function is not called any more once this returns. The sensor goes off,
+ * unless reads in the last idle_ms or debugfs keep it on. Sleeps.
+ */
+void lisbon_scp_hub_stream_stop(enum lisbon_scp_sensor id)
+{
+	struct lsh *h = lsh_dev;
+	struct lsh_sensor *s;
+	unsigned long due;
+
+	if (!h || id >= LISBON_SCP_NUM_SENSORS)
+		return;
+	s = &h->sensors[id];
+
+	mutex_lock(&s->lock);
+	lsh_sensor_sync_gen(h, s);
+	lsh_stream_set(h, s, NULL, NULL);
+	if (!s->streaming)
+		goto out;
+	s->streaming = false;
+	if (!s->enabled || !READ_ONCE(h->hub_ready))
+		goto out;
+
+	due = s->last_read + msecs_to_jiffies(idle_ms);
+	if (!s->manual && !time_before(jiffies, due)) {
+		lsh_sensor_config(h, s, false);
+		goto out;
+	}
+	/* still in use: without latency, a read wants the newest sample */
+	if (s->latency_on)
+		lsh_sensor_config(h, s, true);
+	if (!s->manual)
+		mod_delayed_work(system_wq, &s->idle_work,
+				 time_before(jiffies, due) ? due - jiffies : 0);
+out:
+	mutex_unlock(&s->lock);
+}
+EXPORT_SYMBOL_GPL(lisbon_scp_hub_stream_stop);
+
+/**
+ * lisbon_scp_hub_set_rate() - set the sample rate of a sensor
+ * @id:	sensor
+ * @rate: Hz * 1024
+ *
+ * An enabled sensor takes the rate at once. Sleeps.
+ *
+ * Return: 0 or a negative error, the rate stays as it was then
+ */
+int lisbon_scp_hub_set_rate(enum lisbon_scp_sensor id, u32 rate)
+{
+	struct lsh *h = lsh_dev;
+	struct lsh_sensor *s;
+	u32 old;
+	int ret = 0;
+
+	if (!h || id >= LISBON_SCP_NUM_SENSORS || !rate)
+		return -EINVAL;
+	s = &h->sensors[id];
+
+	mutex_lock(&s->lock);
+	lsh_sensor_sync_gen(h, s);
+	old = s->rate;
+	WRITE_ONCE(s->rate, rate);
+	if (rate != old && s->enabled && READ_ONCE(h->hub_ready)) {
+		ret = lsh_sensor_config(h, s, true);
+		if (ret)
+			WRITE_ONCE(s->rate, old);
+	}
+	mutex_unlock(&s->lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(lisbon_scp_hub_set_rate);
+
+/* sample rate of a sensor in Hz * 1024 */
+u32 lisbon_scp_hub_get_rate(enum lisbon_scp_sensor id)
+{
+	struct lsh *h = lsh_dev;
+
+	if (!h || id >= LISBON_SCP_NUM_SENSORS)
+		return 0;
+	return READ_ONCE(h->sensors[id].rate);
+}
+EXPORT_SYMBOL_GPL(lisbon_scp_hub_get_rate);
+
+/**
+ * lisbon_scp_hub_set_latency() - let the hub hold samples back while streaming
+ * @id:	sensor
+ * @latency: ns the hub may keep samples in its FIFO before it pushes them to the AP
+ *
+ * Takes effect while the sensor is streamed (lisbon_scp_hub_stream_start()), at once if it
+ * is. Sleeps.
+ *
+ * Return: 0 or a negative error, the latency stays as it was then
+ */
+int lisbon_scp_hub_set_latency(enum lisbon_scp_sensor id, u64 latency)
+{
+	struct lsh *h = lsh_dev;
+	struct lsh_sensor *s;
+	u64 old;
+	int ret = 0;
+
+	if (!h || id >= LISBON_SCP_NUM_SENSORS)
+		return -EINVAL;
+	s = &h->sensors[id];
+
+	mutex_lock(&s->lock);
+	lsh_sensor_sync_gen(h, s);
+	old = s->latency;
+	WRITE_ONCE(s->latency, latency);
+	if (s->streaming && s->enabled) {
+		ret = lsh_stream_apply(h, s);
+		if (ret)
+			WRITE_ONCE(s->latency, old);
+	}
+	mutex_unlock(&s->lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(lisbon_scp_hub_set_latency);
+
+/* latency of a sensor while streaming, ns */
+u64 lisbon_scp_hub_get_latency(enum lisbon_scp_sensor id)
+{
+	struct lsh *h = lsh_dev;
+
+	if (!h || id >= LISBON_SCP_NUM_SENSORS)
+		return 0;
+	return READ_ONCE(h->sensors[id].latency);
+}
+EXPORT_SYMBOL_GPL(lisbon_scp_hub_get_latency);
+
 /* ---- start and system suspend ---- */
 
 /* attach takes up to 2 s (READY of the firmware): not in probe */
@@ -1774,6 +2089,7 @@ static void lsh_resume_work(struct work_struct *work)
 			if (!ret) {
 				schedule_delayed_work(&h->sync_work,
 						      msecs_to_jiffies(LSH_SYNC_PERIOD_MS));
+				schedule_work(&h->stream_work);
 				return;
 			}
 			dev_err(h->scp->dev, "SCP does not answer after suspend (%d), restarting it\n",
@@ -1804,7 +2120,7 @@ static void lsh_resume_work(struct work_struct *work)
  * A sensor left enabled would keep sampling through the suspend: the running hub writes
  * its events to the FIFO in DRAM and interrupts the AP, a detached hub leaves the sensor
  * in its last mode. Switch all sensors off before the suspend; the first read after the
- * resume enables a sensor again.
+ * resume enables a sensor again, a streamed sensor goes on again once the hub answers.
  */
 static void lsh_sensors_off(struct lsh *h)
 {
@@ -2212,8 +2528,9 @@ static int lsh_hub_show(struct seq_file *m, void *v)
 		struct lsh_sensor *s = &h->sensors[i];
 		struct lisbon_scp_sample *p = &s->sample;
 
-		seq_printf(m, "%-5s on=%d manual=%d rate=%u answer=%d events(data/flush/bias/cali/temp/test)=%u/%u/%u/%u/%u/%u",
-			   s->label, s->enabled, s->manual, rates[i], s->config_result,
+		seq_printf(m, "%-5s on=%d manual=%d stream=%d rate=%u latency=%llu answer=%d events(data/flush/bias/cali/temp/test)=%u/%u/%u/%u/%u/%u",
+			   s->label, s->enabled, s->manual, s->streaming, s->rate, s->latency,
+			   s->config_result,
 			   s->events[0], s->events[1], s->events[2], s->events[3],
 			   s->events[4], s->events[5]);
 		if (s->valid)
@@ -2478,6 +2795,7 @@ static void lsh_cancel_works(struct lsh *h)
 	cancel_work_sync(&h->resume_work);
 	cancel_work_sync(&h->logger_work);
 	cancel_work_sync(&h->xtalk_work);
+	cancel_work_sync(&h->stream_work);
 	for (i = 0; i < LISBON_SCP_NUM_SENSORS; i++)
 		cancel_delayed_work_sync(&h->sensors[i].idle_work);
 }
@@ -2521,6 +2839,7 @@ static int lsh_probe(struct platform_device *pdev)
 	INIT_WORK(&h->resume_work, lsh_resume_work);
 	INIT_WORK(&h->logger_work, lsh_logger_work);
 	INIT_WORK(&h->xtalk_work, lsh_xtalk_work);
+	INIT_WORK(&h->stream_work, lsh_stream_work);
 	h->chre_seq = 1;
 	for (i = 0; i < ARRAY_SIZE(h->sensors); i++) {
 		struct lsh_sensor *s = &h->sensors[i];
@@ -2530,6 +2849,8 @@ static int lsh_probe(struct platform_device *pdev)
 		s->label = lsh_types[i].label;
 		mutex_init(&s->lock);
 		INIT_DELAYED_WORK(&s->idle_work, lsh_idle_work);
+		if (i < LISBON_SCP_NUM_SENSORS)
+			s->rate = rates[i];
 	}
 
 	lsh_cali_load(h, LSH_PS_CALI_FW, h->fw_ps_cali, ARRAY_SIZE(h->fw_ps_cali));
