@@ -29,6 +29,7 @@ enum lisbon_scp_sensor {
 struct lisbon_scp_sample {
 	s32 v[8];
 	u64 timestamp;	/* SCP time in ns */
+	s64 time_ns;	/* CLOCK_BOOTTIME of the sample in ns, 0 if not known yet */
 	u32 seq;	/* counts the samples of this sensor */
 };
 
@@ -36,5 +37,13 @@ struct device *lisbon_scp_hub_device(void);
 bool lisbon_scp_hub_present(enum lisbon_scp_sensor id);
 const char *lisbon_scp_hub_chip(enum lisbon_scp_sensor id);
 int lisbon_scp_hub_read(enum lisbon_scp_sensor id, struct lisbon_scp_sample *s);
+int lisbon_scp_hub_stream_start(enum lisbon_scp_sensor id,
+				void (*fn)(void *priv, const struct lisbon_scp_sample *s),
+				void *priv);
+void lisbon_scp_hub_stream_stop(enum lisbon_scp_sensor id);
+int lisbon_scp_hub_set_rate(enum lisbon_scp_sensor id, u32 rate);
+u32 lisbon_scp_hub_get_rate(enum lisbon_scp_sensor id);
+int lisbon_scp_hub_set_latency(enum lisbon_scp_sensor id, u64 latency);
+u64 lisbon_scp_hub_get_latency(enum lisbon_scp_sensor id);
 
 #endif
