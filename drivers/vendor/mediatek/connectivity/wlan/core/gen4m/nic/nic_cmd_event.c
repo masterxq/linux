@@ -24,6 +24,9 @@
 #if defined(_HIF_AXI)
 #include "connac1_glue.h"
 #endif
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#endif
 #include "gl_ate_agent.h"
 #include "bss.h"
 #if (CFG_SUPPORT_FW_IDX_LOG_SAVE == 1)
@@ -6203,6 +6206,9 @@ void nicEventWowWakeUpReason(struct ADAPTER *prAdapter,
 	prWakeUpReason =
 		(struct EVENT_WOW_WAKEUP_REASON_INFO *) (prEvent->aucBuffer);
 	prGlueInfo->prAdapter->rWowCtrl.ucReason = prWakeUpReason->reason;
+#if defined(_HIF_AXI)
+	connac1_diag_wake_reason(prWakeUpReason->reason);
+#endif
 	DBGLOG(NIC, INFO, "nicEventWakeUpReason:%d\n",
 		prGlueInfo->prAdapter->rWowCtrl.ucReason);
 }
