@@ -48,6 +48,7 @@ void connac1_diag_ps_state(int *req, int *set, u32 *calls);
 void connac1_diag_net_init(struct dentry *dir);
 void connac1_diag_rx_filter(struct HW_MAC_RX_DESC *rxd, bool sanity_drop);
 void connac1_diag_wake_reason(u8 reason);
+void connac1_diag_pfcr(bool restored, bool ok, u32 value);
 
 /* connac1.c: module parameters and helpers used inside gen4m */
 extern bool connac1_csum_offload;
