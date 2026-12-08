@@ -40,6 +40,10 @@ preamble = r'''
 typedef uint32_t u32;
 typedef uint8_t u8;
 typedef struct { long long counter; } atomic64_t;
+typedef atomic64_t atomic_t;
+#define atomic_inc(p) (++(p)->counter)
+#define atomic_read(p) ((p)->counter)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define atomic64_inc(p) (++(p)->counter)
 #define atomic64_read(p) ((p)->counter)
 #define READ_ONCE(x) (x)
@@ -89,6 +93,13 @@ int main(void)
     connac1_diag_wake_reason(20);
     for (unsigned int i = 0; i < 256; i++)
         assert(atomic64_read(&c1_wake_reasons[i]) == (i == 20 ? 2 : 1));
+    connac1_diag_pfcr(false, true, 0x00f10300);
+    connac1_diag_pfcr(true, true, 0x00f10300);
+    connac1_diag_pfcr(true, false, 0);
+    assert(c1_pfcr_saved == 0x00f10300 && c1_pfcr_restored == 0x00f10300);
+    assert(atomic_read(&c1_pfcr_saves) == 1);
+    assert(atomic_read(&c1_pfcr_restores) == 1);
+    assert(atomic_read(&c1_pfcr_errors) == 1);
     printf("%u RXD cases and 256 wake-reason buckets passed\n", cases);
 }
 '''
