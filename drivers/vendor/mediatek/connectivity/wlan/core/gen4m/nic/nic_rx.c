@@ -22,6 +22,9 @@
  */
 #include "precomp.h"
 #include "que_mgt.h"
+#if defined(_HIF_AXI)
+#include "connac1_glue.h"
+#endif
 #include "wnm.h"
 #if CFG_SUPPORT_NAN
 #include "nan_data_engine.h"
@@ -2068,6 +2071,10 @@ void nicRxProcessDataPacket(struct ADAPTER *prAdapter,
 			"%s:: no nic_rxd_sanity_check??\n", __func__);
 		fgDrop = TRUE;
 	}
+
+#if defined(_HIF_AXI)
+	connac1_diag_rx_filter(prRxStatus, fgDrop);
+#endif
 
 	if (fgDrop && prRxStatus->ucWlanIdx >= WTBL_SIZE &&
 			HAL_RX_STATUS_IS_LLC_MIS(prRxStatus))

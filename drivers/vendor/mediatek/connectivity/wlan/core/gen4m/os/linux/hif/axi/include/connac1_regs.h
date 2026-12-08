@@ -16,6 +16,7 @@
  * DW3: bit 31 PF_STS_CHECKED, bit 30 PF_MODE_BLOCK_LIST, bits 20..29
  * CLS_BITMAP (one bit per classifier).
  */
+#define CONNAC1_WF_PF_CLASSIFIER_COUNT	10
 #define CONNAC1_WF_PFCR			0x820f8000
 /* Programmable packet-filter enable; other classifiers have separate enables. */
 #define CONNAC1_WF_PFCR_EN			BIT(0)

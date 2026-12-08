@@ -6,11 +6,105 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/seq_file.h>
 
 #include "precomp.h"
 #include "connac1_glue.h"
+#include "connac1_regs.h"
+
+/* Counters contain no frame contents or addresses and survive WLAN off/on. */
+static bool rx_filter_stats;
+module_param(rx_filter_stats, bool, 0644);
+MODULE_PARM_DESC(rx_filter_stats, "Count host-visible RXD filter results (default off)");
+
+struct c1_filter_counts {
+	atomic64_t received;
+	atomic64_t checked;
+	atomic64_t block_list;
+	atomic64_t llc_mismatch;
+	atomic64_t sanity_drop;
+	atomic64_t classifier[CONNAC1_WF_PF_CLASSIFIER_COUNT];
+};
+
+static struct c1_filter_counts c1_filter[3];
+static atomic64_t c1_wake_reasons[256];
+
+void connac1_diag_rx_filter(struct HW_MAC_RX_DESC *rxd, bool sanity_drop)
+{
+	struct c1_filter_counts *c;
+	u32 bitmap;
+	int i;
+
+	if (!READ_ONCE(rx_filter_stats))
+		return;
+	c = &c1_filter[HAL_RX_STATUS_IS_BC(rxd) ? 2 :
+		       HAL_RX_STATUS_IS_MC(rxd) ? 1 : 0];
+	atomic64_inc(&c->received);
+	if (HAL_RX_STATUS_IS_PF_CHECKED(rxd))
+		atomic64_inc(&c->checked);
+	if (HAL_RX_STATUS_IS_PF_BLOCK_LIST(rxd))
+		atomic64_inc(&c->block_list);
+	if (HAL_RX_STATUS_IS_LLC_MIS(rxd))
+		atomic64_inc(&c->llc_mismatch);
+	if (sanity_drop)
+		atomic64_inc(&c->sanity_drop);
+	bitmap = HAL_RX_STATUS_GET_CLS_BITMAP(rxd);
+	for (i = 0; i < ARRAY_SIZE(c->classifier); i++)
+		if (bitmap & BIT(i))
+			atomic64_inc(&c->classifier[i]);
+}
+
+void connac1_diag_wake_reason(u8 reason)
+{
+	atomic64_inc(&c1_wake_reasons[reason]);
+}
+
+static int c1_filter_show(struct seq_file *s, void *v)
+{
+	static const char * const names[] = { "unicast", "multicast", "broadcast" };
+	struct GLUE_INFO *glue;
+	int i, j;
+
+	seq_printf(s, "rx_filter_stats %u\n", READ_ONCE(rx_filter_stats));
+	seq_puts(s, "module-lifetime counters; live reads are not an atomic snapshot\n");
+	seq_puts(s, "host-visible data RXDs only; excludes frames retained or dropped by firmware\n");
+	for (i = 0; i < ARRAY_SIZE(c1_filter); i++) {
+		struct c1_filter_counts *c = &c1_filter[i];
+
+		seq_printf(s, "%s received %lld checked %lld block_list %lld llc_mismatch %lld sanity_drop %lld\n",
+			   names[i], atomic64_read(&c->received), atomic64_read(&c->checked),
+			   atomic64_read(&c->block_list), atomic64_read(&c->llc_mismatch),
+			   atomic64_read(&c->sanity_drop));
+		seq_puts(s, "  classifier");
+		for (j = 0; j < ARRAY_SIZE(c->classifier); j++)
+			seq_printf(s, " %d:%lld", j, atomic64_read(&c->classifier[j]));
+		seq_putc(s, '\n');
+	}
+	seq_puts(s, "firmware wake-reason events (raw reason:count; not a system wake count):\n");
+	for (i = 0; i < ARRAY_SIZE(c1_wake_reasons); i++) {
+		s64 n = atomic64_read(&c1_wake_reasons[i]);
+
+		if (n)
+			seq_printf(s, "  %d:%lld\n", i, n);
+	}
+	connac1_glue_mutex_lock();
+	glue = connac1_diag_get_glue();
+	if (glue && glue->prAdapter) {
+		struct ADAPTER *ad = glue->prAdapter;
+
+		seq_printf(s, "driver config: arp_ns_slots %u eapol_suspend_offload %u wow_enable %u\n",
+			   CFG_PF_ARP_NS_MAX_NUM, ad->rWifiVar.ucEapolSuspendOffload,
+			   ad->rWowCtrl.fgWowEnable);
+		seq_puts(s, "configuration only; not confirmation of firmware offload activity\n");
+	} else {
+		seq_puts(s, "WLAN off\n");
+	}
+	connac1_glue_mutex_unlock();
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(c1_filter);
 
 #define N(x)	[x] = #x
 
@@ -149,4 +243,5 @@ DEFINE_SHOW_ATTRIBUTE(c1_net);
 void connac1_diag_net_init(struct dentry *dir)
 {
 	debugfs_create_file("net", 0400, dir, NULL, &c1_net_fops);
+	debugfs_create_file("filter", 0400, dir, NULL, &c1_filter_fops);
 }
