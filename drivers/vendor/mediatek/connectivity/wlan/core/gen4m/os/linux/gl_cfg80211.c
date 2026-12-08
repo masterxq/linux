@@ -6461,15 +6461,19 @@ static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
 		 * TX done events, i.e. as interrupts in sleep.
 		 */
 		netif_tx_stop_all_queues(prGlueInfo->prDevHandler);
-		if (wake_filter)
+		if (wake_filter) {
 			fgSleepPfcr = mtkCfg80211SleepPfcr(prGlueInfo,
 					&u4SleepPfcr, FALSE) ==
 				WLAN_STATUS_SUCCESS;
+			if (!fgSleepPfcr)
+				DBGLOG(REQ, WARN,
+				       "sleep: PFCR snapshot failed, skipping wake mode\n");
+		}
 		/* the packet filter reads the glue flag, set it first */
 		prGlueInfo->fgIsInSuspendMode = TRUE;
 		wlanSetSuspendMode(prGlueInfo, TRUE);
 		fgSleepSuspendMode = TRUE;
-		if (wake_filter)
+		if (wake_filter && fgSleepPfcr)
 			mtkCfg80211SleepWakeMode(prGlueInfo, TRUE);
 		mtkCfg80211SleepDrain(prGlueInfo);
 	}
@@ -6480,6 +6484,8 @@ static void mtkCfg80211SleepWake(struct GLUE_INFO *prGlueInfo,
 
 static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 {
+	bool wake_queues = fgSleepSuspendMode;
+
 	mtkCfg80211SleepIntMask(prGlueInfo, FALSE);
 	glBusSetIrqWake(prGlueInfo, TRUE);
 	if (fgSleepWakeMode)
@@ -6488,7 +6494,6 @@ static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 		fgSleepSuspendMode = FALSE;
 		prGlueInfo->fgIsInSuspendMode = FALSE;
 		wlanSetSuspendMode(prGlueInfo, FALSE);
-		netif_tx_wake_all_queues(prGlueInfo->prDevHandler);
 	}
 	/*
 	 * Disabling the wake mode does not undo it in the packet filter.
@@ -6507,9 +6512,16 @@ static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 		    WLAN_STATUS_SUCCESS) {
 			u4Pfcr = (u4Pfcr & ~CONNAC1_WF_PFCR_WAKE_MODE) |
 				 (u4SleepPfcr & CONNAC1_WF_PFCR_WAKE_MODE);
-			mtkCfg80211SleepPfcr(prGlueInfo, &u4Pfcr, TRUE);
+			if (mtkCfg80211SleepPfcr(prGlueInfo, &u4Pfcr, TRUE) !=
+			    WLAN_STATUS_SUCCESS)
+				DBGLOG(REQ, ERROR, "resume: PFCR restore failed\n");
+		} else {
+			DBGLOG(REQ, ERROR, "resume: PFCR read failed\n");
 		}
 	}
+	/* Do not release queued traffic until the receive policy is restored. */
+	if (wake_queues)
+		netif_tx_wake_all_queues(prGlueInfo->prDevHandler);
 }
 #endif
 
