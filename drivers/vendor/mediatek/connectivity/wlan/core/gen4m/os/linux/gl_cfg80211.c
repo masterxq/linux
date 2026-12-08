@@ -6528,6 +6528,7 @@ static void mtkCfg80211SleepWakeEnd(struct GLUE_INFO *prGlueInfo)
 			    WLAN_STATUS_SUCCESS)
 				DBGLOG(REQ, ERROR, "resume: PFCR restore failed\n");
 		} else {
+			connac1_diag_pfcr(TRUE, FALSE, 0);
 			DBGLOG(REQ, ERROR, "resume: PFCR read failed\n");
 		}
 	}
