@@ -61,6 +61,24 @@ void connac1_diag_wake_reason(u8 reason)
 	atomic64_inc(&c1_wake_reasons[reason]);
 }
 
+static u32 c1_pfcr_saved, c1_pfcr_restored;
+static atomic_t c1_pfcr_saves, c1_pfcr_restores, c1_pfcr_errors;
+
+void connac1_diag_pfcr(bool restored, bool ok, u32 value)
+{
+	if (!ok) {
+		atomic_inc(&c1_pfcr_errors);
+		return;
+	}
+	if (restored) {
+		WRITE_ONCE(c1_pfcr_restored, value);
+		atomic_inc(&c1_pfcr_restores);
+	} else {
+		WRITE_ONCE(c1_pfcr_saved, value);
+		atomic_inc(&c1_pfcr_saves);
+	}
+}
+
 static int c1_filter_show(struct seq_file *s, void *v)
 {
 	static const char * const names[] = { "unicast", "multicast", "broadcast" };
@@ -68,6 +86,10 @@ static int c1_filter_show(struct seq_file *s, void *v)
 	int i, j;
 
 	seq_printf(s, "rx_filter_stats %u\n", READ_ONCE(rx_filter_stats));
+	seq_printf(s, "pfcr saved 0x%08x restored 0x%08x saves %d restores %d errors %d\n",
+		   READ_ONCE(c1_pfcr_saved), READ_ONCE(c1_pfcr_restored),
+		   atomic_read(&c1_pfcr_saves), atomic_read(&c1_pfcr_restores),
+		   atomic_read(&c1_pfcr_errors));
 	seq_puts(s, "module-lifetime counters; live reads are not an atomic snapshot\n");
 	seq_puts(s, "host-visible data RXDs only; excludes frames retained or dropped by firmware\n");
 	for (i = 0; i < ARRAY_SIZE(c1_filter); i++) {
