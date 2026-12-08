@@ -22,8 +22,8 @@
  * Mount matrix: "mount-matrix" of the child nodes accelerometer, gyroscope and magnetometer
  * of the "sensor-hub" node (the node of the hub device), identity without them.
  * iio-sensor-proxy, the user of the accelerometer, takes in_mount_matrix and wants the
- * gravity readings with the opposite sign (upright: y < 0), so the lisbon DT sets the
- * accelerometer matrix to minus identity, as other phone DTs do for it.
+ * x and y with the opposite sign (upright: y < 0) and z as delivered (screen up: z > 0),
+ * so the lisbon DT turns the accelerometer by 180 degrees about z.
  */
 
 #include <linux/auxiliary_bus.h>
