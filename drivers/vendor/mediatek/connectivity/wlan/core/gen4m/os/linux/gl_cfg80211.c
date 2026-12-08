@@ -6418,7 +6418,7 @@ static uint32_t mtkCfg80211SleepPfcr(struct GLUE_INFO *prGlueInfo,
 	};
 	uint32_t u4BufLen = 0;
 	uint32_t rStatus;
-	uint32_t expected = *pu4Val;
+	u32 expected = *pu4Val;
 
 	rStatus = kalIoctl(prGlueInfo,
 			   fgWrite ? wlanoidSetMcrWrite : wlanoidQueryMcrRead,
@@ -6429,8 +6429,7 @@ static uint32_t mtkCfg80211SleepPfcr(struct GLUE_INFO *prGlueInfo,
 		if (rStatus == WLAN_STATUS_SUCCESS &&
 		    ((rReg.u4Data ^ expected) & CONNAC1_WF_PFCR_WAKE_MODE))
 			rStatus = WLAN_STATUS_FAILURE;
-		connac1_diag_pfcr(TRUE, rStatus == WLAN_STATUS_SUCCESS,
-				   rReg.u4Data);
+		connac1_diag_pfcr(TRUE, rStatus == WLAN_STATUS_SUCCESS, rReg.u4Data);
 	} else if (fgWrite) {
 		connac1_diag_pfcr(TRUE, FALSE, rReg.u4Data);
 	}
