@@ -8296,19 +8296,19 @@ kalGetIPv4Address(struct net_device *prDev,
 
 	prIfa = ((struct in_device *)(prDev->ip_ptr))->ifa_list;
 
-	/* 4 <2> copy the IPv4 address */
+	/* Each entry contains an IPv4 address followed by its netmask. */
 	while ((u4NumIPv4 < u4MaxNumOfAddr) && prIfa) {
-		kalMemCopy(&pucIpv4Addrs[u4NumIPv4 * u4AddrLen],
-			&prIfa->ifa_local, u4AddrLen);
-		kalMemCopy(&pucIpv4Addrs[(u4NumIPv4+1) * u4AddrLen],
-			&prIfa->ifa_mask, u4AddrLen);
+		kalMemCopy(&pucIpv4Addrs[u4NumIPv4 * 2 * u4AddrLen],
+			   &prIfa->ifa_local, u4AddrLen);
+		kalMemCopy(&pucIpv4Addrs[(u4NumIPv4 * 2 + 1) * u4AddrLen],
+			   &prIfa->ifa_mask, u4AddrLen);
 		prIfa = prIfa->ifa_next;
 
 		DBGLOG(INIT, INFO,
 			"IPv4 addr [%u][" IPV4STR "] mask [" IPV4STR "]\n",
 			u4NumIPv4,
-			IPV4TOSTR(&pucIpv4Addrs[u4NumIPv4*u4AddrLen]),
-			IPV4TOSTR(&pucIpv4Addrs[(u4NumIPv4+1)*u4AddrLen]));
+			IPV4TOSTR(&pucIpv4Addrs[u4NumIPv4 * 2 * u4AddrLen]),
+			IPV4TOSTR(&pucIpv4Addrs[(u4NumIPv4 * 2 + 1) * u4AddrLen]));
 
 		u4NumIPv4++;
 	}
@@ -8481,10 +8481,15 @@ void kalSetNetAddressFromInterface(struct GLUE_INFO
 	GLUE_SPIN_LOCK_DECLARATION();
 #endif
 
+	if (!prDev) {
+		DBGLOG(REQ, WARN, "invalid network device\n");
+		return;
+	}
+
 	prNetDevPrivate = (struct NETDEV_PRIVATE_GLUE_INFO *)
 			  netdev_priv(prDev);
 
-	if (prDev == NULL || prNetDevPrivate == NULL) {
+	if (!prNetDevPrivate) {
 		DBGLOG(REQ, WARN,
 			"invalid arguments, prDev=0x%p, prNetDev=0x%p\n",
 			prDev, prNetDevPrivate);
