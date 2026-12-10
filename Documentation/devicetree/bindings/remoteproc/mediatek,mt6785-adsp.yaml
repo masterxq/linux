@@ -48,6 +48,8 @@ properties:
       - description: DSP core clock mux
       - description: Core clock source during operation
       - description: Core clock source when stopping the DSP
+      - description: DSP 26 MHz clock gate
+      - description: DSP 32 kHz clock gate
 
   clock-names:
     items:
@@ -55,6 +57,8 @@ properties:
       - const: mux
       - const: run
       - const: idle
+      - const: timer-26m
+      - const: timer-32k
 
   mediatek,infracfg:
     $ref: /schemas/types.yaml#/definitions/phandle
