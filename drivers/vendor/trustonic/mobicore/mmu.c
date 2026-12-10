@@ -23,10 +23,6 @@
 #include <linux/pagemap.h>
 #include <linux/device.h>
 #include <linux/version.h>
-#include <linux/dma-buf.h>
-#ifdef CONFIG_LISBON_LEGACY_ION
-#include "../../drivers/staging/android/ion/ion_priv.h"
-#endif
 
 #ifdef CONFIG_XEN
 /* To get the MFN */
@@ -133,24 +129,12 @@ struct tee_mmu {
 	/* Pages are from user space */
 	bool				user;
 	bool				use_pages_and_vas;
-	/* ION case only */
-	struct dma_buf			*dma_buf;
-	struct dma_buf_attachment	*attach;
-	struct sg_table			*sgt;
 };
 
 static void tee_mmu_delete(struct tee_mmu *mmu)
 {
 	unsigned long chunk, nr_pages_left = mmu->nr_pages;
 
-#ifdef CONFIG_LISBON_LEGACY_ION
-	if (mmu->dma_buf) {
-		dma_buf_unmap_attachment(mmu->attach, mmu->sgt,
-					 DMA_BIDIRECTIONAL);
-		dma_buf_detach(mmu->dma_buf, mmu->attach);
-		dma_buf_put(mmu->dma_buf);
-	}
-#endif
 
 	/* Release all locked user space pages */
 	for (chunk = 0; chunk < mmu->nr_pmd_entries; chunk++) {
@@ -276,35 +260,6 @@ end:
 	return ERR_PTR(ret);
 }
 
-static bool mmu_get_dma_buffer(struct tee_mmu *mmu, int va)
-{
-#ifdef CONFIG_LISBON_LEGACY_ION
-	struct dma_buf *buf;
-
-	buf = dma_buf_get(va);
-	if (IS_ERR(buf))
-		return false;
-
-	mmu->dma_buf = buf;
-	mmu->attach = dma_buf_attach(mmu->dma_buf, g_ctx.mcd);
-	if (IS_ERR(mmu->attach))
-		goto err_attach;
-
-	mmu->sgt = dma_buf_map_attachment(mmu->attach, DMA_BIDIRECTIONAL);
-	if (IS_ERR(mmu->sgt))
-		goto err_map;
-
-	return true;
-
-err_map:
-	dma_buf_detach(mmu->dma_buf, mmu->attach);
-
-err_attach:
-	dma_buf_put(mmu->dma_buf);
-#endif
-	return false;
-}
-
 /*
  * Allocate MMU table and map buffer into it.
  * That is, create respective table entries.
@@ -326,20 +281,14 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 	bool		writeable = buf->flags & MC_IO_MAP_OUTPUT;
 	int		ret = 0;
 
-#ifndef CONFIG_LISBON_LEGACY_ION
 	if (buf->flags & MMU_ION_BUF) {
 		mc_dev_err(-EINVAL, "ION buffers not supported by kernel");
 		return ERR_PTR(-EINVAL);
 	}
-#endif
 
 	/* Check input arguments */
-	if (!(buf->flags & MMU_ION_BUF) && !buf->va)
+	if (!buf->va)
 		return ERR_PTR(-EINVAL);
-
-	if (buf->flags & MMU_ION_BUF)
-		/* buf->va is not a valid address. ION buffers are aligned */
-		b_map.offset = 0;
 
 	/* Allocate the struct */
 	b_map.nr_pages = PAGE_ALIGN(b_map.offset + b_map.length) / PAGE_SIZE;
@@ -351,18 +300,6 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 	if (IS_ERR(mmu))
 		return mmu;
 
-	if (buf->flags & MMU_ION_BUF) {
-		mc_dev_devel("Buffer is ION");
-		/* Buffer is ION -
-		 * va is the client's dma_buf fd, which should be converted
-		 * to a struct sg_table * directly.
-		 */
-		if (!mmu_get_dma_buffer(mmu, buf->va)) {
-			mc_dev_err(ret, "mmu_get_dma_buffer failed");
-			ret = -EINVAL;
-			goto end;
-		}
-	}
 	/* Get a page to store page pointers */
 	pages_page = get_zeroed_page(GFP_KERNEL);
 	if (!pages_page) {
@@ -399,29 +336,7 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 			       virt_to_phys(mmu->pte_tables[chunk].addr);
 
 		/* Get pages */
-		if (mmu->dma_buf) {
-			/* Buffer is ION */
-			struct sg_mapping_iter miter;
-			struct page **page_ptr;
-			unsigned int cnt = 0;
-			unsigned int global_cnt = 0;
-
-			page_ptr = pages;
-			sg_miter_start(&miter, mmu->sgt->sgl,
-				       mmu->sgt->nents,
-				       SG_MITER_FROM_SG);
-
-			while (sg_miter_next(&miter)) {
-				if (((global_cnt) >=
-				    (PTE_ENTRIES_MAX * chunk)) &&
-				    cnt < nr_pages) {
-					page_ptr[cnt] = miter.page;
-					cnt++;
-				}
-				global_cnt++;
-			}
-			sg_miter_stop(&miter);
-		} else if (mm) {
+		if (mm) {
 			long gup_ret;
 
 			/* Buffer was allocated in user space */
@@ -619,18 +534,6 @@ void tee_mmu_buffer(struct tee_mmu *mmu, struct mcp_buffer_map *map)
 	map->nr_pages = mmu->nr_pages;
 	map->flags = mmu->flags;
 	map->type = WSM_L1;
-#ifdef CONFIG_LISBON_LEGACY_ION
-	if (mmu->dma_buf) {
-		/* ION */
-		if (!(((struct ion_buffer *)mmu->dma_buf->priv)->flags
-		   & ION_FLAG_CACHED)) {
-			map->type |= WSM_UNCACHED;
-			mc_dev_devel("ION buffer Non cacheable");
-		} else {
-			mc_dev_devel("ION buffer cacheable");
-		}
-	}
-#endif
 	map->mmu = mmu;
 }
 
