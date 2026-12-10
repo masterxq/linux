@@ -16,6 +16,7 @@
  */
 
 #include "ccci_fsm_internal.h"
+#include "lisbon_plat.h"
 
 #if (MD_GENERATION >= 6297)
 #include <mt-plat/mtk_ccci_common.h>
