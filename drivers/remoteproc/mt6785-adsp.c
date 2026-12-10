@@ -4,11 +4,13 @@
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/elf.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -89,6 +91,8 @@ struct mt6785_adsp {
 	const struct reserved_mem *shared;
 	void *itcm_image;
 	void *dtcm_image;
+	/* Shared memory as the native firmware's DRAM, write-combined. */
+	void *dram;
 	struct completion boot_done;
 	struct completion suspend_done;
 	struct rproc *rproc;
@@ -207,6 +211,98 @@ static void mt6785_adsp_disable_clocks(struct mt6785_adsp *dsp)
 	regmap_clear_bits(dsp->infra, MT6785_ADSP_INFRA_WAY, MT6785_ADSP_INFRA_WAY_EN);
 }
 
+/* The TCMs take no byte writes: store whole 32-bit words, padding the tail. */
+static void mt6785_adsp_tcm_write(void __iomem *dst, const u8 *src, size_t filesz, size_t memsz)
+{
+	size_t i;
+
+	for (i = 0; i < memsz; i += sizeof(u32)) {
+		u32 word = 0;
+
+		if (i < filesz)
+			memcpy(&word, src + i, min(filesz - i, sizeof(u32)));
+		__raw_writel(word, dst + i);
+	}
+}
+
+static bool mt6785_adsp_in(u32 da, size_t len, u32 base, size_t size)
+{
+	return da >= base && len <= size && da - base <= size - len;
+}
+
+static void mt6785_adsp_restore(struct mt6785_adsp *dsp)
+{
+	memcpy_toio(dsp->itcm, dsp->itcm_image, MT6785_ADSP_ITCM_BYTES);
+	memcpy_toio(dsp->dtcm, dsp->dtcm_image, MT6785_ADSP_DTCM_BYTES);
+}
+
+/*
+ * ELF32 Xtensa image: every loadable segment lies completely in the ITCM, the
+ * DTCM or the shared memory, addressed in the core's view. The core addresses
+ * the shared memory at its physical address. TCM segments start on a word
+ * boundary.
+ */
+static int mt6785_voip_load_elf(struct mt6785_adsp *dsp, const struct firmware *fw)
+{
+	const struct elf32_hdr *ehdr = (const void *)fw->data;
+	const struct elf32_phdr *phdr;
+	u32 dram_da = dsp->shared->base;
+	size_t dram_size = dsp->shared->size;
+	unsigned int i;
+
+	if (fw->size < sizeof(*ehdr) || ehdr->e_ident[EI_CLASS] != ELFCLASS32 ||
+	    ehdr->e_ident[EI_DATA] != ELFDATA2LSB || ehdr->e_machine != EM_XTENSA ||
+	    ehdr->e_entry != MT6785_ADSP_ITCM_DA || ehdr->e_phentsize != sizeof(*phdr) ||
+	    ehdr->e_phoff > fw->size ||
+	    (fw->size - ehdr->e_phoff) / sizeof(*phdr) < ehdr->e_phnum)
+		return -EINVAL;
+
+	phdr = (const void *)fw->data + ehdr->e_phoff;
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		u32 da = phdr[i].p_paddr, memsz = phdr[i].p_memsz;
+
+		if (phdr[i].p_type != PT_LOAD || !memsz)
+			continue;
+		if (phdr[i].p_filesz > memsz || phdr[i].p_offset > fw->size ||
+		    phdr[i].p_filesz > fw->size - phdr[i].p_offset)
+			return -EINVAL;
+
+		if (mt6785_adsp_in(da, memsz, dram_da, dram_size))
+			continue;
+		if (!IS_ALIGNED(da, sizeof(u32)) ||
+		    (!mt6785_adsp_in(da, ALIGN(memsz, sizeof(u32)), MT6785_ADSP_ITCM_DA,
+				     MT6785_ADSP_ITCM_BYTES) &&
+		     !mt6785_adsp_in(da, ALIGN(memsz, sizeof(u32)), MT6785_ADSP_DTCM_DA,
+				     MT6785_ADSP_DTCM_BYTES)))
+			return -EINVAL;
+	}
+
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		const u8 *src = fw->data + phdr[i].p_offset;
+		u32 da = phdr[i].p_paddr, filesz = phdr[i].p_filesz, memsz = phdr[i].p_memsz;
+
+		if (phdr[i].p_type != PT_LOAD || !memsz)
+			continue;
+
+		if (mt6785_adsp_in(da, memsz, dram_da, dram_size)) {
+			void *dst = dsp->dram + (da - dram_da);
+
+			memcpy(dst, src, filesz);
+			memset(dst + filesz, 0, memsz - filesz);
+		} else if (da >= MT6785_ADSP_ITCM_DA) {
+			mt6785_adsp_tcm_write(dsp->itcm + (da - MT6785_ADSP_ITCM_DA), src, filesz,
+					      memsz);
+		} else {
+			mt6785_adsp_tcm_write(dsp->dtcm + (da - MT6785_ADSP_DTCM_DA), src, filesz,
+					      memsz);
+		}
+	}
+
+	/* The core fetches the shared memory only after the next register write. */
+	wmb();
+	return 0;
+}
+
 static int mt6785_voip_load(struct rproc *rproc)
 {
 	struct mt6785_adsp *dsp = rproc->priv;
@@ -219,16 +315,23 @@ static int mt6785_voip_load(struct rproc *rproc)
 	if (ret)
 		return ret;
 
-	if (!fw->size || fw->size > MT6785_ADSP_ITCM_BYTES || !IS_ALIGNED(fw->size, 4)) {
+	if (fw->size >= SELFMAG && !memcmp(fw->data, ELFMAG, SELFMAG)) {
+		ret = mt6785_voip_load_elf(dsp, fw);
+	} else if (!fw->size || fw->size > MT6785_ADSP_ITCM_BYTES || !IS_ALIGNED(fw->size, 4)) {
+		/* A plain image is the ITCM content from its start. */
 		ret = -EINVAL;
+	} else {
+		__iowrite32_copy(dsp->itcm, fw->data, fw->size / sizeof(u32));
+	}
+	if (ret) {
+		dev_err(&rproc->dev, "Invalid voice firmware image\n");
 		goto release;
 	}
 
-	/* The TCMs take no byte writes: copy whole 32-bit words. */
+	/* The TCMs take no byte writes: clear whole 32-bit words. */
 	for (i = 0; i < sizeof(*mailbox) / sizeof(u32); i++)
 		writel(0, (u32 __iomem *)mailbox + i);
 	writel(clk_get_rate(dsp->mux_clk) / MSEC_PER_SEC, &mailbox->tick);
-	__iowrite32_copy(dsp->itcm, fw->data, fw->size / sizeof(u32));
 release:
 	release_firmware(fw);
 	return ret;
@@ -372,10 +475,8 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 
 halt:
 	mt6785_adsp_halt(dsp);
-	if (native_voip) {
-		memcpy_toio(dsp->itcm, dsp->itcm_image, MT6785_ADSP_ITCM_BYTES);
-		memcpy_toio(dsp->dtcm, dsp->dtcm_image, MT6785_ADSP_DTCM_BYTES);
-	}
+	if (native_voip)
+		mt6785_adsp_restore(dsp);
 disable_clocks:
 	mt6785_adsp_disable_clocks(dsp);
 	return ret;
@@ -389,10 +490,8 @@ static int mt6785_adsp_stop(struct rproc *rproc)
 	struct mt6785_adsp *dsp = rproc->priv;
 
 	mt6785_adsp_halt(dsp);
-	if (native_voip) {
-		memcpy_toio(dsp->itcm, dsp->itcm_image, MT6785_ADSP_ITCM_BYTES);
-		memcpy_toio(dsp->dtcm, dsp->dtcm_image, MT6785_ADSP_DTCM_BYTES);
-	}
+	if (native_voip)
+		mt6785_adsp_restore(dsp);
 	mt6785_adsp_disable_clocks(dsp);
 	WRITE_ONCE(dsp->running, false);
 	return 0;
@@ -559,6 +658,21 @@ static int mt6785_voice_stats_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(mt6785_voice_stats);
 
+/* The shared memory as the core left it; the core writes back its cache lines itself. */
+static ssize_t mt6785_adsp_memory_read(struct file *file, char __user *buf, size_t count,
+				       loff_t *ppos)
+{
+	struct mt6785_adsp *dsp = file->private_data;
+
+	return simple_read_from_buffer(buf, count, ppos, dsp->dram, dsp->shared->size);
+}
+
+static const struct file_operations mt6785_adsp_memory_fops = {
+	.open = simple_open,
+	.read = mt6785_adsp_memory_read,
+	.llseek = default_llseek,
+};
+
 static int mt6785_adsp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -612,6 +726,16 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 	if (IS_ERR(dsp->dtcm))
 		return PTR_ERR(dsp->dtcm);
 
+	/*
+	 * The bootloader's firmware DRAM takes no writes from the host; the
+	 * native firmware is loaded into the shared memory instead.
+	 */
+	if (native_voip) {
+		dsp->dram = devm_memremap(dev, shared->base, shared->size, MEMREMAP_WC);
+		if (IS_ERR(dsp->dram))
+			return PTR_ERR(dsp->dram);
+	}
+
 	dsp->infra = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,infracfg");
 	if (IS_ERR(dsp->infra))
 		return PTR_ERR(dsp->infra);
@@ -664,8 +788,11 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (native_voip)
+	if (native_voip) {
 		debugfs_create_file("voice", 0400, rproc->dbg_dir, dsp, &mt6785_voice_stats_fops);
+		debugfs_create_file_size("memory", 0400, rproc->dbg_dir, dsp,
+					 &mt6785_adsp_memory_fops, shared->size);
+	}
 
 	platform_set_drvdata(pdev, dsp);
 	return 0;
