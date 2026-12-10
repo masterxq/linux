@@ -36,6 +36,8 @@ struct mt6785_adsp_ipi {
 	u8 payload[MT6785_ADSP_IPI_BYTES - 16];
 };
 
+static_assert(sizeof(struct mt6785_adsp_ipi) == MT6785_ADSP_IPI_BYTES);
+
 struct mt6785_adsp {
 	void __iomem *cfg;
 	void __iomem *itcm;
@@ -161,8 +163,8 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 		void *image;
 
 		image = devm_kmalloc(rproc->dev.parent,
-				    MT6785_ADSP_ITCM_BYTES + MT6785_ADSP_DTCM_BYTES,
-				    GFP_KERNEL);
+				     MT6785_ADSP_ITCM_BYTES + MT6785_ADSP_DTCM_BYTES,
+				     GFP_KERNEL);
 		if (!image) {
 			ret = -ENOMEM;
 			goto disable_clocks;
@@ -243,7 +245,7 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 	struct mt6785_adsp *dsp;
 	struct rproc *rproc;
 	struct resource *res;
-	u32 loaded;
+	u32 loaded, sysram, size;
 	int ret;
 
 	node = of_parse_phandle(dev->of_node, "mediatek,boot-info", 0);
@@ -251,6 +253,11 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 	of_node_put(node);
 	if (ret || loaded != 1)
 		return dev_err_probe(dev, -ENODEV, "HiFi3 firmware was not loaded\n");
+
+	if (of_property_read_u32(dev->of_node, "sysram", &sysram) ||
+	    of_property_read_u32(dev->of_node, "sysram_size", &size) ||
+	    !sysram || !size)
+		return dev_err_probe(dev, -ENODEV, "Missing HiFi3 firmware memory handoff\n");
 
 	node = of_parse_phandle(dev->of_node, "memory-region", 0);
 	shared = of_reserved_mem_lookup(node);
@@ -289,7 +296,8 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 
 	dsp->infra_clk = devm_clk_get(dev, "infra");
 	if (IS_ERR(dsp->infra_clk))
-		return dev_err_probe(dev, PTR_ERR(dsp->infra_clk), "Missing infrastructure clock\n");
+		return dev_err_probe(dev, PTR_ERR(dsp->infra_clk),
+				     "Missing infrastructure clock\n");
 
 	dsp->mux_clk = devm_clk_get(dev, "mux");
 	if (IS_ERR(dsp->mux_clk))

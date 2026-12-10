@@ -71,7 +71,11 @@ config MT6785_ADSP
 	depends on OF && COMMON_CLK
 	select MFD_SYSCON
 	help
-	  Attach to the bootloader-loaded HiFi3 audio DSP on the MT6785.
+	  Support the HiFi3 audio DSP on the MediaTek MT6785. The bootloader
+	  loads its firmware before Linux starts. The remoteproc driver manages
+	  the core clock, starts the firmware and waits for its ready message.
+
+	  To compile this driver as a module, choose M here.
 
 config MTK_SCP
 	tristate "Mediatek SCP support"
