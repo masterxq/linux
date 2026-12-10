@@ -51,6 +51,7 @@
 #include "modem_reg_base.h"
 #include "ccci_fsm.h"
 #include "ccci_port.h"
+#include "lisbon_plat.h"
 
 #include <linux/ip.h>
 #include <linux/tcp.h>
@@ -4411,7 +4412,7 @@ int dpmaif_stop(unsigned char hif_id)
 	/* rx rx clear */
 	dpmaif_stop_rx_sw(hif_id);
 	/* stop debug mechnism */
-	del_timer(&dpmaif_ctrl->traffic_monitor);
+	timer_delete(&dpmaif_ctrl->traffic_monitor);
 
 	#ifdef MT6297
 	/* todo: CG set */
