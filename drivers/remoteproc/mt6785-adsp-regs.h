@@ -55,6 +55,10 @@
 #define MT6785_ADSP_ITCM_BYTES		0x9000
 #define MT6785_ADSP_DTCM_BYTES		0x8000
 
+/* Core addresses of the TCMs; the core leaves reset at the start of the ITCM. */
+#define MT6785_ADSP_ITCM_DA		0x4ffe0000
+#define MT6785_ADSP_DTCM_DA		0x4ffb0000
+
 /* Shared DTCM window used by the voice processing firmware. */
 #define MT6785_VOICE_MBOX_OFFSET	0x6000
 #define MT6785_VOICE_MBOX_VERSION	0x33504956
