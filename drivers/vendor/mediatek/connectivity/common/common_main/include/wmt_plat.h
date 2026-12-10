@@ -21,7 +21,6 @@
 #define _WMT_PLAT_H_
 #include "osal_typedef.h"
 #include "stp_exp.h"
-#include <mtk_wcn_cmb_stub.h>
 #include "mtk_wcn_cmb_hw.h"
 
 /* #include "mtk_wcn_consys_hw.h" */
@@ -348,7 +347,6 @@ typedef struct consys_state {
 
 
 typedef VOID(*irq_cb) (VOID);
-typedef INT32(*device_audio_if_cb) (enum CMB_STUB_AIF_X aif, MTK_WCN_BOOL share);
 typedef VOID(*func_ctrl_cb) (UINT32 on, UINT32 type);
 typedef long (*thermal_query_ctrl_cb) (VOID);
 typedef INT32(*trigger_assert_cb) (UINT32 type, UINT32 reason);
@@ -394,12 +392,9 @@ INT32 wmt_plat_eirq_ctrl(ENUM_PIN_ID id, ENUM_PIN_STATE state);
 INT32 wmt_plat_wake_lock_ctrl(ENUM_WL_OP opId);
 INT32 wmt_plat_sdio_ctrl(UINT32 sdioPortNum, ENUM_FUNC_STATE on);
 
-INT32 wmt_plat_audio_ctrl(enum CMB_STUB_AIF_X state, enum CMB_STUB_AIF_CTRL ctrl);
 VOID wmt_lib_plat_irq_cb_reg(irq_cb bgf_irq_cb);
-VOID wmt_lib_plat_aif_cb_reg(device_audio_if_cb aif_ctrl_cb);
 
 VOID wmt_plat_irq_cb_reg(irq_cb bgf_irq_cb);
-VOID wmt_plat_aif_cb_reg(device_audio_if_cb aif_ctrl_cb);
 VOID wmt_plat_func_ctrl_cb_reg(func_ctrl_cb subsys_func_ctrl);
 VOID wmt_plat_thermal_ctrl_cb_reg(thermal_query_ctrl_cb thermal_query_ctrl);
 VOID wmt_plat_trigger_assert_cb_reg(trigger_assert_cb trigger_assert);
