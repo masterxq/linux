@@ -21,6 +21,7 @@
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
 #include <linux/icmpv6.h>
+#include <linux/sched/clock.h>
 #include <net/ip.h>
 #include <net/ipv6.h>
 #include <net/ndisc.h>
@@ -67,7 +68,7 @@ static spinlock_t file_lock;
 #if MD_GENERATION > (6295)
 int send_new_time_to_new_md(int md_id, int tz)
 {
-	struct timeval tv;
+	struct __kernel_old_timeval tv;
 	unsigned int timeinfo[4];
 	char ccci_time[45];
 	int ret;
@@ -75,7 +76,7 @@ int send_new_time_to_new_md(int md_id, int tz)
 	char *name = "ccci_0_202";
 	int has_write;
 
-	do_gettimeofday(&tv);
+	tv = ns_to_kernel_old_timeval(ktime_get_real_ns());
 	timeinfo[0] = tv.tv_sec;
 	timeinfo[1] = sizeof(tv.tv_sec) > 4 ? tv.tv_sec >> 32 : 0;
 	timeinfo[2] = tz;

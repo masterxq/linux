@@ -27,6 +27,7 @@
 #include "ccci_fsm.h"
 #include "ccci_hif.h"
 #include "modem_reg_base.h"
+#include "lisbon_plat.h"
 /* lisbon: no secure (SMC) register access, modem_secure_base.h not used */
 
 /*

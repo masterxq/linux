@@ -29,6 +29,7 @@
 #include "modem_sys.h"
 #include "ccci_hif.h"
 #include "ccci_modem.h"
+#include "lisbon_plat.h"
 
 #include <mt-plat/mtk_ccci_common.h>
 #if defined(ENABLE_32K_CLK_LESS)
@@ -2089,7 +2090,7 @@ int ccci_md_prepare_runtime_data(unsigned char md_id, unsigned char *data,
 	struct md_query_ap_feature md_feature_ap;
 	struct ccci_runtime_boot_info boot_info;
 	unsigned int random_seed = 0;
-	struct timeval t;
+	struct __kernel_old_timeval t;
 	unsigned int c2k_flags = 0;
 
 	CCCI_BOOTUP_LOG(md->index, TAG,
@@ -2357,7 +2358,7 @@ int ccci_md_prepare_runtime_data(unsigned char md_id, unsigned char *data,
 			case MISC_INFO_CLIB_TIME:
 				rt_feature.data_len =
 				sizeof(struct ccci_misc_info_element);
-				do_gettimeofday(&t);
+				t = ns_to_kernel_old_timeval(ktime_get_real_ns());
 
 				/*set seconds information */
 				rt_f_element.feature[0] =

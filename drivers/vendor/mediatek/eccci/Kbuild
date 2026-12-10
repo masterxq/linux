@@ -18,7 +18,6 @@ V := drivers/misc/mediatek
 U := $(V)/ccci_util
 E := $(V)/eccci
 
-ccflags-y += -include $(src)/lisbon/lisbon_compat.h
 ccflags-y += -I$(src)/$(V)/include
 ccflags-y += -I$(src)/$(U)
 ccflags-y += -I$(src)/$(E)

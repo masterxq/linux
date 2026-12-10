@@ -104,6 +104,7 @@ int lisbon_md_gpio_value(unsigned int pin);
 
 /* AUXADC value the modem asks for over RPC (vendor ccci_auxadc.c) */
 int lisbon_md_adc_probe(void);
+void ccci_set_adc_info(int num, int val);
 
 /* diagnostics (lisbon_diag in lisbon_plat.c, debugfs lisbon-modem/) */
 void lisbon_diag_event(const char *fmt, ...) __printf(1, 2);

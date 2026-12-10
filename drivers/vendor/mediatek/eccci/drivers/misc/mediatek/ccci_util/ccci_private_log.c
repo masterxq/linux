@@ -434,7 +434,7 @@ int ccci_dump_write(int md_id, int buf_type,
 	int buf_id;
 	int can_be_write;
 	int actual_write;
-	struct timeval savetv = {0};
+	struct __kernel_old_timeval savetv = {0};
 	struct rtc_time now_time;
 	struct ccci_dump_buffer *ptr = NULL;
 
@@ -480,9 +480,9 @@ int ccci_dump_write(int md_id, int buf_type,
 		rem_nsec = do_div(ts_nsec, 1000000000);
 
 		if (flag & CCCI_DUMP_ANDROID_TIME_FLAG) {
-			do_gettimeofday(&savetv);
+			savetv = ns_to_kernel_old_timeval(ktime_get_real_ns());
 			savetv.tv_sec -= sys_tz.tz_minuteswest * 60;
-			rtc_time_to_tm(savetv.tv_sec, &now_time);
+			rtc_time64_to_tm(savetv.tv_sec, &now_time);
 
 			write_len = scnprintf(temp_log, CCCI_LOG_MAX_WRITE,
 					     "[%04d-%02d-%02d %02d:%02d:%02d.%03d]",
@@ -1110,8 +1110,8 @@ int ccci_event_log(const char *fmt, ...)
 	unsigned int wr_pose;
 	int can_be_write;
 	struct rtc_time tm;
-	struct timeval tv = { 0 };
-	struct timeval tv_android = { 0 };
+	struct __kernel_old_timeval tv = { 0 };
+	struct __kernel_old_timeval tv_android = { 0 };
 	struct rtc_time tm_android;
 
 	if (ccci_event_buffer.buffer == NULL)
@@ -1130,11 +1130,11 @@ int ccci_event_log(const char *fmt, ...)
 	preempt_enable();
 
 	/* prepare andorid time info */
-	do_gettimeofday(&tv);
+	tv = ns_to_kernel_old_timeval(ktime_get_real_ns());
 	tv_android = tv;
-	rtc_time_to_tm(tv.tv_sec, &tm);
+	rtc_time64_to_tm(tv.tv_sec, &tm);
 	tv_android.tv_sec -= sys_tz.tz_minuteswest * 60;
-	rtc_time_to_tm(tv_android.tv_sec, &tm_android);
+	rtc_time64_to_tm(tv_android.tv_sec, &tm_android);
 
 	write_len = scnprintf(temp_log, CCCI_LOG_MAX_WRITE,
 			"%d%02d%02d-%02d:%02d:%02d.%03d [%5lu.%06lu]%c(%x)[%d:%s]",

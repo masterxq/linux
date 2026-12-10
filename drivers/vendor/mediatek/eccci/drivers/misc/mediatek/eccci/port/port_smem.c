@@ -18,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/poll.h>
 #include <linux/kmemleak.h>
+#include <linux/sched/clock.h>
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif

@@ -21,6 +21,7 @@
 #include "ccci_config.h"
 #include "ccci_core.h"
 #include "ccci_debug.h"
+#include "lisbon_plat.h"
 
 MODULE_IMPORT_NS("IIO_CONSUMER");
 
