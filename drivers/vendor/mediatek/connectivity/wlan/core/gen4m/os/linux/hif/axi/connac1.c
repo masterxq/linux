@@ -37,8 +37,6 @@
 #include "gl_emi.h"
 #include "gl_os.h"
 #include "gl_rst.h"
-#include "cpu_ctrl.h"
-#include "topo_ctrl.h"
 
 #include "connac1_glue.h"
 
@@ -281,17 +279,6 @@ int wifi_reset_start(void)
 }
 
 int wifi_reset_end(enum ENUM_RESET_STATUS status)
-{
-	return 0;
-}
-
-/* MTK CPU frequency boost (kalBoostCpu): not available, gen4m runs with the normal governor */
-int topo_ctrl_get_nr_clusters(void)
-{
-	return 0;
-}
-
-int update_userlimit_cpu_freq(int kicker, int num_cluster, struct cpu_ctrl_data *freq_limit)
 {
 	return 0;
 }
