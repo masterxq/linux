@@ -965,6 +965,16 @@ static const char * const imx519_supply_name[] = {
 #define IMX519_XCLR_MIN_DELAY_US	8000
 #define IMX519_XCLR_DELAY_RANGE_US	1000
 
+/*
+ * XCLR is held low for this time with the supplies up and INCK running
+ * before it is released, at power up and for a reset of a powered sensor.
+ * With the C-PHY output, a sensor released from reset without INCK running,
+ * or programmed again after software standby or after it has been powered
+ * for a while, may report streaming while no data reaches the receiver.
+ */
+#define IMX519_XCLR_HOLD_US		1000
+#define IMX519_XCLR_HOLD_RANGE_US	100
+
 struct imx519 {
 	struct v4l2_subdev sd;
 	struct media_pad pad[NUM_PADS];
@@ -1439,6 +1449,16 @@ static int imx519_get_selection(struct v4l2_subdev *sd,
 	return -EINVAL;
 }
 
+/* Hold XCLR low with INCK running, release it and wait for the sensor */
+static void imx519_release_reset(struct imx519 *imx519)
+{
+	usleep_range(IMX519_XCLR_HOLD_US,
+		     IMX519_XCLR_HOLD_US + IMX519_XCLR_HOLD_RANGE_US);
+	gpiod_set_value_cansleep(imx519->reset_gpio, 0);
+	usleep_range(IMX519_XCLR_MIN_DELAY_US,
+		     IMX519_XCLR_MIN_DELAY_US + IMX519_XCLR_DELAY_RANGE_US);
+}
+
 /* Start streaming */
 static int imx519_start_streaming(struct imx519 *imx519)
 {
@@ -1519,6 +1539,17 @@ static int imx519_set_stream(struct v4l2_subdev *sd, int enable)
 		}
 
 		/*
+		 * A sensor that was powered already (ret == 1) left reset some
+		 * time ago and may have streamed before: start it from reset.
+		 */
+		if (ret == 1 && imx519->reset_gpio) {
+			dev_dbg(&client->dev, "resetting the powered sensor\n");
+			gpiod_set_value_cansleep(imx519->reset_gpio, 1);
+			imx519_release_reset(imx519);
+			imx519->common_regs_written = false;
+		}
+
+		/*
 		 * Apply default & customized values
 		 * and then start streaming.
 		 */
@@ -1571,9 +1602,8 @@ static int imx519_power_on(struct device *dev)
 		goto reg_off;
 	}
 
-	gpiod_set_value_cansleep(imx519->reset_gpio, 0);
-	usleep_range(IMX519_XCLR_MIN_DELAY_US,
-		     IMX519_XCLR_MIN_DELAY_US + IMX519_XCLR_DELAY_RANGE_US);
+	/* XCLR is still low from power off or probe */
+	imx519_release_reset(imx519);
 
 	return 0;
 
@@ -1928,7 +1958,7 @@ static int imx519_probe(struct i2c_client *client)
 
 	/* Request optional enable pin */
 	imx519->reset_gpio = devm_gpiod_get_optional(dev, "reset",
-						     GPIOD_OUT_LOW);
+						     GPIOD_OUT_HIGH);
 
 	/*
 	 * The sensor must be powered for imx519_identify_module()
