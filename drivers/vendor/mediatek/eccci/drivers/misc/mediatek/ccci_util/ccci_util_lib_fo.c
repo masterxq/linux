@@ -29,7 +29,7 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/memblock.h>
-#include <asm/memblock.h>
+#include <linux/memblock.h>
 
 #ifdef CONFIG_OF
 #include <linux/of.h>
@@ -41,10 +41,8 @@
 
 #include <asm/setup.h>
 #include <linux/atomic.h>
-#include <mt-plat/mtk_boot_common.h>
 #include <mt-plat/mtk_ccci_common.h>
 
-#include <mt-plat/mtk_meminfo.h>
 #include "ccci_util_log.h"
 #include "ccci_util_lib_main.h"
 

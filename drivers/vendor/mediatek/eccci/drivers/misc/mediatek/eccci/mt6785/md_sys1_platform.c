@@ -19,7 +19,6 @@
 #include <linux/of_address.h>
 #include <linux/delay.h>
 #include "ccci_config.h"
-#include <mach/mtk_pbm.h>
 
 #include "ccci_core.h"
 #include "ccci_platform.h"
@@ -328,11 +327,6 @@ void ccci_power_off(void)
 	md1_pmic_setting_on();
 }
 
-void __attribute__((weak)) kicker_pbm_by_md(enum pbm_kicker kicker,
-	bool status)
-{
-}
-
 int md_cd_soft_power_off(struct ccci_modem *md, unsigned int mode)
 {
 	/* FEATURE_CLK_BUF: clk_buf_set_by_flightmode(true) */
@@ -420,7 +414,6 @@ int md_cd_power_on(struct ccci_modem *md)
 		ret = lisbon_md_mtcmos_on();
 		CCCI_BOOTUP_LOG(md->index, TAG,
 			"enable md sys clk done,ret = %d\n", ret);
-		kicker_pbm_by_md(KR_MD1, true);
 		break;
 	}
 	lisbon_diag_event("md power on: srcclkena 0x%x mtcmos %d",
@@ -471,8 +464,6 @@ int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
 		CCCI_BOOTUP_LOG(md->index, TAG, "Call md1_pmic_setting_off\n");
 		/* FEATURE_CLK_BUF */
 		lisbon_clkbuf_set_flightmode(true);
-		/* 5. DLPT */
-		kicker_pbm_by_md(KR_MD1, false);
 		break;
 	}
 	lisbon_diag_event("md power off: mtcmos %d", ret);

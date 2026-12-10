@@ -16,7 +16,6 @@
  */
 
 #include "ccci_fsm_internal.h"
-#include <memory/mediatek/emi.h>
 
 #if (MD_GENERATION >= 6297)
 #include <mt-plat/mtk_ccci_common.h>

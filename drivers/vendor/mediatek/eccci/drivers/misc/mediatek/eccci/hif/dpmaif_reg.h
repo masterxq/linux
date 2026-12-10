@@ -14,7 +14,7 @@
 #ifndef __DPMAIF_REG_H__
 #define __DPMAIF_REG_H__
 
-#include <mt-plat/sync_write.h>
+#include <linux/io.h>
 #include "ccci_config.h"
 
 /* #define DPMAIF_NOT_ACCESS_HW  */
@@ -657,9 +657,12 @@ extern struct hif_dpmaif_ctrl *dpmaif_ctrl;
 #define DPMA_WRITE_PD_DL(a, v)
 #define DPMA_WRITE_AO_DL(a, v)
 #else
-#define dpmaif_write32(b, a, v)	mt_reg_sync_writel(v, (b)+(a))
-#define dpmaif_write16(b, a, v)	mt_reg_sync_writew(v, (b)+(a))
-#define dpmaif_write8(b, a, v)		mt_reg_sync_writeb(v, (b)+(a))
+#define dpmaif_write32(b, a, v) \
+	do { writel((v), (void __iomem *)((b) + (a))); mb(); } while (0)
+#define dpmaif_write16(b, a, v) \
+	do { writew((v), (void __iomem *)((b) + (a))); mb(); } while (0)
+#define dpmaif_write8(b, a, v) \
+	do { writeb((v), (void __iomem *)((b) + (a))); mb(); } while (0)
 
 #define dpmaif_read32(b, a)		ioread32((void __iomem *)((b)+(a)))
 #define dpmaif_read16(b, a)		ioread16((void __iomem *)((b)+(a)))

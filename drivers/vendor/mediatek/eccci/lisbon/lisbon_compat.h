@@ -55,9 +55,6 @@ static inline void lisbon_rtc_time_to_tm(unsigned long time, struct rtc_time *tm
 #include <linux/ctype.h>
 #include "lisbon_plat.h"
 
-#include <mach/mtk_pbm.h>
-/* base/power/mdpm_v1 (no-op on MT6785), lisbon/ccci_stubs.c */
-void init_md_section_level(enum pbm_kicker kicker);
 
 /* eccci/ccci_auxadc.c (lisbon variant) */
 void ccci_set_adc_info(int num, int val);
