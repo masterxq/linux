@@ -37,13 +37,13 @@ Each branch has three layers:
 | Connectivity | Driver for the CONNAC1 connectivity subsystem (power, firmware download, WLAN/BT/GNSS functions) and a Bluetooth HCI driver on top of it. |
 | Modem | Device tree and bindings for the CCCI modem interface; n_gsm fix for the AT multiplexer. |
 | Sensors | MT6785 SCP remote processor and a sensor hub driver for the accelerometer, magnetometer and light/proximity sensor. |
+| Vendor drivers | `drivers/vendor`: the MediaTek gen4m WLAN driver, the ECCCI modem driver and the Trustonic MobiCore TEE driver from the vendor sources, ported to this kernel and built as modules. They keep their vendor structure and are not meant for upstream. |
 | Other | Fingerprint sensor lines for the Trustonic TEE, keys and vibration motor, watchdog with a sleep timer, RTC reboot modes, microSD slot, UFS lane count, `CMDLINE_EXTEND` on arm64. |
 
 ## Not in this tree
 
 Some functions need parts that are not published here:
 
-- WLAN and the modem use vendor drivers (gen4m, ECCCI) built as external modules.
 - Firmware for WLAN/BT, the modem, the sensor hub and the camera tuning come from
   the vendor partitions of the phone.
 - The fingerprint sensor and GNSS need proprietary userspace components.
