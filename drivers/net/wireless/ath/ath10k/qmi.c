@@ -87,11 +87,21 @@ static int ath10k_qmi_unmap_msa_permission(struct ath10k_qmi *qmi,
 
 static int ath10k_qmi_setup_msa_permissions(struct ath10k_qmi *qmi)
 {
-	int ret;
+	int ret = 0;
 	int i;
 
 	if (qmi->msa_fixed_perm)
 		return 0;
+
+	mutex_lock(&qmi->msa_lock);
+
+	/*
+	 * The regions stay assigned across modem restarts: the WLAN hardware
+	 * may still access them after the firmware went away. They are only
+	 * given back to HLOS to dump them after a firmware crash.
+	 */
+	if (qmi->msa_assigned)
+		goto out;
 
 	for (i = 0; i < qmi->nr_mem_region; i++) {
 		ret = ath10k_qmi_map_msa_permission(qmi, &qmi->mem_region[i]);
@@ -99,23 +109,52 @@ static int ath10k_qmi_setup_msa_permissions(struct ath10k_qmi *qmi)
 			goto err_unmap;
 	}
 
-	return 0;
+	qmi->msa_assigned = true;
+	goto out;
 
 err_unmap:
 	for (i--; i >= 0; i--)
 		ath10k_qmi_unmap_msa_permission(qmi, &qmi->mem_region[i]);
+out:
+	mutex_unlock(&qmi->msa_lock);
 	return ret;
 }
 
-static void ath10k_qmi_remove_msa_permission(struct ath10k_qmi *qmi)
+/**
+ * ath10k_qmi_release_msa() - give the MSA regions back to HLOS
+ * @ar: ath10k instance
+ *
+ * Only for reading the MSA after a firmware crash, once the modem is shut
+ * down: taking the regions away while the WLAN firmware or the copy engines
+ * still access them is a fatal access violation that resets the SoC.
+ *
+ * Return: 0 if HLOS may access the MSA, a negative error code otherwise.
+ */
+int ath10k_qmi_release_msa(struct ath10k *ar)
 {
+	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+	struct ath10k_qmi *qmi = ar_snoc->qmi;
+	int ret = 0;
 	int i;
 
 	if (qmi->msa_fixed_perm)
-		return;
+		return 0;
 
-	for (i = 0; i < qmi->nr_mem_region; i++)
-		ath10k_qmi_unmap_msa_permission(qmi, &qmi->mem_region[i]);
+	mutex_lock(&qmi->msa_lock);
+
+	if (!qmi->msa_assigned)
+		goto out;
+
+	for (i = 0; i < qmi->nr_mem_region; i++) {
+		ret = ath10k_qmi_unmap_msa_permission(qmi, &qmi->mem_region[i]);
+		if (ret)
+			goto out;
+	}
+
+	qmi->msa_assigned = false;
+out:
+	mutex_unlock(&qmi->msa_lock);
+	return ret;
 }
 
 static int ath10k_qmi_msa_mem_info_send_sync_msg(struct ath10k_qmi *qmi)
@@ -845,18 +884,15 @@ static void ath10k_qmi_event_server_arrive(struct ath10k_qmi *qmi)
 	if (ret)
 		return;
 
+	/*
+	 * Once the firmware knows the MSA it may access it, so the regions
+	 * are not taken back on failure here but when the modem shuts down.
+	 */
 	ret = ath10k_qmi_msa_ready_send_sync_msg(qmi);
 	if (ret)
-		goto err_setup_msa;
+		return;
 
-	ret = ath10k_qmi_cap_send_sync_msg(qmi);
-	if (ret)
-		goto err_setup_msa;
-
-	return;
-
-err_setup_msa:
-	ath10k_qmi_remove_msa_permission(qmi);
+	ath10k_qmi_cap_send_sync_msg(qmi);
 }
 
 static int ath10k_qmi_fetch_board_file(struct ath10k_qmi *qmi)
@@ -903,14 +939,12 @@ ath10k_qmi_driver_event_post(struct ath10k_qmi *qmi,
 static void ath10k_qmi_event_server_exit(struct ath10k_qmi *qmi)
 {
 	struct ath10k *ar = qmi->ar;
-	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
 
-	ath10k_qmi_remove_msa_permission(qmi);
+	/*
+	 * The service goes away before the modem is halted, the MSA is still
+	 * in use at this point. A crash dump is taken on modem shutdown.
+	 */
 	ath10k_core_free_board_files(ar);
-	if (!test_bit(ATH10K_SNOC_FLAG_UNREGISTERING, &ar_snoc->flags) &&
-	    !test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags))
-		ath10k_snoc_fw_crashed_dump(ar);
-
 	ath10k_snoc_fw_indication(ar, ATH10K_QMI_EVENT_FW_DOWN_IND);
 	ath10k_dbg(ar, ATH10K_DBG_QMI, "wifi fw qmi service disconnected\n");
 }
@@ -1110,6 +1144,7 @@ int ath10k_qmi_init(struct ath10k *ar, u32 msa_size)
 
 	INIT_LIST_HEAD(&qmi->event_list);
 	spin_lock_init(&qmi->event_lock);
+	mutex_init(&qmi->msa_lock);
 	INIT_WORK(&qmi->event_work, ath10k_qmi_driver_event_work);
 
 	ret = qmi_add_lookup(&qmi->qmi_hdl, QMI_SERVICE_ID_WLFW,

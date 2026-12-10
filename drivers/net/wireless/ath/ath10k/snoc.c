@@ -1456,6 +1456,9 @@ static void ath10k_msa_dump_memory(struct ath10k *ar,
 	if (!crash_data || !crash_data->ramdump_buf)
 		return;
 
+	if (ath10k_qmi_release_msa(ar))
+		return;
+
 	mem_layout = ath10k_coredump_get_mem_layout(ar);
 	if (!mem_layout)
 		return;
@@ -1488,7 +1491,7 @@ static void ath10k_msa_dump_memory(struct ath10k *ar,
 	}
 }
 
-void ath10k_snoc_fw_crashed_dump(struct ath10k *ar)
+static void ath10k_snoc_fw_crashed_dump(struct ath10k *ar)
 {
 	struct ath10k_fw_crash_data *crash_data;
 	char guid[UUID_STRING_LEN + 1];
@@ -1540,6 +1543,9 @@ static int ath10k_snoc_modem_notify(struct notifier_block *nb, unsigned long act
 
 	case QCOM_SSR_AFTER_SHUTDOWN:
 		ath10k_dbg(ar, ATH10K_DBG_SNOC, "received modem offline event\n");
+		if (!test_bit(ATH10K_SNOC_FLAG_UNREGISTERING, &ar_snoc->flags) &&
+		    !test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags))
+			ath10k_snoc_fw_crashed_dump(ar);
 		break;
 
 	default:
