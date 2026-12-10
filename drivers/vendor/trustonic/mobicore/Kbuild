@@ -1,4 +1,4 @@
-obj-m := lisbon_mobicore.o
+obj-$(CONFIG_VENDOR_TRUSTONIC_MOBICORE) += lisbon_mobicore.o
 lisbon_mobicore-y := admin.o client.o clientlib.o clock.o fastcall.o iwp.o logging.o main.o mcp.o mmu.o nq.o protocol.o session.o teeclientapi.o user.o xen_be.o xen_fe.o
 ccflags-y += -DNDEBUG -Wno-declaration-after-statement
 ccflags-y += -I$(src)

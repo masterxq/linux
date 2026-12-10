@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Vendor drivers"
+
+comment "Vendor driver code carried in this tree, not intended for upstream"
+
+config VENDOR_MTK_GEN4M
+	tristate "MediaTek gen4m WLAN driver for the MT6785"
+	depends on MTK_CONNAC1_CONSYS && CFG80211 && m
+	help
+	  The gen4m WLAN driver of the MediaTek connectivity package
+	  (MTK_kernel_modules), set up for the MT6785 (CONNAC1, AXI host
+	  interface). It runs on the CONNAC1 connectivity subsystem driver,
+	  which powers the subsystem and loads the firmware.
+
+	  The module is called wlan_drv_gen4m_6785.
+
+config VENDOR_MTK_ECCCI
+	tristate "MediaTek ECCCI modem driver for the MT6785"
+	depends on ARCH_MEDIATEK && WWAN && m
+	help
+	  The ECCCI modem driver of the MediaTek 4.14 vendor kernel, reduced
+	  to the parts the MT6785 modem needs: modem start, CCIF and DPMAIF
+	  host interfaces, character ports (AT, file system, RPC) and the
+	  network devices. The AT channel is also offered as a WWAN port.
+
+	  The module is called eccci.
+
+config VENDOR_TRUSTONIC_MOBICORE
+	tristate "Trustonic MobiCore TEE driver"
+	depends on ARM64 && m
+	help
+	  The Trustonic MobiCore (Kinibi) driver of the MediaTek 4.14 vendor
+	  kernel. It connects userspace clients to trusted applications in
+	  the secure world, for example the fingerprint sensor service.
+
+	  The module is called lisbon_mobicore.
+
+endmenu
