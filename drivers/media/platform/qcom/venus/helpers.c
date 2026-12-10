@@ -19,6 +19,46 @@
 #include "hfi_platform.h"
 #include "hfi_parser.h"
 
+#define VENUS_EOS_BUF_ATTRS	(DMA_ATTR_WRITE_COMBINE | DMA_ATTR_NO_KERNEL_MAPPING)
+
+/*
+ * An input buffer flagged as end of stream carries no data, but the
+ * firmware may still access the device address it was given. Back it
+ * with a small mapped buffer instead of an address that is not mapped
+ * in the IOMMU.
+ */
+int venus_helper_get_eos_buf(struct venus_inst *inst, u32 *device_addr)
+{
+	struct device *dev = inst->core->dev;
+
+	if (!inst->eos_buf_va) {
+		inst->eos_buf_va = dma_alloc_attrs(dev, VENUS_EOS_BUF_SIZE,
+						   &inst->eos_buf_da,
+						   GFP_KERNEL,
+						   VENUS_EOS_BUF_ATTRS);
+		if (!inst->eos_buf_va)
+			return -ENOMEM;
+
+		dev_dbg(dev, "end-of-stream buffer at %pad\n", &inst->eos_buf_da);
+	}
+
+	*device_addr = inst->eos_buf_da;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(venus_helper_get_eos_buf);
+
+void venus_helper_free_eos_buf(struct venus_inst *inst)
+{
+	if (!inst->eos_buf_va)
+		return;
+
+	dma_free_attrs(inst->core->dev, VENUS_EOS_BUF_SIZE, inst->eos_buf_va,
+		       inst->eos_buf_da, VENUS_EOS_BUF_ATTRS);
+	inst->eos_buf_va = NULL;
+}
+EXPORT_SYMBOL_GPL(venus_helper_free_eos_buf);
+
 #define NUM_MBS_720P	(((ALIGN(1280, 16)) >> 4) * ((ALIGN(736, 16)) >> 4))
 #define NUM_MBS_4K	(((ALIGN(4096, 16)) >> 4) * ((ALIGN(2304, 16)) >> 4))
 
