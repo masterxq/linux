@@ -18,7 +18,6 @@
 #include <linux/mm.h>
 #include <linux/err.h>
 #include <linux/sched.h>	/* struct task_struct */
-#include <linux/version.h>
 #include <linux/sched/mm.h>	/* get_task_mm */
 #include <linux/sched/task.h>	/* put_task_struct */
 #include <net/sock.h>		/* sockfd_lookup */

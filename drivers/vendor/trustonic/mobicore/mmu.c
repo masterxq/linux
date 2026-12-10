@@ -22,7 +22,6 @@
 #include <linux/kthread.h>
 #include <linux/pagemap.h>
 #include <linux/device.h>
-#include <linux/version.h>
 
 #ifdef CONFIG_XEN
 /* To get the MFN */
