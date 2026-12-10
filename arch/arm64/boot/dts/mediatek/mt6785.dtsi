@@ -1517,7 +1517,8 @@
 					 <&audsys CLK_AUD_3RD_DAC>,
 					 <&audsys CLK_AUD_3RD_DAC_PREDIS>,
 					 <&audsys CLK_AUD_ADC>,
-					 <&audsys CLK_AUD_ADDA6_ADC>;
+					 <&audsys CLK_AUD_ADDA6_ADC>,
+					 <&audsys CLK_AUD_GENERAL1>;
 				clock-names = "aud_afe_clk",
 					      "aud_tml_clk",
 					      "aud_apll22m_clk",
@@ -1558,7 +1559,8 @@
 					      "aud_3rd_dac_clk",
 					      "aud_3rd_dac_predis_clk",
 					      "aud_adc_clk",
-					      "aud_adda6_adc_clk";
+					      "aud_adda6_adc_clk",
+					      "aud_general1_asrc_clk";
 				status = "disabled";
 			};
 		};
