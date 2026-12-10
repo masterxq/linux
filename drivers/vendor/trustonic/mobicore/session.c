@@ -27,7 +27,6 @@
 #include <linux/fs.h>
 #include <linux/net.h>
 #include <net/sock.h>		/* sockfd_lookup */
-#include <linux/version.h>
 #include <linux/sched/clock.h>	/* local_clock */
 #include <linux/sched/task.h>	/* put_task_struct */
 
