@@ -244,12 +244,6 @@ ssize_t connsys_log_read_to_user(int conn_type, char __user *buf, size_t count)
 }
 
 /* vendor platform helpers referenced by gen4m */
-void aee_kernel_warning_api_func(const char *file, const int line, const int db_opt,
-				 const char *module, const char *msg, ...)
-{
-	pr_warn("connac1: gen4m AEE warning %s:%d %s\n", file, line, module ? module : "");
-}
-
 void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp)
 {
 	dump_stack();
