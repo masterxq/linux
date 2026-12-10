@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
 /*
  * Copyright (c) 2013-2020 TRUSTONIC LIMITED
  * Copyright (C) 2021 Motorola Mobility, All Rights Reserved.
