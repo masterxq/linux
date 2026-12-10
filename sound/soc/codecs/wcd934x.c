@@ -546,6 +546,7 @@ struct wcd934x_codec {
 	int comp_enabled[COMPANDER_MAX];
 	int sysclk_users;
 	struct mutex sysclk_mutex;
+	bool mclk_released;
 	/* mbhc module */
 	struct wcd_mbhc *mbhc;
 	struct wcd_mbhc_config mbhc_cfg;
@@ -3194,7 +3195,8 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 	 * The digital core drops register writes while MCLK is off, but the
 	 * regmap cache still records them. Keep MCLK running from here until
 	 * the component is removed, so that the init sequence below and every
-	 * later mixer/DAPM write reaches the codec.
+	 * later mixer/DAPM write reaches the codec. Only system sleep releases
+	 * this reference (wcd934x_codec_suspend()).
 	 */
 	ret = __wcd934x_cdc_mclk_enable(wcd, true);
 	if (ret)
@@ -6126,11 +6128,53 @@ static const struct platform_device_id wcd934x_driver_id[] = {
 };
 MODULE_DEVICE_TABLE(platform, wcd934x_driver_id);
 
+/*
+ * The reference taken in the component probe keeps MCLK running while the
+ * system runs, so that mixer and DAPM writes reach the digital core. Nothing
+ * writes codec registers during system sleep, so release it there when no
+ * path is active: the external clock and the internal sysclk then stop unless
+ * another user, such as the MBHC micbias, still holds MCLK. The sound card
+ * keeps its links running over system sleep, so an active path (a voice call)
+ * holds the bias level up and keeps the reference.
+ */
+static int wcd934x_codec_suspend(struct device *dev)
+{
+	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
+	struct snd_soc_dapm_context *dapm;
+
+	if (!wcd->component)
+		return 0;
+
+	dapm = snd_soc_component_to_dapm(wcd->component);
+	if (snd_soc_dapm_get_bias_level(dapm) != SND_SOC_BIAS_OFF)
+		return 0;
+
+	wcd->mclk_released = true;
+
+	return __wcd934x_cdc_mclk_enable(wcd, false);
+}
+
+static int wcd934x_codec_resume(struct device *dev)
+{
+	struct wcd934x_codec *wcd = dev_get_drvdata(dev);
+
+	if (!wcd->mclk_released)
+		return 0;
+
+	wcd->mclk_released = false;
+
+	return __wcd934x_cdc_mclk_enable(wcd, true);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(wcd934x_codec_pm_ops, wcd934x_codec_suspend,
+				wcd934x_codec_resume);
+
 static struct platform_driver wcd934x_codec_driver = {
 	.probe	= &wcd934x_codec_probe,
 	.id_table = wcd934x_driver_id,
 	.driver = {
 		.name	= "wcd934x-codec",
+		.pm = pm_sleep_ptr(&wcd934x_codec_pm_ops),
 	}
 };
 
