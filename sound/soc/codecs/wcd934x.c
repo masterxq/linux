@@ -496,6 +496,7 @@ struct wcd_slim_codec_dai_data {
 	struct list_head slim_ch_list;
 	struct slim_stream_config sconfig;
 	struct slim_stream_runtime *sruntime;
+	bool stream_enabled;
 };
 
 static const struct regmap_range_cfg wcd934x_ifc_ranges[] = {
@@ -1686,6 +1687,50 @@ static int wcd934x_set_decimator_rate(struct snd_soc_dai *dai,
 	return 0;
 }
 
+static int wcd934x_slim_stream_start(struct wcd934x_codec *wcd,
+				     struct wcd_slim_codec_dai_data *dai_data)
+{
+	int ret;
+
+	/* Nothing to do for an AIF without connected SLIMbus channels */
+	if (dai_data->stream_enabled || !dai_data->sconfig.ch_count)
+		return 0;
+
+	dev_dbg(wcd->dev, "enabling SLIMbus stream: %u channels, ports 0x%lx\n",
+		dai_data->sconfig.ch_count, dai_data->sconfig.port_mask);
+
+	ret = slim_stream_prepare(dai_data->sruntime, &dai_data->sconfig);
+	if (ret) {
+		dev_err(wcd->dev, "Failed to prepare SLIMbus stream: %d\n", ret);
+		return ret;
+	}
+
+	ret = slim_stream_enable(dai_data->sruntime);
+	if (ret) {
+		dev_err(wcd->dev, "Failed to enable SLIMbus stream: %d\n", ret);
+		slim_stream_unprepare(dai_data->sruntime);
+		return ret;
+	}
+
+	dai_data->stream_enabled = true;
+
+	return 0;
+}
+
+static void wcd934x_slim_stream_stop(struct wcd934x_codec *wcd,
+				     struct wcd_slim_codec_dai_data *dai_data)
+{
+	if (!dai_data->stream_enabled)
+		return;
+
+	dev_dbg(wcd->dev, "disabling SLIMbus stream: ports 0x%lx\n",
+		dai_data->sconfig.port_mask);
+
+	slim_stream_disable(dai_data->sruntime);
+	slim_stream_unprepare(dai_data->sruntime);
+	dai_data->stream_enabled = false;
+}
+
 static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 				      struct wcd_slim_codec_dai_data *dai_data,
 				      int direction)
@@ -1697,6 +1742,7 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 	int ret, i;
 
 	/* hw_params may be called again without hw_free in between */
+	wcd934x_slim_stream_stop(wcd, dai_data);
 	kfree(cfg->chs);
 	cfg->chs = NULL;
 
@@ -1863,6 +1909,20 @@ static int wcd934x_hw_params(struct snd_pcm_substream *substream,
 	return wcd934x_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
 }
 
+/*
+ * The DSP side of a SLIMbus link (q6afe) starts its port in the prepare
+ * stage. Enable the codec side of the stream at the same point, so that
+ * links whose front end is never triggered, such as the DSP voice call
+ * path, carry audio as soon as they are prepared.
+ */
+static int wcd934x_prepare(struct snd_pcm_substream *substream,
+			   struct snd_soc_dai *dai)
+{
+	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(dai->component);
+
+	return wcd934x_slim_stream_start(wcd, &wcd->dai[dai->id]);
+}
+
 static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 			   struct snd_soc_dai *dai)
 {
@@ -1872,6 +1932,8 @@ static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 	wcd = snd_soc_component_get_drvdata(dai->component);
 
 	dai_data = &wcd->dai[dai->id];
+
+	wcd934x_slim_stream_stop(wcd, dai_data);
 
 	if (dai_data->sruntime) {
 		slim_stream_free(dai_data->sruntime);
@@ -1890,7 +1952,7 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 {
 	struct wcd_slim_codec_dai_data *dai_data;
 	struct wcd934x_codec *wcd;
-	struct slim_stream_config *cfg;
+	int ret = 0;
 
 	wcd = snd_soc_component_get_drvdata(dai->component);
 
@@ -1900,21 +1962,18 @@ static int wcd934x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		cfg = &dai_data->sconfig;
-		slim_stream_prepare(dai_data->sruntime, cfg);
-		slim_stream_enable(dai_data->sruntime);
+		ret = wcd934x_slim_stream_start(wcd, dai_data);
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		slim_stream_disable(dai_data->sruntime);
-		slim_stream_unprepare(dai_data->sruntime);
+		wcd934x_slim_stream_stop(wcd, dai_data);
 		break;
 	default:
 		break;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int wcd934x_set_channel_map(struct snd_soc_dai *dai,
@@ -2004,6 +2063,7 @@ static int wcd934x_get_channel_map(const struct snd_soc_dai *dai,
 static const struct snd_soc_dai_ops wcd934x_dai_ops = {
 	.hw_params = wcd934x_hw_params,
 	.hw_free = wcd934x_hw_free,
+	.prepare = wcd934x_prepare,
 	.trigger = wcd934x_trigger,
 	.set_channel_map = wcd934x_set_channel_map,
 	.get_channel_map = wcd934x_get_channel_map,
