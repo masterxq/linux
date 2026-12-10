@@ -38,11 +38,18 @@ struct mt6785_adsp_ipi {
 
 static_assert(sizeof(struct mt6785_adsp_ipi) == MT6785_ADSP_IPI_BYTES);
 
+enum {
+	MT6785_ADSP_CLOCK_INFRA,
+	MT6785_ADSP_CLOCK_26M,
+	MT6785_ADSP_CLOCK_32K,
+	MT6785_ADSP_CLOCK_COUNT,
+};
+
 struct mt6785_adsp {
 	void __iomem *cfg;
 	void __iomem *itcm;
 	void __iomem *dtcm;
-	struct clk *infra_clk;
+	struct clk_bulk_data infra_clks[MT6785_ADSP_CLOCK_COUNT];
 	struct clk *mux_clk;
 	struct clk *run_clk;
 	struct clk *idle_clk;
@@ -114,7 +121,7 @@ static void mt6785_adsp_halt(struct mt6785_adsp *dsp)
 static void mt6785_adsp_disable_clocks(struct mt6785_adsp *dsp)
 {
 	clk_set_parent(dsp->mux_clk, dsp->idle_clk);
-	clk_disable_unprepare(dsp->infra_clk);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(dsp->infra_clks), dsp->infra_clks);
 	regmap_clear_bits(dsp->infra, MT6785_ADSP_INFRA_WAY, MT6785_ADSP_INFRA_WAY_EN);
 }
 
@@ -130,7 +137,7 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 	if (ret)
 		return ret;
 
-	ret = clk_prepare_enable(dsp->infra_clk);
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(dsp->infra_clks), dsp->infra_clks);
 	if (ret)
 		goto disable_way;
 
@@ -197,7 +204,13 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 	mt6785_adsp_update(dsp, MT6785_ADSP_IO, MT6785_ADSP_RUNSTALL, false);
 	if (!wait_for_completion_timeout(&dsp->boot_done,
 					 msecs_to_jiffies(MT6785_ADSP_BOOT_TIMEOUT_MS))) {
-		dev_err(&rproc->dev, "Timed out waiting for HiFi3 ready message\n");
+		dev_err(&rproc->dev,
+			"HiFi3 ready timeout: pc=%#x io=%#x gates=%#x bus=%#x clock=%lu\n",
+			readl(dsp->cfg + MT6785_ADSP_DEBUG_PC),
+			readl(dsp->cfg + MT6785_ADSP_IO),
+			readl(dsp->cfg + MT6785_ADSP_CLOCK_CONTROL),
+			readl(dsp->cfg + MT6785_ADSP_BUS_PENDING),
+			clk_get_rate(dsp->mux_clk));
 		ret = -ETIMEDOUT;
 		goto halt;
 	}
@@ -294,10 +307,12 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 	if (IS_ERR(dsp->infra))
 		return PTR_ERR(dsp->infra);
 
-	dsp->infra_clk = devm_clk_get(dev, "infra");
-	if (IS_ERR(dsp->infra_clk))
-		return dev_err_probe(dev, PTR_ERR(dsp->infra_clk),
-				     "Missing infrastructure clock\n");
+	dsp->infra_clks[MT6785_ADSP_CLOCK_INFRA].id = "infra";
+	dsp->infra_clks[MT6785_ADSP_CLOCK_26M].id = "timer-26m";
+	dsp->infra_clks[MT6785_ADSP_CLOCK_32K].id = "timer-32k";
+	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(dsp->infra_clks), dsp->infra_clks);
+	if (ret)
+		return dev_err_probe(dev, ret, "Missing infrastructure clock\n");
 
 	dsp->mux_clk = devm_clk_get(dev, "mux");
 	if (IS_ERR(dsp->mux_clk))

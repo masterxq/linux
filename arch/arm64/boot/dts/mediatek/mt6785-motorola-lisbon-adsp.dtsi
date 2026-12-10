@@ -24,8 +24,9 @@
 			     <GIC_SPI 183 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "watchdog", "ipc";
 		clocks = <&infracfg CLK_INFRA_ADSP>, <&topckgen CLK_TOP_ADSP>,
-			 <&topckgen CLK_TOP_ADSPPLL_D6>, <&clk26m>;
-		clock-names = "infra", "mux", "run", "idle";
+			 <&topckgen CLK_TOP_ADSPPLL_D6>, <&clk26m>,
+			 <&infracfg CLK_INFRA_ADSP_26M>, <&infracfg CLK_INFRA_ADSP_32K>;
+		clock-names = "infra", "mux", "run", "idle", "timer-26m", "timer-32k";
 		mediatek,infracfg = <&infracfg>;
 		mediatek,boot-info = <&adsp_boot>;
 		memory-region = <&adsp_shared>;
