@@ -810,10 +810,11 @@ void ath10k_core_get_fw_features_str(struct ath10k *ar,
 	}
 }
 
-static void ath10k_send_suspend_complete(struct ath10k *ar)
+static void ath10k_send_suspend_complete(struct ath10k *ar, bool ack)
 {
-	ath10k_dbg(ar, ATH10K_DBG_BOOT, "boot suspend complete\n");
+	ath10k_dbg(ar, ATH10K_DBG_BOOT, "boot suspend complete ack %d\n", ack);
 
+	ar->target_suspend_ack = ack;
 	complete(&ar->target_suspend);
 }
 
@@ -3321,6 +3322,11 @@ int ath10k_wait_for_suspend(struct ath10k *ar, u32 suspend_opt)
 	if (!time_left) {
 		ath10k_warn(ar, "suspend timed out - target pause event never came\n");
 		return -ETIMEDOUT;
+	}
+
+	if (!ar->target_suspend_ack) {
+		ath10k_warn(ar, "target refused to suspend\n");
+		return -EBUSY;
 	}
 
 	return 0;

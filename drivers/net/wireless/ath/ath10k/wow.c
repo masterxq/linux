@@ -468,6 +468,11 @@ static int ath10k_wow_enable(struct ath10k *ar)
 		return -ETIMEDOUT;
 	}
 
+	if (!ar->target_suspend_ack) {
+		ath10k_warn(ar, "target refused to enter WoW suspend\n");
+		return -EBUSY;
+	}
+
 	return 0;
 }
 

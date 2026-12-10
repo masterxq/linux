@@ -1061,6 +1061,8 @@ struct ath10k {
 	} hif;
 
 	struct completion target_suspend;
+	/* the target acknowledged the last suspend request (no NACK) */
+	bool target_suspend_ack;
 	struct completion driver_recovery;
 
 	const struct ath10k_hw_regs *regs;
