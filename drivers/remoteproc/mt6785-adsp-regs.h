@@ -57,6 +57,6 @@
 
 /* Shared DTCM window used by the voice processing firmware. */
 #define MT6785_VOICE_MBOX_OFFSET	0x6000
-#define MT6785_VOICE_MBOX_VERSION	0x32504956
+#define MT6785_VOICE_MBOX_VERSION	0x33504956
 
 #endif
