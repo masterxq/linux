@@ -212,10 +212,6 @@ extern struct ADAPTER *g_prAdapter;
 #include "wlan_lib.h"
 #include "wlan_oid.h"
 
-#if CFG_MTK_ANDROID_WMT && CFG_MTK_WIFI_PLAT_ALPS
-#include <connectivity_build_in_adapter.h>
-#endif
-
 #if CFG_MET_TAG_SUPPORT
 #include <mt-plat/met_drv.h>
 #endif

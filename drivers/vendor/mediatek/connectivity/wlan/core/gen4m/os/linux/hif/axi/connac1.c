@@ -243,12 +243,6 @@ ssize_t connsys_log_read_to_user(int conn_type, char __user *buf, size_t count)
 	return 0;
 }
 
-/* vendor platform helpers referenced by gen4m */
-void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp)
-{
-	dump_stack();
-}
-
 /* wmt_cdev_wifi replacements (the /dev/wmtWifi character device is not provided) */
 void register_file_buf_handler(file_buf_handler handler, void *ctx, uint8_t ucType)
 {
