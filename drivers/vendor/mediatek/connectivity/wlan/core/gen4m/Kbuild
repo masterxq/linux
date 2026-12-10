@@ -147,7 +147,6 @@ ccflags-y += -I$(src)/include
 ccflags-y += -I$(src)/include/nic
 ccflags-y += -I$(src)/include/mgmt
 ccflags-y += -I$(src)/include/chips
-ccflags-y += -I$(src)/include/wpa_supp
 # net/wireless/core.h and reg.h (cfg80211 internals)
 ccflags-y += -I$(srctree)/net
 ccflags-y += -I$(src)/os/linux/hif/common/include
