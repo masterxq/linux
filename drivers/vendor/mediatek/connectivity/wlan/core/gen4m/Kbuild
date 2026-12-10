@@ -1,6 +1,10 @@
 ################################
 ## Add specified modules here ##
 ################################
+
+ifndef KBUILD_EXTMOD
+include $(src)/../../../compat/gen4m.mk
+endif
 $(info MODULE_NAME $(MODULE_NAME))
 $(info Segment: $(SEGMENT))
 
@@ -10,4 +14,8 @@ ifeq ($(SEGMENT), SP)
     include $(KO_CODE_PATH)/Kbuild.$(subst wlan_drv_gen4m_,,$(MODULE_NAME))
 else
     include $(KO_CODE_PATH)/Kbuild.main
+endif
+
+ifndef KBUILD_EXTMOD
+ccflags-y += $(GEN4M_TREE_CCFLAGS)
 endif
