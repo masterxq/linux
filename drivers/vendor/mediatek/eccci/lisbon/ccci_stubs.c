@@ -117,10 +117,3 @@ int mdee_dumper_v1_alloc(struct ccci_fsm_ee *mdee)
 {
 	return -ENODEV;
 }
-
-/* aee mrdump: no AEE in Linux 7.1 */
-int mrdump_mini_add_misc(unsigned long addr, unsigned long size,
-	unsigned long start, char *name)
-{
-	return 0;
-}
