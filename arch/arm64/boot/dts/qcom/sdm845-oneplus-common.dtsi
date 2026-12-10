@@ -186,6 +186,22 @@
 			no-map;
 		};
 
+		/*
+		 * The MSA region is reassigned from HLOS to the MSS and WLAN VMIDs
+		 * while the modem is running. At the SoC default location (0x8df00000)
+		 * it borders the ADSP region below and the MPSS region above, and the
+		 * memory protection update then makes modem accesses to its own memory
+		 * fail: the modem stops with a watchdog or fatal error and the secure
+		 * world resets the SoC on the resulting NoC error. Like the rmtfs
+		 * region with qcom,use-guard-pages, it must not be adjacent to another
+		 * protected region. Place it in HLOS memory with a 1 MiB gap to the
+		 * SPSS region; the default location stays reserved.
+		 */
+		wlan_msa_hlos_mem: wlan-msa@97e00000 {
+			reg = <0 0x97e00000 0 0x100000>;
+			no-map;
+		};
+
 		ramoops: ramoops@ac300000 {
 			compatible = "ramoops";
 			reg = <0 0xac300000 0 0x400000>;
@@ -1654,6 +1670,8 @@
 	vdd-1.3-rfa-supply = <&vreg_pmu_rf>;
 	vdd-3.3-ch0-supply = <&vreg_pmu_ch0>;
 	vdd-3.3-ch1-supply = <&vreg_pmu_ch1>;
+
+	memory-region = <&wlan_msa_hlos_mem>;
 
 	qcom,calibration-variant = "oneplus_sdm845";
 	qcom,snoc-host-cap-8bit-quirk;
