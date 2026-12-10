@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/remoteproc/mediatek,mt6785-adsp-tasks.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6785 HiFi3 bootloader task memory requirements
+
+maintainers:
+  - masterxq <masterxq@users.noreply.github.com>
+
+properties:
+  compatible:
+    const: mediatek,snd_audio_dsp
+
+  mtk_dsp_mem_afe:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - description: Enable flag
+      - description: Shared memory size in bytes
+    description: AFE configuration reservation.
+
+patternProperties:
+  "^mtk_dsp_(voip|primary|offload|deep|playback|music|capture1|a2dp|dataprovider|call_final|fast|ktv)$":
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - description: Enable flags
+      - description: Playback AFE memory interface index
+      - description: Capture AFE memory interface index
+      - description: Reference AFE memory interface index
+      - description: Shared memory size in bytes
+    description: Task memory interface and reservation.
+
+required:
+  - compatible
+  - mtk_dsp_mem_afe
+
+additionalProperties: false

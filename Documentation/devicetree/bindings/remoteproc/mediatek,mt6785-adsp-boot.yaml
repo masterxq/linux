@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/remoteproc/mediatek,mt6785-adsp-boot.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6785 HiFi3 bootloader handoff
+
+maintainers:
+  - masterxq <masterxq@users.noreply.github.com>
+
+properties:
+  compatible:
+    const: mediatek,adsp_common
+
+  load:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+    description: Set to one by the bootloader when all firmware segments are loaded.
+
+patternProperties:
+  "^adsp-rsv-(ipidma-a|logger-a|dbg-dump-a|core-dump-a|audio)$":
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Size of the corresponding shared memory pool, in bytes.
+
+required:
+  - compatible
+  - load
+
+additionalProperties: false
