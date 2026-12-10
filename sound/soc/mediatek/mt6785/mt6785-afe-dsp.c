@@ -253,7 +253,7 @@ void mt6785_afe_dsp_period(struct mtk_base_afe *afe, struct mtk_base_afe_memif *
 
 	dsp->produced += (pos + dsp->frames - dsp->last_pos) % dsp->frames;
 	dsp->last_pos = pos;
-	mt6785_adsp_voice_produced(dsp->adsp, dsp->produced);
+	mt6785_adsp_voice_produced(dsp->adsp, dsp->produced, 0);
 	snd_pcm_period_elapsed(memif->substream);
 }
 
