@@ -68,6 +68,7 @@ endif
 ifndef TOP
     TOP := $(srctree)/..
 endif
+CONNECTIVITY_ROOT ?= $(TOP)/vendor/mediatek/kernel_modules/connectivity
 $(info os option: $(os))
 
 # script for check the kernel version condition
@@ -1803,7 +1804,7 @@ ifeq ($(CONFIG_MTK_WIFI_CONNFEM_SUPPORT), y)
         ccflags-y += -DCFG_CONNFEM_DEFAULT=0
         ccflags-y += -I$(KO_CODE_PATH)/../connfem/include
     endif
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/connfem/include/
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/connfem/include/
 else
     ccflags-y += -DCFG_SUPPORT_CONNFEM=0
     ccflags-y += -DCFG_CONNFEM_DEFAULT=0
@@ -1833,7 +1834,7 @@ ifeq ($(CONFIG_MTK_WIFI_CONNV3_SUPPORT), y)
         CONFIG_MTK_WIFI_CONNV3_PATH ?= $(KO_CODE_PATH)/../conninfra
         KBUILD_EXTRA_SYMBOLS += $(CONFIG_MTK_WIFI_CONNV3_PATH)/Module.symvers
     else
-        CONFIG_MTK_WIFI_CONNV3_PATH ?= $(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra
+        CONFIG_MTK_WIFI_CONNV3_PATH ?= $(CONNECTIVITY_ROOT)/conninfra
     endif
     $(info $$CONFIG_MTK_WIFI_CONNV3_PATH is [${CONFIG_MTK_WIFI_CONNV3_PATH}])
     ccflags-y += -I$(CONFIG_MTK_WIFI_CONNV3_PATH)/include
@@ -1842,43 +1843,43 @@ ifeq ($(CONFIG_MTK_WIFI_CONNV3_SUPPORT), y)
     ccflags-y += -I$(CONFIG_MTK_WIFI_CONNV3_PATH)/conn_drv/connv3/debug_utility/include
     ccflags-y += -I$(CONFIG_MTK_WIFI_CONNV3_PATH)/conn_drv/connv3/debug_utility/connsyslog
 
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/include
 else ifeq ($(CONFIG_MTK_WIFI_CONNINFRA_SUPPORT), y)
     CONFIG_WIFI_COREDUMP_SUPPORT=y
     ccflags-y += -DCFG_SUPPORT_CONNINFRA=1
     ccflags-y += -DCFG_ANDORID_CONNINFRA_SUPPORT=1
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/include
     ccflags-y += -DCFG_ANDORID_CONNINFRA_COREDUMP_SUPPORT=1
     ccflags-y += -DCFG_MTK_CONNSYS_DEDICATED_LOG_PATH
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/include
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/platform/include
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/base/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/platform/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/base/include
 
     # conninfra path
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/debug_utility
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/debug_utility/include
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/debug_utility/connsyslog
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/debug_utility/coredump
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/debug_utility/coredump/platform/include
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/debug_utility/metlog
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/debug_utility
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/debug_utility/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/debug_utility/connsyslog
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/debug_utility/coredump
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/debug_utility/coredump/platform/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/debug_utility/metlog
 
     # connv2 path
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/conn_drv/connv2/debug_utility
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/conn_drv/connv2/debug_utility/include
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/conn_drv/connv2/debug_utility/connsyslog
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/conn_drv/connv2/debug_utility/coredump
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/conn_drv/connv2/debug_utility/coredump/platform/include
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/conninfra/conn_drv/connv2/debug_utility/metlog
-    ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/wlan/adaptor
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/conn_drv/connv2/debug_utility
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/conn_drv/connv2/debug_utility/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/conn_drv/connv2/debug_utility/connsyslog
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/conn_drv/connv2/debug_utility/coredump
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/conn_drv/connv2/debug_utility/coredump/platform/include
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/conninfra/conn_drv/connv2/debug_utility/metlog
+    ccflags-y += -I$(CONNECTIVITY_ROOT)/wlan/adaptor
 else
     CONFIG_WIFI_COREDUMP_SUPPORT=n
     ccflags-y += -DCFG_SUPPORT_CONNINFRA=0
     ccflags-y += -DCFG_ANDORID_CONNINFRA_SUPPORT=0
     ccflags-y += -DCFG_ANDORID_CONNINFRA_COREDUMP_SUPPORT=0
     ifeq ($(WMT_SUPPORT), y)
-        ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/common/common_main/include
-        ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/common/common_main/linux/include
-        ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/common/debug_utility
+        ccflags-y += -I$(CONNECTIVITY_ROOT)/common/common_main/include
+        ccflags-y += -I$(CONNECTIVITY_ROOT)/common/common_main/linux/include
+        ccflags-y += -I$(CONNECTIVITY_ROOT)/common/debug_utility
         ifeq ($(CONFIG_MTK_CONN_LTE_IDC_SUPPORT),y)
             ccflags-y += -DWMT_IDC_SUPPORT=1
         else
