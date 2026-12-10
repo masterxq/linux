@@ -1696,6 +1696,10 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 	u16 payload = 0;
 	int ret, i;
 
+	/* hw_params may be called again without hw_free in between */
+	kfree(cfg->chs);
+	cfg->chs = NULL;
+
 	cfg->ch_count = 0;
 	cfg->direction = direction;
 	cfg->port_mask = 0;
@@ -1753,7 +1757,15 @@ static int wcd934x_slim_set_hw_params(struct wcd934x_codec *wcd,
 		}
 	}
 
+	if (dai_data->sruntime)
+		slim_stream_free(dai_data->sruntime);
+
 	dai_data->sruntime = slim_stream_allocate(wcd->sdev, "WCD934x-SLIM");
+	if (IS_ERR(dai_data->sruntime)) {
+		ret = PTR_ERR(dai_data->sruntime);
+		dai_data->sruntime = NULL;
+		goto err;
+	}
 
 	return 0;
 
@@ -1761,6 +1773,7 @@ err:
 	dev_err(wcd->dev, "Error Setting slim hw params\n");
 	kfree(cfg->chs);
 	cfg->chs = NULL;
+	cfg->ch_count = 0;
 
 	return ret;
 }
@@ -1860,7 +1873,14 @@ static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 
 	dai_data = &wcd->dai[dai->id];
 
+	if (dai_data->sruntime) {
+		slim_stream_free(dai_data->sruntime);
+		dai_data->sruntime = NULL;
+	}
+
 	kfree(dai_data->sconfig.chs);
+	dai_data->sconfig.chs = NULL;
+	dai_data->sconfig.ch_count = 0;
 
 	return 0;
 }
