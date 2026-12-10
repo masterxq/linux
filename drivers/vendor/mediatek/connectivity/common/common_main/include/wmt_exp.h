@@ -20,7 +20,6 @@
 #ifndef _WMT_EXP_H_
 #define _WMT_EXP_H_
 
-#include <mtk_wcn_cmb_stub.h>
 #include "osal.h"
 #include "wmt_plat.h"
 #include "osal_typedef.h"
@@ -417,7 +416,6 @@ extern INT32 mtk_wcn_wmt_sdio_rw_cb_reg(PF_WMT_SDIO_DEBUG reg_rw_cb);
 extern ENUM_WMT_ANT_RAM_STATUS mtk_wcn_wmt_ant_ram_ctrl(ENUM_WMT_ANT_RAM_CTRL ctrlId, PUINT8 pBuf,
 							UINT32 length, ENUM_WMT_ANT_RAM_SEQ seq);
 #endif
-extern INT32 wmt_lib_set_aif(enum CMB_STUB_AIF_X aif, MTK_WCN_BOOL share);	/* set AUDIO interface options */
 extern VOID wmt_lib_ps_irq_cb(VOID);
 
 extern VOID mtk_wcn_wmt_func_ctrl_for_plat(UINT32 on, ENUM_WMTDRV_TYPE_T type);
