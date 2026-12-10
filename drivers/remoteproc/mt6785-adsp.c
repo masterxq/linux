@@ -49,6 +49,7 @@ struct mt6785_voice_mailbox {
 	u32 position;		/* firmware: output ring position of consumed */
 	u32 overruns;		/* firmware: input blocks skipped */
 	u32 cycles;		/* firmware: most core cycles spent on one block */
+	u32 tick;		/* host: core cycles per millisecond, 0 to poll without sleeping */
 };
 
 struct mt6785_adsp_mpu {
@@ -226,6 +227,7 @@ static int mt6785_voip_load(struct rproc *rproc)
 	/* The TCMs take no byte writes: copy whole 32-bit words. */
 	for (i = 0; i < sizeof(*mailbox) / sizeof(u32); i++)
 		writel(0, (u32 __iomem *)mailbox + i);
+	writel(clk_get_rate(dsp->mux_clk) / MSEC_PER_SEC, &mailbox->tick);
 	__iowrite32_copy(dsp->itcm, fw->data, fw->size / sizeof(u32));
 release:
 	release_firmware(fw);
