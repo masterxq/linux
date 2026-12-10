@@ -65,14 +65,6 @@ static struct {
 	struct mutex start_mutex;
 	/* TEE start return code */
 	int start_ret;
-#ifdef MC_PM_RUNTIME
-	/* Whether hibernation succeeded */
-	bool did_hibernate;
-	/* Reboot notifications */
-	struct notifier_block reboot_notifier;
-	/* PM notifications */
-	struct notifier_block pm_notifier;
-#endif
 	/* Devices */
 	dev_t device;
 	struct class *class;
@@ -281,48 +273,6 @@ static inline void device_user_exit(void)
 	cdev_del(&main_ctx.user_cdev);
 }
 
-#ifdef MC_PM_RUNTIME
-static int reboot_notifier(struct notifier_block *nb, unsigned long event,
-			   void *dummy)
-{
-	switch (event) {
-	case SYS_HALT:
-	case SYS_POWER_OFF:
-		main_ctx.did_hibernate = true;
-		break;
-	}
-
-	return 0;
-}
-
-static int suspend_notifier(struct notifier_block *nb, unsigned long event,
-			    void *dummy)
-{
-	int ret = 0;
-
-	main_ctx.did_hibernate = false;
-#ifdef TRUSTONIC_HIBERNATION_SUPPORT
-	switch (event) {
-	case PM_HIBERNATION_PREPARE:
-		/* Try to stop the TEE nicely (ignore failure) */
-		nq_stop();
-		break;
-	case PM_POST_HIBERNATION:
-		if (main_ctx.did_hibernate) {
-			/* Really did hibernate */
-			client_cleanup();
-			main_ctx.start_ret = TEE_START_NOT_TRIGGERED;
-			return mobicore_start();
-		}
-
-		/* Did not hibernate, just restart the TEE */
-		ret = nq_start();
-	}
-#endif
-
-	return ret;
-}
-#endif /* MC_PM_RUNTIME */
 
 static inline int check_version(void)
 {
@@ -413,22 +363,6 @@ static int mobicore_start(void)
 	if (ret)
 		goto err_version;
 
-#ifdef MC_PM_RUNTIME
-	main_ctx.reboot_notifier.notifier_call = reboot_notifier;
-	ret = register_reboot_notifier(&main_ctx.reboot_notifier);
-	if (ret) {
-		mc_dev_err(ret, "reboot notifier registration failed");
-		goto err_pm_notif;
-	}
-
-	main_ctx.pm_notifier.notifier_call = suspend_notifier;
-	ret = register_pm_notifier(&main_ctx.pm_notifier);
-	if (ret) {
-		unregister_reboot_notifier(&main_ctx.reboot_notifier);
-		mc_dev_err(ret, "PM notifier register failed");
-		goto err_pm_notif;
-	}
-#endif
 #ifdef MC_TEE_HOTPLUG
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "Trustonic",
 				nq_cpu_on, nq_cpu_off);
@@ -449,11 +383,6 @@ static int mobicore_start(void)
 err_device_user:
 	protocol_stop();
 err_protocol:
-#ifdef MC_PM_RUNTIME
-	unregister_reboot_notifier(&main_ctx.reboot_notifier);
-	unregister_pm_notifier(&main_ctx.pm_notifier);
-err_pm_notif:
-#endif
 err_version:
 	iwp_stop();
 err_iwp:
@@ -473,10 +402,6 @@ static void mobicore_stop(void)
 	protocol_stop();
 
 	if (protocol_is_be()) {
-#ifdef MC_PM_RUNTIME
-		unregister_reboot_notifier(&main_ctx.reboot_notifier);
-		unregister_pm_notifier(&main_ctx.pm_notifier);
-#endif
 		iwp_stop();
 		mcp_stop();
 		nq_stop();

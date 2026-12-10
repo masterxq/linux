@@ -15,39 +15,8 @@
 #ifndef _MC_DRV_PLATFORM_H_
 #define _MC_DRV_PLATFORM_H_
 
-/* MobiCore Interrupt. */
-/* Uncomment to override dts SSIQ setting */
-#if 0
-#if defined(CONFIG_ARCH_MT6580)
-#define MC_INTR_SSIQ	183
-#elif defined(CONFIG_ARCH_MT6752)
-#define MC_INTR_SSIQ	280
-#elif defined(CONFIG_ARCH_MT6797)
-#define MC_INTR_SSIQ    324
-#else
-#define MC_INTR_SSIQ	80
-#endif
-#endif /* Uncomment to override dts SSIQ setting */
-
 /* Ensure consistency for Fastcall ID between NWd and TEE*/
 #define MC_AARCH32_FC
-
-/* Enable Runtime Power Management */
-#if 0
-#ifdef CONFIG_PM_RUNTIME
-#define MC_PM_RUNTIME
-#endif
-#endif
-
-/* Enable Fastcall worker thread */
-#define MC_FASTCALL_WORKER_THREAD
-
-#if defined(CONFIG_ARM64)
-/* Enable LPAE on 64-bit platforms */
-#ifndef CONFIG_TRUSTONIC_TEE_LPAE
-#define CONFIG_TRUSTONIC_TEE_LPAE
-#endif
-#endif
 
 /* For retrieving SSIQ from dts */
 #define MC_DEVICE_PROPNAME	"trustonic,mobicore"
