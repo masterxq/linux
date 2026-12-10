@@ -32,6 +32,12 @@ properties:
     description: memory region for audio DMA buffers
     maxItems: 1
 
+  mediatek,adsp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      HiFi3 audio DSP that processes the capture of both internal microphones.
+      The memory-region then has to lie in the 32-bit range the DSP addresses.
+
   mediatek,topckgen:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:

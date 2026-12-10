@@ -115,6 +115,14 @@ enum {
 
 struct clk;
 
+struct mt6785_afe_dsp;
+
+extern const struct snd_soc_dai_ops mt6785_afe_dsp_ul_ops;
+int mt6785_afe_dsp_init(struct mtk_base_afe *afe);
+bool mt6785_afe_dsp_memif(int id);
+void mt6785_afe_dsp_period(struct mtk_base_afe *afe, struct mtk_base_afe_memif *memif);
+snd_pcm_uframes_t mt6785_afe_dsp_pointer(struct mtk_base_afe *afe);
+
 struct mt6785_afe_private {
 	struct clk **clk;
 	struct regmap *topckgen;
@@ -145,6 +153,9 @@ struct mt6785_afe_private {
 
 	/* mck */
 	int mck_rate[MT6785_MCK_NUM];
+
+	/* capture processed by the HiFi3 */
+	struct mt6785_afe_dsp *dsp;
 };
 
 int mt6785_dai_adda_register(struct mtk_base_afe *afe);

@@ -68,6 +68,7 @@ config SND_SOC_MT6797_MT6351
 
 config SND_SOC_MT6785
 	tristate "ASoC support for Mediatek MT6785 chip"
+	depends on MT6785_ADSP || !MT6785_ADSP
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on COMMON_CLK
 	select SND_SOC_MEDIATEK

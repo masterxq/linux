@@ -271,6 +271,11 @@ SND_SOC_DAILINK_DEFS(capture6,
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(capture_dsp,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL5")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 /* BE, codecs are filled in from the device tree (dai-link subnodes) */
 SND_SOC_DAILINK_DEFS(primary_codec,
 		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
@@ -342,6 +347,7 @@ static int mt6785_i2s_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
  *  0 Playback_1 (DL1)   1 Playback_12 (DL12)  2 Playback_2 (DL2)
  *  3 Playback_3 (DL3)   4 Capture_1 (VUL12)   5 Capture_2 (AWB)
  *  6 Capture_3 (VUL2)   7 Capture_6 (VUL4)    8 Hostless_Speech (no buffer)
+ *  9 Capture_DSP (VUL3, both internal microphones processed by the HiFi3)
  */
 static struct snd_soc_dai_link mt6785_mt6359_dai_links[] = {
 	/* Front End DAI links */
@@ -363,6 +369,7 @@ static struct snd_soc_dai_link mt6785_mt6359_dai_links[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(hostless_speech),
 	},
+	MT6785_FE_LINK("Capture_DSP", capture_dsp, 0),
 	/* Back End DAI links */
 	{
 		.name = "Primary Codec",
