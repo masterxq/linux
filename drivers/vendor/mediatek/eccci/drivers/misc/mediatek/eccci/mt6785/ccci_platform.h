@@ -14,13 +14,16 @@
 #ifndef __CCCI_PLATFORM_H__
 #define __CCCI_PLATFORM_H__
 
-#include <mt-plat/sync_write.h>
+#include <linux/io.h>
 #include "ccci_config.h"
 #include "modem_sys.h"
 
-#define ccci_write32(b, a, v)           mt_reg_sync_writel(v, (b)+(a))
-#define ccci_write16(b, a, v)           mt_reg_sync_writew(v, (b)+(a))
-#define ccci_write8(b, a, v)            mt_reg_sync_writeb(v, (b)+(a))
+#define ccci_write32(b, a, v) \
+	do { writel((v), (void __iomem *)((b) + (a))); mb(); } while (0)
+#define ccci_write16(b, a, v) \
+	do { writew((v), (void __iomem *)((b) + (a))); mb(); } while (0)
+#define ccci_write8(b, a, v) \
+	do { writeb((v), (void __iomem *)((b) + (a))); mb(); } while (0)
 #define ccci_read32(b, a)               ioread32((void __iomem *)((b)+(a)))
 #define ccci_read16(b, a)               ioread16((void __iomem *)((b)+(a)))
 #define ccci_read8(b, a)                ioread8((void __iomem *)((b)+(a)))

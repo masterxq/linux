@@ -31,7 +31,6 @@
 #ifdef CONFIG_MTK_SIM_LOCK_POWER_ON_WRITE_PROTECT
 #include <mt-plat/env.h>
 #endif
-#include <mt-plat/mtk_boot_common.h>
 #include <mt-plat/mtk_ccci_common.h>
 
 #include "ccci_config.h"
@@ -1206,27 +1205,14 @@ static inline int proxy_check_critical_user(struct port_proxy *proxy_p)
 	int md_id = proxy_p->md_id;
 
 	if (proxy_get_critical_user(proxy_p, CRIT_USR_MUXD) == 0) {
-		if (is_meta_mode() || is_advanced_meta_mode()) {
-			if (proxy_get_critical_user(proxy_p,
-				CRIT_USR_META) == 0) {
-				CCCI_NORMAL_LOG(md_id, TAG,
-				"ready to reset MD in META mode\n");
-				ret = 0;
-				goto __EXIT_FUN__;
-			}
-			/* this should never happen */
-			CCCI_ERROR_LOG(md_id, TAG,
-				"DHL ctrl is still open in META mode\n");
-		} else {
-			if (proxy_get_critical_user(proxy_p,
-				CRIT_USR_MDLOG) == 0 &&
-				proxy_get_critical_user(proxy_p,
-				CRIT_USR_MDLOG_CTRL) == 0) {
-				CCCI_NORMAL_LOG(md_id, TAG,
-					"ready to reset MD in normal mode\n");
-				ret = 0;
-				goto __EXIT_FUN__;
-			}
+		if (proxy_get_critical_user(proxy_p,
+			CRIT_USR_MDLOG) == 0 &&
+			proxy_get_critical_user(proxy_p,
+			CRIT_USR_MDLOG_CTRL) == 0) {
+			CCCI_NORMAL_LOG(md_id, TAG,
+				"ready to reset MD in normal mode\n");
+			ret = 0;
+			goto __EXIT_FUN__;
 		}
 	}
 __EXIT_FUN__:

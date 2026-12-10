@@ -26,7 +26,7 @@
 #include <linux/delay.h>
 #include <linux/vmalloc.h>
 #include <mt-plat/mtk_ccci_common.h>
-#include <mt-plat/mtk_rtc.h>
+#include <linux/rtc.h>
 #include <linux/rtc.h>
 #include "ccci_util_log.h"
 

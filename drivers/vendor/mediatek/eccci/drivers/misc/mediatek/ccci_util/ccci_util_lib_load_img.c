@@ -38,7 +38,6 @@
 #include <sec_osal.h>
 #include <sec_export.h>
 #endif
-#include <mt-plat/mtk_boot_common.h>
 #include <mt-plat/mtk_ccci_common.h>
 #include "ccci_util_log.h"
 #include "ccci_util_lib_main.h"
