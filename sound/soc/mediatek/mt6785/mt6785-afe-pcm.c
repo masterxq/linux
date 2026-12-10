@@ -265,7 +265,8 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		/* both internal microphones, processed by the HiFi3 */
+		.ops = &mt6785_afe_dsp_ul_ops,
 	},
 	{
 		.name = "UL6",
@@ -1909,7 +1910,12 @@ static irqreturn_t mt6785_afe_irq_handler(int irq_id, void *dev)
 
 		irq = &afe->irqs[memif->irq_usage];
 
-		if (status_mcu & (1 << irq->irq_data->irq_en_shift))
+		if (!(status_mcu & (1 << irq->irq_data->irq_en_shift)))
+			continue;
+
+		if (mt6785_afe_dsp_memif(i))
+			mt6785_afe_dsp_period(afe, memif);
+		else
 			snd_pcm_period_elapsed(memif->substream);
 	}
 
@@ -2061,8 +2067,20 @@ static const dai_register_cb dai_register_cbs[] = {
 	mt6785_dai_memif_register,
 };
 
+static snd_pcm_uframes_t mt6785_afe_pcm_pointer(struct snd_soc_component *component,
+						 struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	if (mt6785_afe_dsp_memif(snd_soc_rtd_to_cpu(rtd, 0)->id))
+		return mt6785_afe_dsp_pointer(snd_soc_component_get_drvdata(component));
+
+	return mtk_afe_pcm_pointer(component, substream);
+}
+
 static int mt6785_afe_pcm_dev_probe(struct platform_device *pdev)
 {
+	struct snd_soc_component_driver *component_driver;
 	struct mtk_base_afe *afe;
 	struct mt6785_afe_private *afe_priv;
 	struct device *dev = &pdev->dev;
@@ -2220,9 +2238,19 @@ static int mt6785_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->runtime_resume = mt6785_afe_runtime_resume;
 	afe->runtime_suspend = mt6785_afe_runtime_suspend;
 
+	ret = mt6785_afe_dsp_init(afe);
+	if (ret)
+		return ret;
+
+	component_driver = devm_kmemdup(dev, &mtk_afe_pcm_platform,
+					sizeof(*component_driver), GFP_KERNEL);
+	if (!component_driver)
+		return -ENOMEM;
+	component_driver->pointer = mt6785_afe_pcm_pointer;
+
 	/* register platform */
 	ret = devm_snd_soc_register_component(dev,
-					      &mtk_afe_pcm_platform,
+					      component_driver,
 					      afe->dai_drivers,
 					      afe->num_dai_drivers);
 	if (ret)

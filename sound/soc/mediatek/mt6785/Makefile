@@ -3,6 +3,7 @@
 # platform driver
 snd-soc-mt6785-afe-y := \
 	mt6785-afe-pcm.o \
+	mt6785-afe-dsp.o \
 	mt6785-afe-clk.o \
 	mt6785-afe-mtcmos.o \
 	mt6785-afe-gpio.o \
