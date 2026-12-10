@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MediaTek MT6785 single-core HiFi3 remote processor */
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
@@ -54,6 +55,15 @@ struct mt6785_voice_mailbox {
 	u32 tick;		/* host: core cycles per millisecond, 0 to poll without sleeping */
 };
 
+/*
+ * Mailbox status of a core that stopped on an error: the top byte tells the
+ * kind, the low bits the code (runtime error of the firmware, or the Xtensa
+ * EXCCAUSE of an unhandled exception).
+ */
+#define MT6785_VOICE_FAULT_KIND		GENMASK(31, 24)
+#define MT6785_VOICE_FAULT_RUNTIME	0xfa
+#define MT6785_VOICE_FAULT_EXCEPTION	0xfb
+
 struct mt6785_adsp_mpu {
 	__le32 text_addr;
 	__le32 text_size;
@@ -102,6 +112,7 @@ struct mt6785_adsp {
 	u32 voice_blocks;
 	u32 voice_overruns;
 	u32 voice_cycles;
+	u32 voice_status;
 	int ipc_irq;
 	int wdt_irq;
 	bool wdt_fired;
@@ -621,9 +632,21 @@ void mt6785_adsp_voice_stop(struct mt6785_adsp *dsp)
 
 	writel(0, &mailbox->control);
 	if (readl_poll_timeout_atomic(&mailbox->status, status, !status, 5,
-				      MT6785_VOICE_STOP_TIMEOUT_US))
-		dev_warn_ratelimited(&dsp->rproc->dev, "Voice firmware did not stop at PC %#x\n",
-				     readl(dsp->cfg + MT6785_ADSP_DEBUG_PC));
+				      MT6785_VOICE_STOP_TIMEOUT_US)) {
+		u32 kind = FIELD_GET(MT6785_VOICE_FAULT_KIND, status);
+
+		if (kind == MT6785_VOICE_FAULT_RUNTIME || kind == MT6785_VOICE_FAULT_EXCEPTION)
+			dev_err_ratelimited(&dsp->rproc->dev,
+					    "Voice firmware %s %#lx at PC %#x\n",
+					    kind == MT6785_VOICE_FAULT_RUNTIME ? "error" : "exception",
+					    status & ~MT6785_VOICE_FAULT_KIND,
+					    readl(dsp->cfg + MT6785_ADSP_DEBUG_PC));
+		else
+			dev_warn_ratelimited(&dsp->rproc->dev,
+					     "Voice firmware did not stop at PC %#x\n",
+					     readl(dsp->cfg + MT6785_ADSP_DEBUG_PC));
+	}
+	dsp->voice_status = status;
 
 	dsp->voice_blocks = readl(&mailbox->consumed) / MT6785_ADSP_VOICE_BLOCK;
 	dsp->voice_overruns = readl(&mailbox->overruns);
@@ -651,9 +674,9 @@ static int mt6785_voice_stats_show(struct seq_file *m, void *unused)
 {
 	struct mt6785_adsp *dsp = m->private;
 
-	seq_printf(m, "clock: %lu\nblocks: %u\noverruns: %u\ncycles per block: %u\n",
+	seq_printf(m, "clock: %lu\nblocks: %u\noverruns: %u\ncycles per block: %u\nstatus: %#x\n",
 		   clk_get_rate(dsp->mux_clk), dsp->voice_blocks, dsp->voice_overruns,
-		   dsp->voice_cycles);
+		   dsp->voice_cycles, dsp->voice_status);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mt6785_voice_stats);
