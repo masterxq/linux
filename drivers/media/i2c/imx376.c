@@ -39,10 +39,13 @@
 #define IMX376_EXPOSURE_DEFAULT		0x640
 #define IMX376_EXPOSURE_MAX		(IMX376_VTS_MAX - IMX376_EXPOSURE_OFFSET)
 
-/* Analog gain control */
+/*
+ * Analog gain control: gain = 1024 / (1024 - code), code 0 is 1x and
+ * code 960 is the maximum of 16x.
+ */
 #define IMX376_REG_ANALOG_GAIN		CCI_REG16(0x0204)
 #define IMX376_ANA_GAIN_MIN		0
-#define IMX376_ANA_GAIN_MAX		480
+#define IMX376_ANA_GAIN_MAX		960
 #define IMX376_ANA_GAIN_STEP		1
 #define IMX376_ANA_GAIN_DEFAULT		0x0
 
@@ -51,9 +54,10 @@
 #define IMX376_REG_R_DIGITAL_GAIN	CCI_REG16(0x0210)
 #define IMX376_REG_B_DIGITAL_GAIN	CCI_REG16(0x0212)
 #define IMX376_REG_GB_DIGITAL_GAIN	CCI_REG16(0x0214)
-#define IMX376_DGTL_GAIN_MIN		0
-#define IMX376_DGTL_GAIN_MAX		4096	/* Max = 0xFFF */
-#define IMX376_DGTL_GAIN_DEFAULT	1024
+/* Digital gain in u8.8 fixed point: 0x0100 is 1x */
+#define IMX376_DGTL_GAIN_MIN		0x0100
+#define IMX376_DGTL_GAIN_MAX		0x0fff
+#define IMX376_DGTL_GAIN_DEFAULT	0x0100
 #define IMX376_DGTL_GAIN_STEP		1
 
 /* HDR control */
