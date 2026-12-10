@@ -372,6 +372,8 @@ static int mt6785_afe_dsp_hw_free(struct snd_pcm_substream *substream,
 	if (!dsp->ring.area)
 		return 0;
 
+	/* The firmware may still finish a block in the rings. */
+	mt6785_adsp_voice_sync(dsp->adsp);
 	mt6785_afe_dsp_free_ring(afe, dsp);
 	return mtk_afe_fe_hw_free(substream, dai);
 }
@@ -381,6 +383,11 @@ static int mt6785_afe_dsp_prepare(struct snd_pcm_substream *substream,
 {
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
 	struct mt6785_afe_dsp *dsp = mt6785_afe_dsp_of(afe);
+	int ret;
+
+	ret = mt6785_adsp_voice_sync(dsp->adsp);
+	if (ret)
+		return ret;
 
 	if (dsp->ref.area && !dsp->ref_routed) {
 		mt6785_afe_dsp_ref_route(afe, true);

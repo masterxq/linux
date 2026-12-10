@@ -38,6 +38,7 @@ void mt6785_adsp_voice_close(struct mt6785_adsp *dsp);
 int mt6785_adsp_voice_start(struct mt6785_adsp *dsp,
 			    const struct mt6785_adsp_voice_stream *stream);
 void mt6785_adsp_voice_stop(struct mt6785_adsp *dsp);
+int mt6785_adsp_voice_sync(struct mt6785_adsp *dsp);
 void mt6785_adsp_voice_produced(struct mt6785_adsp *dsp, u32 frames, u32 render_frames);
 u32 mt6785_adsp_voice_position(struct mt6785_adsp *dsp);
 #else
@@ -62,6 +63,12 @@ static inline int mt6785_adsp_voice_start(struct mt6785_adsp *dsp,
 }
 
 static inline void mt6785_adsp_voice_stop(struct mt6785_adsp *dsp) { }
+
+static inline int mt6785_adsp_voice_sync(struct mt6785_adsp *dsp)
+{
+	return 0;
+}
+
 static inline void mt6785_adsp_voice_produced(struct mt6785_adsp *dsp, u32 frames,
 					      u32 render_frames) { }
 
