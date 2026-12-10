@@ -55,4 +55,17 @@
 #define I_DL7_CH2 (47 - I_32_OFFSET)
 #define I_DL8_CH1 (48 - I_32_OFFSET)
 #define I_DL8_CH2 (49 - I_32_OFFSET)
+
+/*
+ * Out ports, numbered like their AFE_CONNn/AFE_CONNn_1 registers; bit n of
+ * AFE_CONN_RS (n - 32 of AFE_CONN_RS_1) shifts the sum at out port n right by
+ * one bit.
+ */
+#define O_AWB_CH1 5
+#define O_AWB_CH2 6
+#define O_AWB2_CH1 38
+#define O_AWB2_CH2 39
+#define O_SRC_1_IN_CH1 40
+#define O_SRC_1_IN_CH2 41
+#define O_32_OFFSET 32
 #endif
