@@ -53,6 +53,10 @@ struct mt6785_voice_mailbox {
 	u32 overruns;		/* firmware: input blocks skipped */
 	u32 cycles;		/* firmware: most core cycles spent on one block */
 	u32 tick;		/* host: core cycles per millisecond, 0 to poll without sleeping */
+	u32 render_addr;	/* host: mono echo reference ring, 0 for none */
+	u32 render_frames;	/* host: echo reference ring length */
+	u32 render_produced;	/* host: frames written to the echo reference ring */
+	u32 render_consumed;	/* firmware: echo reference frames processed */
 };
 
 /*
@@ -110,6 +114,8 @@ struct mt6785_adsp {
 	u32 voice_generation;
 	/* Snapshot of the last stopped stream */
 	u32 voice_blocks;
+	u32 voice_render_blocks;
+	u32 voice_render_frames;
 	u32 voice_overruns;
 	u32 voice_cycles;
 	u32 voice_status;
@@ -607,6 +613,10 @@ int mt6785_adsp_voice_start(struct mt6785_adsp *dsp,
 	if (!stream->frames || stream->frames % MT6785_ADSP_VOICE_BLOCK ||
 	    stream->input_addr % 4 || stream->output_addr % 4)
 		return -EINVAL;
+	if (stream->render_addr &&
+	    (!stream->render_frames || stream->render_frames % MT6785_ADSP_VOICE_BLOCK ||
+	     stream->render_addr % 4))
+		return -EINVAL;
 
 	if (!++dsp->voice_generation)
 		++dsp->voice_generation;
@@ -619,6 +629,10 @@ int mt6785_adsp_voice_start(struct mt6785_adsp *dsp,
 	writel(0, &mailbox->position);
 	writel(0, &mailbox->overruns);
 	writel(0, &mailbox->cycles);
+	writel(stream->render_addr, &mailbox->render_addr);
+	writel(stream->render_addr ? stream->render_frames : 0, &mailbox->render_frames);
+	writel(0, &mailbox->render_produced);
+	writel(0, &mailbox->render_consumed);
 	/* The firmware reads the stream description after the generation. */
 	writel(dsp->voice_generation, &mailbox->control);
 	return 0;
@@ -649,15 +663,23 @@ void mt6785_adsp_voice_stop(struct mt6785_adsp *dsp)
 	dsp->voice_status = status;
 
 	dsp->voice_blocks = readl(&mailbox->consumed) / MT6785_ADSP_VOICE_BLOCK;
+	dsp->voice_render_blocks = readl(&mailbox->render_consumed) / MT6785_ADSP_VOICE_BLOCK;
+	dsp->voice_render_frames = readl(&mailbox->render_produced);
 	dsp->voice_overruns = readl(&mailbox->overruns);
 	dsp->voice_cycles = readl(&mailbox->cycles);
 }
 EXPORT_SYMBOL_GPL(mt6785_adsp_voice_stop);
 
-void mt6785_adsp_voice_produced(struct mt6785_adsp *dsp, u32 frames)
+void mt6785_adsp_voice_produced(struct mt6785_adsp *dsp, u32 frames, u32 render_frames)
 {
 	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
 
+	/*
+	 * The firmware hands all complete echo reference blocks to the echo
+	 * canceller before it processes a microphone block: publish the echo
+	 * reference first.
+	 */
+	writel(render_frames, &mailbox->render_produced);
 	writel(frames, &mailbox->produced);
 }
 EXPORT_SYMBOL_GPL(mt6785_adsp_voice_produced);
@@ -674,9 +696,11 @@ static int mt6785_voice_stats_show(struct seq_file *m, void *unused)
 {
 	struct mt6785_adsp *dsp = m->private;
 
-	seq_printf(m, "clock: %lu\nblocks: %u\noverruns: %u\ncycles per block: %u\nstatus: %#x\n",
-		   clk_get_rate(dsp->mux_clk), dsp->voice_blocks, dsp->voice_overruns,
-		   dsp->voice_cycles, dsp->voice_status);
+	seq_printf(m, "clock: %lu\nblocks: %u\nrender frames: %u\nrender blocks: %u\n"
+		   "overruns: %u\ncycles per block: %u\nstatus: %#x\n",
+		   clk_get_rate(dsp->mux_clk), dsp->voice_blocks, dsp->voice_render_frames,
+		   dsp->voice_render_blocks, dsp->voice_overruns, dsp->voice_cycles,
+		   dsp->voice_status);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mt6785_voice_stats);
