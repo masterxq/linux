@@ -39,3 +39,4 @@
 #include "mt6785-motorola-lisbon-iommu.dtsi"
 #include "mt6785-motorola-lisbon-mdp.dtsi"
 #include "mt6785-motorola-lisbon-sd.dtsi"
+#include "mt6785-motorola-lisbon-adsp.dtsi"
