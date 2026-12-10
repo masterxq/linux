@@ -65,6 +65,14 @@ config INGENIC_VPU_RPROC
 	  This can be either built-in or a loadable module.
 	  If unsure say N.
 
+config MT6785_ADSP
+	tristate "MediaTek MT6785 HiFi3 audio DSP"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF && COMMON_CLK
+	select MFD_SYSCON
+	help
+	  Attach to the bootloader-loaded HiFi3 audio DSP on the MT6785.
+
 config MTK_SCP
 	tristate "Mediatek SCP support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

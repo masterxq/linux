@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __MT6785_ADSP_REGS_H
+#define __MT6785_ADSP_REGS_H
+
+#include <linux/bits.h>
+
+/* Infrastructure bus access to the HiFi3 configuration and TCM windows. */
+#define MT6785_ADSP_INFRA_WAY		0x240
+#define MT6785_ADSP_INFRA_WAY_EN	BIT(13)
+
+#define MT6785_ADSP_RESET		0x0000
+#define MT6785_ADSP_RESET_MASK		(BIT(4) | BIT(0))
+#define MT6785_ADSP_IO			0x0008
+#define MT6785_ADSP_RUNSTALL		BIT(31)
+#define MT6785_ADSP_HOST_IRQ_CLR	0x0038
+#define MT6785_ADSP_HOST_IRQ		BIT(0)
+#define MT6785_ADSP_DDR_REQ		0x0044
+#define MT6785_ADSP_DDR_EN		BIT(0)
+#define MT6785_ADSP_SPM_REQ		0x0048
+#define MT6785_ADSP_SPM_RESOURCES	GENMASK(3, 0)
+#define MT6785_ADSP_SPM_ACK		0x004c
+#define MT6785_ADSP_SPM_ACK_DDR		BIT(4)
+#define MT6785_ADSP_SPM_WAKE		0x005c
+#define MT6785_ADSP_SPM_WAKE_EN		BIT(0)
+#define MT6785_ADSP_WDT		0x007c
+#define MT6785_ADSP_WDT_EN		BIT(31)
+
+/* End-relative offsets in the data TCM. */
+#define MT6785_ADSP_MPU_END_OFFSET	0x0020
+#define MT6785_ADSP_RX_END_OFFSET	0x0280
+#define MT6785_ADSP_IPI_BYTES		288
+#define MT6785_ADSP_IPI_READY		13
+#define MT6785_ADSP_CORE_ID		0
+#define MT6785_ADSP_ITCM_BYTES		0x9000
+#define MT6785_ADSP_DTCM_BYTES		0x8000
+
+#endif
