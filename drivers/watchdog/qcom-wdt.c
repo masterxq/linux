@@ -59,6 +59,11 @@ static void __iomem *wdt_addr(struct qcom_wdt *wdt, enum wdt_reg reg)
 	return wdt->base + wdt->layout[reg];
 }
 
+static bool early_enable;
+module_param(early_enable, bool, 0444);
+MODULE_PARM_DESC(early_enable,
+		 "Watchdog is started at probe and kept alive by the kernel until user space opens it (default=false)");
+
 static inline
 struct qcom_wdt *to_qcom_wdt(struct watchdog_device *wdd)
 {
@@ -256,6 +261,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	const struct qcom_wdt_match_data *data;
 	u32 percpu_offset;
 	int irq, ret;
+	bool running;
 	struct clk *clk;
 
 	data = of_device_get_match_data(dev);
@@ -346,9 +352,15 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 	 * If WDT is already running, call WDT start which
 	 * will stop the WDT, set timeouts as bootloader
 	 * might use different ones and set running bit
-	 * to inform the WDT subsystem to ping the WDT
+	 * to inform the WDT subsystem to ping the WDT.
+	 * With early_enable the WDT is started here as well, so that a
+	 * system that hangs before user space takes over the watchdog
+	 * still gets reset by the bite.
 	 */
-	if (qcom_wdt_is_running(&wdt->wdd)) {
+	running = qcom_wdt_is_running(&wdt->wdd);
+	if (running || early_enable) {
+		dev_dbg(dev, "starting the watchdog at probe (%s)\n",
+			running ? "left running" : "early_enable");
 		qcom_wdt_start(&wdt->wdd);
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 	}
