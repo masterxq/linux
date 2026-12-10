@@ -28,7 +28,7 @@
 #define MT6785_ADSP_SUSPEND_TIMEOUT_MS	2000
 #define MT6785_ADSP_IPI_TIMEOUT_US	1000
 #define MT6785_ADSP_SPM_TIMEOUT_US	10000
-#define MT6785_VOICE_STOP_TIMEOUT_US	2000
+#define MT6785_VOICE_STOP_TIMEOUT_US	50000
 #define MT6785_VOIP_FIRMWARE		"mediatek/mt6785-voip.bin"
 
 static bool native_voip;
@@ -112,6 +112,8 @@ struct mt6785_adsp {
 	struct rproc *rproc;
 	atomic_t voice_open;
 	u32 voice_generation;
+	/* Stopped by the host, firmware not yet seen idle */
+	bool voice_stopping;
 	/* Snapshot of the last stopped stream */
 	u32 voice_blocks;
 	u32 voice_render_blocks;
@@ -458,6 +460,7 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 			goto halt;
 		}
 
+		WRITE_ONCE(dsp->voice_stopping, false);
 		WRITE_ONCE(dsp->running, true);
 		dev_info(&rproc->dev, "HiFi3 voice firmware is ready\n");
 		return 0;
@@ -610,6 +613,8 @@ int mt6785_adsp_voice_start(struct mt6785_adsp *dsp,
 
 	if (!READ_ONCE(dsp->running))
 		return -EIO;
+	if (READ_ONCE(dsp->voice_stopping))
+		return -EBUSY;
 	if (!stream->frames || stream->frames % MT6785_ADSP_VOICE_BLOCK ||
 	    stream->input_addr % 4 || stream->output_addr % 4)
 		return -EINVAL;
@@ -639,14 +644,33 @@ int mt6785_adsp_voice_start(struct mt6785_adsp *dsp,
 }
 EXPORT_SYMBOL_GPL(mt6785_adsp_voice_start);
 
+/*
+ * Ask the firmware to stop the stream. It finishes the block in progress
+ * first: mt6785_adsp_voice_sync() waits for that before the rings may be
+ * reused or freed.
+ */
 void mt6785_adsp_voice_stop(struct mt6785_adsp *dsp)
 {
 	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
-	u32 status;
 
 	writel(0, &mailbox->control);
-	if (readl_poll_timeout_atomic(&mailbox->status, status, !status, 5,
-				      MT6785_VOICE_STOP_TIMEOUT_US)) {
+	WRITE_ONCE(dsp->voice_stopping, true);
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_voice_stop);
+
+/* Wait until a stopped stream no longer accesses its rings. May sleep. */
+int mt6785_adsp_voice_sync(struct mt6785_adsp *dsp)
+{
+	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
+	u32 status;
+	int ret;
+
+	if (!READ_ONCE(dsp->voice_stopping))
+		return 0;
+
+	ret = readl_poll_timeout(&mailbox->status, status, !status, 100,
+				 MT6785_VOICE_STOP_TIMEOUT_US);
+	if (ret) {
 		u32 kind = FIELD_GET(MT6785_VOICE_FAULT_KIND, status);
 
 		if (kind == MT6785_VOICE_FAULT_RUNTIME || kind == MT6785_VOICE_FAULT_EXCEPTION)
@@ -667,8 +691,13 @@ void mt6785_adsp_voice_stop(struct mt6785_adsp *dsp)
 	dsp->voice_render_frames = readl(&mailbox->render_produced);
 	dsp->voice_overruns = readl(&mailbox->overruns);
 	dsp->voice_cycles = readl(&mailbox->cycles);
+
+	/* A firmware that does not stop keeps the rings: never start a stream on them again. */
+	if (!ret)
+		WRITE_ONCE(dsp->voice_stopping, false);
+	return ret;
 }
-EXPORT_SYMBOL_GPL(mt6785_adsp_voice_stop);
+EXPORT_SYMBOL_GPL(mt6785_adsp_voice_sync);
 
 void mt6785_adsp_voice_produced(struct mt6785_adsp *dsp, u32 frames, u32 render_frames)
 {
