@@ -55,4 +55,8 @@
 #define MT6785_ADSP_ITCM_BYTES		0x9000
 #define MT6785_ADSP_DTCM_BYTES		0x8000
 
+/* Shared DTCM window used by the voice processing firmware. */
+#define MT6785_VOICE_MBOX_OFFSET	0x6000
+#define MT6785_VOICE_MBOX_VERSION	0x32504956
+
 #endif

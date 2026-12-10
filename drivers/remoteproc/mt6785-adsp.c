@@ -3,16 +3,19 @@
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/remoteproc.h>
+#include <linux/remoteproc/mt6785-adsp.h>
 #include <linux/unaligned.h>
 
 #include "mt6785-adsp-regs.h"
@@ -21,6 +24,27 @@
 #define MT6785_ADSP_SUSPEND_TIMEOUT_MS	2000
 #define MT6785_ADSP_IPI_TIMEOUT_US	1000
 #define MT6785_ADSP_SPM_TIMEOUT_US	10000
+#define MT6785_VOICE_STOP_TIMEOUT_US	2000
+#define MT6785_VOIP_FIRMWARE		"mediatek/mt6785-voip.bin"
+
+static bool native_voip;
+module_param(native_voip, bool, 0444);
+MODULE_PARM_DESC(native_voip, "Use the native voice processing firmware");
+MODULE_FIRMWARE(MT6785_VOIP_FIRMWARE);
+
+/* Voice firmware mailbox in the data TCM. */
+struct mt6785_voice_mailbox {
+	u32 version;		/* firmware: set once it serves the mailbox */
+	u32 control;		/* host: stream generation, 0 when stopped */
+	u32 status;		/* firmware: generation it runs, 0 when idle */
+	u32 input_addr;		/* host: stereo microphone ring */
+	u32 output_addr;	/* host: mono result ring */
+	u32 frames;		/* host: ring length */
+	u32 produced;		/* host: frames written to the input ring */
+	u32 consumed;		/* firmware: frames written to the output ring */
+	u32 position;		/* firmware: output ring position of consumed */
+	u32 overruns;		/* firmware: input blocks skipped */
+};
 
 struct mt6785_adsp_mpu {
 	__le32 text_addr;
@@ -61,6 +85,9 @@ struct mt6785_adsp {
 	void *dtcm_image;
 	struct completion boot_done;
 	struct completion suspend_done;
+	struct rproc *rproc;
+	atomic_t voice_open;
+	u32 voice_generation;
 	int ipc_irq;
 	int wdt_irq;
 	bool wdt_fired;
@@ -170,10 +197,37 @@ static void mt6785_adsp_disable_clocks(struct mt6785_adsp *dsp)
 	regmap_clear_bits(dsp->infra, MT6785_ADSP_INFRA_WAY, MT6785_ADSP_INFRA_WAY_EN);
 }
 
+static int mt6785_voip_load(struct rproc *rproc)
+{
+	struct mt6785_adsp *dsp = rproc->priv;
+	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
+	const struct firmware *fw;
+	unsigned int i;
+	int ret;
+
+	ret = request_firmware_direct(&fw, MT6785_VOIP_FIRMWARE, rproc->dev.parent);
+	if (ret)
+		return ret;
+
+	if (!fw->size || fw->size > MT6785_ADSP_ITCM_BYTES || !IS_ALIGNED(fw->size, 4)) {
+		ret = -EINVAL;
+		goto release;
+	}
+
+	/* The TCMs take no byte writes: copy whole 32-bit words. */
+	for (i = 0; i < sizeof(*mailbox) / sizeof(u32); i++)
+		writel(0, (u32 __iomem *)mailbox + i);
+	__iowrite32_copy(dsp->itcm, fw->data, fw->size / sizeof(u32));
+release:
+	release_firmware(fw);
+	return ret;
+}
+
 static int mt6785_adsp_attach(struct rproc *rproc)
 {
 	struct mt6785_adsp *dsp = rproc->priv;
 	struct mt6785_adsp_mpu mpu;
+	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
 	void __iomem *info = dsp->dtcm + MT6785_ADSP_DTCM_BYTES - MT6785_ADSP_MPU_END_OFFSET;
 	void __iomem *time = dsp->dtcm + MT6785_ADSP_DTCM_BYTES -
 			     MT6785_ADSP_TIMESYNC_END_OFFSET;
@@ -241,6 +295,12 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 	mpu.shared_addr = cpu_to_le32(dsp->shared->base);
 	mpu.shared_size = cpu_to_le32(dsp->shared->size);
 	memcpy_toio(info, &mpu, sizeof(mpu));
+	if (native_voip) {
+		ret = mt6785_voip_load(rproc);
+		if (ret)
+			goto disable_clocks;
+	}
+
 	writel(MT6785_ADSP_HOST_IRQ, dsp->cfg + MT6785_ADSP_HOST_IRQ_CLR);
 	reinit_completion(&dsp->boot_done);
 	WRITE_ONCE(dsp->wdt_fired, false);
@@ -257,6 +317,20 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 	}
 
 	mt6785_adsp_update(dsp, MT6785_ADSP_IO, MT6785_ADSP_RUNSTALL, false);
+	if (native_voip) {
+		ret = readl_poll_timeout(&mailbox->version, ack, ack == MT6785_VOICE_MBOX_VERSION,
+					 25, MT6785_ADSP_SPM_TIMEOUT_US);
+		if (ret) {
+			dev_err(&rproc->dev, "Voice firmware timeout at PC %#x\n",
+				readl(dsp->cfg + MT6785_ADSP_DEBUG_PC));
+			goto halt;
+		}
+
+		WRITE_ONCE(dsp->running, true);
+		dev_info(&rproc->dev, "HiFi3 voice firmware is ready\n");
+		return 0;
+	}
+
 	if (!wait_for_completion_timeout(&dsp->boot_done,
 					 msecs_to_jiffies(MT6785_ADSP_BOOT_TIMEOUT_MS))) {
 		dev_err(&rproc->dev,
@@ -286,6 +360,10 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 
 halt:
 	mt6785_adsp_halt(dsp);
+	if (native_voip) {
+		memcpy_toio(dsp->itcm, dsp->itcm_image, MT6785_ADSP_ITCM_BYTES);
+		memcpy_toio(dsp->dtcm, dsp->dtcm_image, MT6785_ADSP_DTCM_BYTES);
+	}
 disable_clocks:
 	mt6785_adsp_disable_clocks(dsp);
 	return ret;
@@ -299,6 +377,10 @@ static int mt6785_adsp_stop(struct rproc *rproc)
 	struct mt6785_adsp *dsp = rproc->priv;
 
 	mt6785_adsp_halt(dsp);
+	if (native_voip) {
+		memcpy_toio(dsp->itcm, dsp->itcm_image, MT6785_ADSP_ITCM_BYTES);
+		memcpy_toio(dsp->dtcm, dsp->dtcm_image, MT6785_ADSP_DTCM_BYTES);
+	}
 	mt6785_adsp_disable_clocks(dsp);
 	WRITE_ONCE(dsp->running, false);
 	return 0;
@@ -311,6 +393,9 @@ static int mt6785_adsp_detach(struct rproc *rproc)
 			       MT6785_ADSP_STATUS_END_OFFSET;
 	u32 state, idle = MT6785_ADSP_SLEEP_WFI | MT6785_ADSP_SLEEP_AXI_IDLE;
 	int ret;
+
+	if (native_voip)
+		return mt6785_adsp_stop(rproc);
 
 	if (!READ_ONCE(dsp->wdt_fired)) {
 		reinit_completion(&dsp->suspend_done);
@@ -342,6 +427,112 @@ static const struct rproc_ops mt6785_adsp_ops = {
 	.detach = mt6785_adsp_detach,
 	.stop = mt6785_adsp_stop,
 };
+
+struct mt6785_adsp *mt6785_adsp_get(struct device_node *np)
+{
+	struct platform_device *pdev;
+	struct mt6785_adsp *dsp;
+
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	dsp = platform_get_drvdata(pdev);
+	if (!dsp || !native_voip) {
+		put_device(&pdev->dev);
+		return ERR_PTR(dsp ? -EOPNOTSUPP : -EPROBE_DEFER);
+	}
+
+	return dsp;
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_get);
+
+void mt6785_adsp_put(struct mt6785_adsp *dsp)
+{
+	put_device(dsp->rproc->dev.parent);
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_put);
+
+int mt6785_adsp_voice_open(struct mt6785_adsp *dsp)
+{
+	int ret;
+
+	if (atomic_cmpxchg(&dsp->voice_open, 0, 1))
+		return -EBUSY;
+
+	ret = rproc_boot(dsp->rproc);
+	if (ret)
+		atomic_set(&dsp->voice_open, 0);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_voice_open);
+
+void mt6785_adsp_voice_close(struct mt6785_adsp *dsp)
+{
+	rproc_detach(dsp->rproc);
+	atomic_set(&dsp->voice_open, 0);
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_voice_close);
+
+int mt6785_adsp_voice_start(struct mt6785_adsp *dsp,
+			    const struct mt6785_adsp_voice_stream *stream)
+{
+	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
+
+	if (!READ_ONCE(dsp->running))
+		return -EIO;
+	if (!stream->frames || stream->frames % MT6785_ADSP_VOICE_BLOCK ||
+	    stream->input_addr % 4 || stream->output_addr % 4)
+		return -EINVAL;
+
+	if (!++dsp->voice_generation)
+		++dsp->voice_generation;
+
+	writel(stream->input_addr, &mailbox->input_addr);
+	writel(stream->output_addr, &mailbox->output_addr);
+	writel(stream->frames, &mailbox->frames);
+	writel(0, &mailbox->produced);
+	writel(0, &mailbox->consumed);
+	writel(0, &mailbox->position);
+	writel(0, &mailbox->overruns);
+	/* The firmware reads the stream description after the generation. */
+	writel(dsp->voice_generation, &mailbox->control);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_voice_start);
+
+void mt6785_adsp_voice_stop(struct mt6785_adsp *dsp)
+{
+	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
+	u32 status;
+
+	writel(0, &mailbox->control);
+	if (readl_poll_timeout_atomic(&mailbox->status, status, !status, 5,
+				      MT6785_VOICE_STOP_TIMEOUT_US))
+		dev_warn_ratelimited(&dsp->rproc->dev, "Voice firmware did not stop at PC %#x\n",
+				     readl(dsp->cfg + MT6785_ADSP_DEBUG_PC));
+	else if (readl(&mailbox->overruns))
+		dev_dbg(&dsp->rproc->dev, "Voice firmware skipped %u input blocks\n",
+			readl(&mailbox->overruns));
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_voice_stop);
+
+void mt6785_adsp_voice_produced(struct mt6785_adsp *dsp, u32 frames)
+{
+	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
+
+	writel(frames, &mailbox->produced);
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_voice_produced);
+
+u32 mt6785_adsp_voice_position(struct mt6785_adsp *dsp)
+{
+	struct mt6785_voice_mailbox __iomem *mailbox = dsp->dtcm + MT6785_VOICE_MBOX_OFFSET;
+
+	return readl(&mailbox->position);
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_voice_position);
 
 static int mt6785_adsp_probe(struct platform_device *pdev)
 {
@@ -439,10 +630,17 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to request watchdog IRQ\n");
 
-	platform_set_drvdata(pdev, dsp);
 	rproc->state = RPROC_DETACHED;
 	rproc->auto_boot = false;
-	return devm_rproc_add(dev, rproc);
+	rproc->sysfs_read_only = native_voip;
+	dsp->rproc = rproc;
+	atomic_set(&dsp->voice_open, 0);
+	ret = devm_rproc_add(dev, rproc);
+	if (ret)
+		return ret;
+
+	platform_set_drvdata(pdev, dsp);
+	return 0;
 }
 
 static int mt6785_adsp_suspend(struct device *dev)
@@ -464,6 +662,7 @@ static struct platform_driver mt6785_adsp_driver = {
 	.probe = mt6785_adsp_probe,
 	.driver = {
 		.name = "mt6785-adsp",
+		.suppress_bind_attrs = true,
 		.of_match_table = mt6785_adsp_of_match,
 		.pm = pm_sleep_ptr(&mt6785_adsp_pm),
 	},
