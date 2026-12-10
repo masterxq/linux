@@ -7094,7 +7094,7 @@ uint32_t wlanConnac3XDownloadBufferBin(struct ADAPTER *prAdapter)
 				goto label_exit;
 			}
 			if(strcmp(aucEeprom, (uint8_t*) "EEPROM_MT7903.bin") == 0)
-				strncpy(aucEeprom, (uint8_t*) "BELLWETHER_EEPROM.bin", 32);
+				kalStrnCpy(aucEeprom, (uint8_t*) "BELLWETHER_EEPROM.bin", 32);
 
 			DBGLOG(INIT, INFO, "gen BIN file name '%s' success\n", aucEeprom);
 		} else if (prChipInfo->constructBufferBinFileName(

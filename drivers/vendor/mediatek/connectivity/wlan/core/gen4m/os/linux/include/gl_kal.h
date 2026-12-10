@@ -1173,7 +1173,20 @@ static inline void kalCfg80211VendorEvent(void *pvPacket)
 
 /* string operation */
 #define kalStrCpy(dest, src)               strcpy(dest, src)
-#define kalStrnCpy(dest, src, n)           strncpy(dest, src, n)
+/*
+ * strncpy() semantics: copy at most n bytes, fill the rest with zeros, no
+ * terminator when src is n bytes or longer
+ */
+static inline char *kalStrnCpy(char *dest, const char *src, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n && src[i]; i++)
+		dest[i] = src[i];
+	for (; i < n; i++)
+		dest[i] = '\0';
+	return dest;
+}
 #define kalStrCmp(ct, cs)                  strcmp(ct, cs)
 #define kalStrnCmp(ct, cs, n)              strncmp(ct, cs, n)
 #define kalStrChr(s, c)                    strchr(s, c)

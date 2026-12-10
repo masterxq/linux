@@ -158,7 +158,6 @@ ccflags-y += -I$(src)/wlan_service/glue/osal/include
 ccflags-y += -I$(src)/wlan_service/glue/hal/include
 ccflags-y += -I$(CONNECTIVITY_ROOT)/compat/include
 ccflags-y += -I$(CONNECTIVITY_ROOT)/compat/include-linux
-ccflags-y += -include $(CONNECTIVITY_ROOT)/compat/compat.h
 
 # vendor code: keep the build quiet about vendor style
 ccflags-y += -Wno-unused-value -Wno-unused-result -Wno-format \
