@@ -190,15 +190,7 @@ u_int8_t wlan_perf_monitor_force_enable = TRUE;
 u_int8_t wlan_perf_monitor_force_enable = FALSE;
 #endif
 
-static int wlan_fb_notifier_callback(struct notifier_block
-				*self, unsigned long event, void *data);
-
 void *wlan_fb_notifier_priv_data;
-#if IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
-static struct notifier_block wlan_fb_notifier = {
-	.notifier_call = wlan_fb_notifier_callback
-};
-#endif
 
 static struct miscdevice wlan_object;
 
@@ -12886,144 +12878,18 @@ int32_t kalPerMonSetForceEnableFlag(uint8_t uFlag)
 	return 0;
 }
 
-#if CFG_MTK_ANDROID_WMT && \
-	KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
-enum ENUM_WLAN_FB_EVENT kalGetMtkDispEvent(const uint8_t *fn,
-	unsigned long event, void *data)
-{
-	int32_t blank = 0;
-	int32_t *pData = (int32_t *)data;
-	enum ENUM_WLAN_FB_EVENT eEvent = WLAN_FB_EVENT_IGNORE;
-
-	if (event != MTK_DISP_EARLY_EVENT_BLANK)
-		goto end;
-
-	blank = *pData;
-
-	if (blank == MTK_DISP_BLANK_UNBLANK)
-		eEvent = WLAN_FB_EVENT_UNBLANK;
-	else if (blank == MTK_DISP_BLANK_POWERDOWN)
-		eEvent = WLAN_FB_EVENT_POWERDOWN;
-
-	/* use KAL_TRACE to print caller (request by mtk disp owner) */
-	DBGLOG(SW4, INFO, "%s: event[%lu], blank[%d] eEvent[%u]\n",
-		fn, event, blank, eEvent);
-end:
-	return eEvent;
-}
-#else /* CFG_MTK_ANDROID_WMT */
-enum ENUM_WLAN_FB_EVENT kalGetFbEvent(const uint8_t *fn,
-	unsigned long event, void *data)
-{
-	int32_t blank = 0;
-	struct fb_event *evdata = data;
-	enum ENUM_WLAN_FB_EVENT eEvent = WLAN_FB_EVENT_IGNORE;
-
-	if (event != FB_EVENT_BLANK)
-		goto end;
-
-	blank = *(int32_t *)evdata->data;
-
-	if (blank == FB_BLANK_UNBLANK)
-		eEvent = WLAN_FB_EVENT_UNBLANK;
-	else if (blank == FB_BLANK_POWERDOWN)
-		eEvent = WLAN_FB_EVENT_POWERDOWN;
-
-	/* use KAL_TRACE to print caller (request by mtk disp owner) */
-	DBGLOG(SW4, INFO, "%s: event[%lu] blank[%d] eEvent[%u]\n",
-		fn, event, blank, eEvent);
-end:
-	return eEvent;
-}
-#endif /* CFG_MTK_ANDROID_WMT */
-
-static int wlan_fb_notifier_callback(struct notifier_block
-				     *self, unsigned long event, void *data)
-{
-	struct GLUE_INFO *prGlueInfo = (struct GLUE_INFO *)
-				       wlan_fb_notifier_priv_data;
-	enum ENUM_WLAN_FB_EVENT eEvent = WLAN_FB_EVENT_IGNORE;
-
-	if (!prGlueInfo)
-		goto end;
-
-#if CFG_MTK_ANDROID_WMT && \
-	KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
-	eEvent = kalGetMtkDispEvent(__func__, event, data);
-#else /* CFG_MTK_ANDROID_WMT */
-	eEvent = kalGetFbEvent(__func__, event, data);
-#endif /* CFG_MTK_ANDROID_WMT */
-
-	if (eEvent == WLAN_FB_EVENT_IGNORE)
-		goto end;
-
-	if (kalHaltTryLock())
-		goto end;
-
-	if (kalIsHalted()) {
-		kalHaltUnlock();
-		goto end;
-	}
-
-	if (!wlanIsDriverReady(prGlueInfo, WLAN_DRV_READY_CHECK_WLAN_ON |
-			WLAN_DRV_READY_CHECK_RESET)) {
-		DBGLOG(REQ, WARN, "driver is not ready\n");
-		return 0;
-	}
-
-	switch (eEvent) {
-	case WLAN_FB_EVENT_UNBLANK:
-		kalSetPerMonEnable(prGlueInfo);
-		wlan_fb_power_down = FALSE;
-		break;
-	case WLAN_FB_EVENT_POWERDOWN:
-		wlan_fb_power_down = TRUE;
-		if (!wlan_perf_monitor_force_enable)
-			kalSetPerMonDisable(prGlueInfo);
-		break;
-	default:
-		break;
-	}
-
-	kalHaltUnlock();
-	DBGLOG(SW4, INFO, "%s: end\n", __func__);
-end:
-	return 0;
-}
-
 int32_t kalFbNotifierReg(struct GLUE_INFO *prGlueInfo)
 {
+	/* there is no display blank notifier to register with */
 	int32_t i4Ret = -1;
 
 	wlan_fb_notifier_priv_data = prGlueInfo;
-
-#if IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
-#if CFG_MTK_ANDROID_WMT && \
-	KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
-	i4Ret = mtk_disp_notifier_register("wlan_fb_notifier",
-			&wlan_fb_notifier);
-#else
-	i4Ret = fb_register_client(&wlan_fb_notifier);
-#endif
-#endif
-	if (i4Ret)
-		DBGLOG(SW4, WARN, "Register wlan_fb_notifier failed:%d\n",
-		       i4Ret);
-	else
-		DBGLOG(SW4, TRACE, "Register wlan_fb_notifier succeed\n");
+	DBGLOG(SW4, WARN, "Register wlan_fb_notifier failed:%d\n", i4Ret);
 	return i4Ret;
 }
 
 void kalFbNotifierUnReg(void)
 {
-#if IS_ENABLED(CONFIG_DRM_MEDIATEK_V2)
-#if CFG_MTK_ANDROID_WMT && \
-	KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
-	mtk_disp_notifier_unregister(&wlan_fb_notifier);
-#else
-	fb_unregister_client(&wlan_fb_notifier);
-#endif
-#endif
 	wlan_fb_notifier_priv_data = NULL;
 }
 
