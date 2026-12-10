@@ -1956,9 +1956,12 @@ static int imx519_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get regulators\n");
 
-	/* Request optional enable pin */
+	/* Request the optional reset pin, holding the sensor in reset */
 	imx519->reset_gpio = devm_gpiod_get_optional(dev, "reset",
 						     GPIOD_OUT_HIGH);
+	if (IS_ERR(imx519->reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(imx519->reset_gpio),
+				     "failed to get reset gpio\n");
 
 	/*
 	 * The sensor must be powered for imx519_identify_module()
