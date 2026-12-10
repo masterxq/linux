@@ -560,7 +560,8 @@ static void ath10k_htc_control_rx_complete(struct ath10k *ar,
 		htc->htc_ops.target_send_suspend_complete(ar);
 		break;
 	default:
-		ath10k_warn(ar, "ignoring unsolicited htc ep0 event\n");
+		ath10k_warn(ar, "ignoring unsolicited htc ep0 event %u\n",
+			    __le16_to_cpu(msg->hdr.message_id));
 		break;
 	}
 
