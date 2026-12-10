@@ -1263,13 +1263,8 @@ static int wcd934x_set_sido_input_src(struct wcd934x_codec *wcd, int sido_src)
 	return 0;
 }
 
-static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
+static void wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
 {
-	scoped_guard(mutex, &wcd->sysclk_mutex) {
-		if (++wcd->sysclk_users != 1)
-			return 0;
-	}
-
 	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
 			   WCD934X_ANA_BIAS_EN_MASK,
 			   WCD934X_ANA_BIAS_EN);
@@ -1319,17 +1314,10 @@ static int wcd934x_enable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
 	usleep_range(10, 15);
 
 	wcd934x_set_sido_input_src(wcd, SIDO_SOURCE_RCO_BG);
-
-	return 0;
 }
 
-static int wcd934x_disable_ana_bias_and_syclk(struct wcd934x_codec *wcd)
+static void wcd934x_disable_ana_bias_and_sysclk(struct wcd934x_codec *wcd)
 {
-	scoped_guard(mutex, &wcd->sysclk_mutex) {
-		if (--wcd->sysclk_users != 0)
-			return 0;
-	}
-
 	regmap_update_bits(wcd->regmap, WCD934X_CLK_SYS_MCLK_PRG,
 			   WCD934X_EXT_CLK_BUF_EN_MASK |
 			   WCD934X_MCLK_EN_MASK, 0x0);
@@ -1337,38 +1325,51 @@ static int wcd934x_disable_ana_bias_and_syclk(struct wcd934x_codec *wcd)
 			   WCD934X_ANA_BIAS_EN_MASK, 0);
 	regmap_update_bits(wcd->regmap, WCD934X_ANA_BIAS,
 			   WCD934X_ANA_PRECHRG_EN_MASK, 0);
-
-	return 0;
 }
 
+/*
+ * MCLK is reference counted: every user takes and releases its own reference,
+ * the SoundWire master included (wcd934x_swrm_clock()). Each reference holds
+ * the external clock; the codec's internal sysclk follows the first and the
+ * last reference. The digital core drops register writes while MCLK is off,
+ * so the clock must never go off behind the back of a user.
+ *
+ * sysclk_mutex is never held across a clk API call: wcd934x_swrm_clock() runs
+ * as clk prepare callback with the clk prepare lock held.
+ */
 static int __wcd934x_cdc_mclk_enable(struct wcd934x_codec *wcd, bool enable)
 {
-	int ret = 0;
+	int ret;
 
 	if (enable) {
 		ret = clk_prepare_enable(wcd->extclk);
-
 		if (ret) {
-			dev_err(wcd->dev, "%s: ext clk enable failed\n",
-				__func__);
+			dev_err(wcd->dev, "ext clk enable failed: %d\n", ret);
 			return ret;
 		}
-		ret = wcd934x_enable_ana_bias_and_sysclk(wcd);
-	} else {
-		int val;
 
-		regmap_read(wcd->regmap, WCD934X_CDC_CLK_RST_CTRL_SWR_CONTROL,
-			    &val);
+		scoped_guard(mutex, &wcd->sysclk_mutex) {
+			if (!wcd->sysclk_users++) {
+				wcd934x_enable_ana_bias_and_sysclk(wcd);
+				dev_dbg(wcd->dev, "MCLK on\n");
+			}
+		}
 
-		/* Don't disable clock if soundwire using it.*/
-		if (val & WCD934X_CDC_SWR_CLK_EN_MASK)
-			return 0;
-
-		wcd934x_disable_ana_bias_and_syclk(wcd);
-		clk_disable_unprepare(wcd->extclk);
+		return 0;
 	}
 
-	return ret;
+	scoped_guard(mutex, &wcd->sysclk_mutex) {
+		if (WARN_ON(!wcd->sysclk_users))
+			return 0;
+
+		if (!--wcd->sysclk_users) {
+			wcd934x_disable_ana_bias_and_sysclk(wcd);
+			dev_dbg(wcd->dev, "MCLK off\n");
+		}
+	}
+	clk_disable_unprepare(wcd->extclk);
+
+	return 0;
 }
 
 static int wcd934x_codec_enable_mclk(struct snd_soc_dapm_widget *w,
@@ -2450,8 +2451,11 @@ static int wcd934x_mbhc_request_micbias(struct snd_soc_component *component,
 	struct wcd934x_codec *wcd = dev_get_drvdata(component->dev);
 	int ret;
 
-	if (req == MICB_ENABLE)
-		__wcd934x_cdc_mclk_enable(wcd, true);
+	if (req == MICB_ENABLE) {
+		ret = __wcd934x_cdc_mclk_enable(wcd, true);
+		if (ret)
+			return ret;
+	}
 
 	ret = wcd934x_micbias_control(component, micb_num, req, false);
 
@@ -2997,26 +3001,36 @@ static int wcd934x_comp_probe(struct snd_soc_component *component)
 
 	/*
 	 * The digital core drops register writes while MCLK is off, but the
-	 * regmap cache still records them. Keep MCLK running so the init
-	 * sequence below and later mixer/DAPM writes actually reach the codec.
+	 * regmap cache still records them. Keep MCLK running from here until
+	 * the component is removed, so that the init sequence below and every
+	 * later mixer/DAPM write reaches the codec.
 	 */
-	__wcd934x_cdc_mclk_enable(wcd, true);
+	ret = __wcd934x_cdc_mclk_enable(wcd, true);
+	if (ret)
+		goto err_free_clsh;
+
 	wcd934x_comp_init(component);
 
 	for (i = 0; i < NUM_CODEC_DAIS; i++)
 		INIT_LIST_HEAD(&wcd->dai[i].slim_ch_list);
 
-
 	ret = wcd934x_init_dmic(component);
 	if (ret) {
 		dev_err(component->dev, "Failed to Initialize micbias\n");
-		return ret;
+		goto err_mclk;
 	}
 
 	if (wcd934x_mbhc_init(component))
 		dev_err(component->dev, "Failed to Initialize MBHC\n");
 
 	return 0;
+
+err_mclk:
+	__wcd934x_cdc_mclk_enable(wcd, false);
+err_free_clsh:
+	wcd_clsh_ctrl_free(wcd->clsh_ctrl);
+
+	return ret;
 }
 
 static void wcd934x_comp_remove(struct snd_soc_component *comp)
@@ -3024,6 +3038,7 @@ static void wcd934x_comp_remove(struct snd_soc_component *comp)
 	struct wcd934x_codec *wcd = dev_get_drvdata(comp->dev);
 
 	wcd934x_mbhc_deinit(comp);
+	__wcd934x_cdc_mclk_enable(wcd, false);
 	wcd_clsh_ctrl_free(wcd->clsh_ctrl);
 }
 
