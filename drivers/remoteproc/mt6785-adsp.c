@@ -18,6 +18,8 @@
 #include "mt6785-adsp-regs.h"
 
 #define MT6785_ADSP_BOOT_TIMEOUT_MS	1000
+#define MT6785_ADSP_SUSPEND_TIMEOUT_MS	2000
+#define MT6785_ADSP_IPI_TIMEOUT_US	1000
 #define MT6785_ADSP_SPM_TIMEOUT_US	10000
 
 struct mt6785_adsp_mpu {
@@ -58,10 +60,12 @@ struct mt6785_adsp {
 	void *itcm_image;
 	void *dtcm_image;
 	struct completion boot_done;
+	struct completion suspend_done;
 	int ipc_irq;
 	int wdt_irq;
 	bool wdt_fired;
 	bool running;
+	bool suspended;
 };
 
 static void mt6785_adsp_update(struct mt6785_adsp *dsp, u32 offset, u32 mask, bool set)
@@ -76,18 +80,22 @@ static irqreturn_t mt6785_adsp_ipc(int irq, void *data)
 	struct mt6785_adsp *dsp = data;
 	struct mt6785_adsp_ipi msg;
 	void __iomem *rx = dsp->dtcm + MT6785_ADSP_DTCM_BYTES - MT6785_ADSP_RX_END_OFFSET;
-	u32 core;
+	u32 id, len;
 
 	memcpy_fromio(&msg, rx, sizeof(msg));
 	mt6785_adsp_update(dsp, MT6785_ADSP_SPM_WAKE, MT6785_ADSP_SPM_WAKE_EN, false);
 	writel(MT6785_ADSP_HOST_IRQ, dsp->cfg + MT6785_ADSP_HOST_IRQ_CLR);
 
-	if (le32_to_cpu(msg.id) == MT6785_ADSP_IPI_READY &&
-	    le32_to_cpu(msg.len) == sizeof(core)) {
-		core = get_unaligned_le32(msg.payload);
-		if (core == MT6785_ADSP_CORE_ID)
-			complete(&dsp->boot_done);
-	}
+	id = le32_to_cpu(msg.id);
+	len = le32_to_cpu(msg.len);
+	if (len < sizeof(__le32) || len > sizeof(msg.payload) ||
+	    get_unaligned_le32(msg.payload) != MT6785_ADSP_CORE_ID)
+		return IRQ_HANDLED;
+
+	if (id == MT6785_ADSP_IPI_READY)
+		complete(&dsp->boot_done);
+	else if (id == MT6785_ADSP_IPI_SUSPEND)
+		complete(&dsp->suspend_done);
 
 	return IRQ_HANDLED;
 }
@@ -101,9 +109,46 @@ static irqreturn_t mt6785_adsp_watchdog(int irq, void *data)
 	mt6785_adsp_update(dsp, MT6785_ADSP_SPM_WAKE, MT6785_ADSP_SPM_WAKE_EN, false);
 	WRITE_ONCE(dsp->wdt_fired, true);
 	complete(&dsp->boot_done);
+	complete(&dsp->suspend_done);
 	dev_err_ratelimited(&rproc->dev, "HiFi3 watchdog fired\n");
 
 	return IRQ_HANDLED;
+}
+
+static int mt6785_adsp_send(struct mt6785_adsp *dsp, u32 id, u32 value)
+{
+	void __iomem *tx = dsp->dtcm + MT6785_ADSP_DTCM_BYTES -
+			   MT6785_ADSP_RX_END_OFFSET + MT6785_ADSP_IPI_BYTES;
+	struct mt6785_adsp_ipi msg = {
+		.id = cpu_to_le32(id),
+		.len = cpu_to_le32(sizeof(value)),
+	};
+	u32 pending;
+	int ret;
+
+	ret = readl_poll_timeout(dsp->cfg + MT6785_ADSP_SW_INT_SET, pending,
+				 !(pending & MT6785_ADSP_IPI_IRQ), 10,
+				 MT6785_ADSP_IPI_TIMEOUT_US);
+	if (ret)
+		return ret;
+
+	put_unaligned_le32(value, msg.payload);
+	memcpy_toio(tx, &msg, sizeof(msg));
+	writel(MT6785_ADSP_IPI_IRQ, dsp->cfg + MT6785_ADSP_SW_INT_SET);
+	return 0;
+}
+
+static int mt6785_adsp_release_awake(struct mt6785_adsp *dsp)
+{
+	void __iomem *wake = dsp->dtcm + MT6785_ADSP_DTCM_BYTES -
+			     MT6785_ADSP_SYS_EVENT_END_OFFSET;
+	u32 pending;
+
+	writel(MT6785_ADSP_SYS_RELEASE_AWAKE, wake);
+	writel(MT6785_ADSP_SYS_EVENT_IRQ, dsp->cfg + MT6785_ADSP_SW_INT_SET);
+	return readl_poll_timeout(dsp->cfg + MT6785_ADSP_SW_INT_SET, pending,
+				  !(pending & MT6785_ADSP_SYS_EVENT_IRQ), 10,
+				  MT6785_ADSP_IPI_TIMEOUT_US);
 }
 
 static void mt6785_adsp_halt(struct mt6785_adsp *dsp)
@@ -130,6 +175,8 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 	struct mt6785_adsp *dsp = rproc->priv;
 	struct mt6785_adsp_mpu mpu;
 	void __iomem *info = dsp->dtcm + MT6785_ADSP_DTCM_BYTES - MT6785_ADSP_MPU_END_OFFSET;
+	void __iomem *time = dsp->dtcm + MT6785_ADSP_DTCM_BYTES -
+			     MT6785_ADSP_TIMESYNC_END_OFFSET;
 	u32 ack, mask = MT6785_ADSP_SPM_RESOURCES | MT6785_ADSP_SPM_ACK_DDR;
 	int ret;
 
@@ -154,7 +201,15 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 	udelay(1);
 	mt6785_adsp_update(dsp, MT6785_ADSP_RESET, MT6785_ADSP_RESET_MASK, false);
 
-	if (dsp->itcm_image) {
+	if (dsp->suspended) {
+		u32 version = readl(time + MT6785_ADSP_TIMESYNC_VERSION);
+
+		writel(MT6785_ADSP_RESUME_MARK, dsp->cfg + MT6785_ADSP_BOOT_MARK);
+		writel(0, time + MT6785_ADSP_TIMESYNC_FREEZE);
+		writel((version + 1) & MT6785_ADSP_TIMESYNC_VERSION_MASK,
+		       time + MT6785_ADSP_TIMESYNC_VERSION);
+	} else if (dsp->itcm_image) {
+		writel(0, dsp->cfg + MT6785_ADSP_BOOT_MARK);
 		memcpy_toio(dsp->itcm, dsp->itcm_image, MT6785_ADSP_ITCM_BYTES);
 		memcpy_toio(dsp->dtcm, dsp->dtcm_image, MT6785_ADSP_DTCM_BYTES);
 	}
@@ -220,6 +275,11 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 		goto halt;
 	}
 
+	dsp->suspended = false;
+	ret = mt6785_adsp_release_awake(dsp);
+	if (ret)
+		dev_warn(&rproc->dev, "HiFi3 did not acknowledge the wake lock release\n");
+
 	WRITE_ONCE(dsp->running, true);
 	dev_info(&rproc->dev, "HiFi3 is ready\n");
 	return 0;
@@ -234,7 +294,7 @@ disable_way:
 	return ret;
 }
 
-static int mt6785_adsp_detach(struct rproc *rproc)
+static int mt6785_adsp_stop(struct rproc *rproc)
 {
 	struct mt6785_adsp *dsp = rproc->priv;
 
@@ -244,10 +304,43 @@ static int mt6785_adsp_detach(struct rproc *rproc)
 	return 0;
 }
 
+static int mt6785_adsp_detach(struct rproc *rproc)
+{
+	struct mt6785_adsp *dsp = rproc->priv;
+	void __iomem *status = dsp->dtcm + MT6785_ADSP_DTCM_BYTES -
+			       MT6785_ADSP_STATUS_END_OFFSET;
+	u32 state, idle = MT6785_ADSP_SLEEP_WFI | MT6785_ADSP_SLEEP_AXI_IDLE;
+	int ret;
+
+	if (!READ_ONCE(dsp->wdt_fired)) {
+		reinit_completion(&dsp->suspend_done);
+		ret = mt6785_adsp_send(dsp, MT6785_ADSP_IPI_SUSPEND, MT6785_ADSP_CORE_ID);
+		if (ret)
+			return ret;
+
+		if (!wait_for_completion_timeout(&dsp->suspend_done,
+						msecs_to_jiffies(MT6785_ADSP_SUSPEND_TIMEOUT_MS)))
+			return -ETIMEDOUT;
+	}
+
+	if (!READ_ONCE(dsp->wdt_fired)) {
+		ret = readl_poll_timeout(dsp->cfg + MT6785_ADSP_SLEEP_STATUS, state,
+					 (state & idle) == idle &&
+					 readl(status) == MT6785_ADSP_STATUS_SUSPENDED,
+					 100, MT6785_ADSP_SPM_TIMEOUT_US);
+		if (ret)
+			return ret;
+
+		dsp->suspended = true;
+	}
+
+	return mt6785_adsp_stop(rproc);
+}
+
 static const struct rproc_ops mt6785_adsp_ops = {
 	.attach = mt6785_adsp_attach,
 	.detach = mt6785_adsp_detach,
-	.stop = mt6785_adsp_detach,
+	.stop = mt6785_adsp_stop,
 };
 
 static int mt6785_adsp_probe(struct platform_device *pdev)
@@ -327,6 +420,7 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(dsp->idle_clk), "Missing idle clock\n");
 
 	init_completion(&dsp->boot_done);
+	init_completion(&dsp->suspend_done);
 	dsp->ipc_irq = platform_get_irq_byname(pdev, "ipc");
 	if (dsp->ipc_irq < 0)
 		return dsp->ipc_irq;
