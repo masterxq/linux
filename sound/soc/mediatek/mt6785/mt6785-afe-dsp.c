@@ -8,9 +8,10 @@
  * positions and reports the firmware position.
  *
  * The echo canceller of the firmware needs the signal that is being played.
- * The general ASRC 1 takes the mean of both DL1 channels at 48 kHz and
- * resamples it to 16 kHz; AWB2 records the result into a mono ring next to the
- * microphone ring. VUL3 and AWB2 start with the same register write and run
+ * The machine can route the DL1 and the DL3 playback interfaces to outputs at
+ * the same time. The general ASRC 1 takes the sum of the channel means of DL1
+ * and DL3 at 48 kHz and resamples it to 16 kHz; AWB2 records the result into a
+ * mono ring next to the microphone ring. VUL3 and AWB2 start with the same register write and run
  * from the same 16 kHz timing, so sample n of the echo reference ring and
  * sample n of the microphone ring are recorded at the same time.
  */
@@ -124,11 +125,20 @@ static bool mt6785_afe_dsp_memif_pos(struct mtk_base_afe *afe, int id, size_t fr
 	return *pos < frames;
 }
 
+/*
+ * The interconnect adds all inputs of an out port; the right shift of the out
+ * port halves the sum. With both channels of DL1 and DL3 on the ASRC input,
+ * the reference is (DL1 left + right) / 2 + (DL3 left + right) / 2: the
+ * channel mean of a single playback interface, the sum of both when both
+ * play. A stopped memory interface feeds zero into the interconnect; when both
+ * play loud, the sum saturates at full scale.
+ */
 static void mt6785_afe_dsp_ref_route(struct mtk_base_afe *afe, bool on)
 {
-	unsigned int dl = BIT(I_DL1_CH1) | BIT(I_DL1_CH2);
+	unsigned int dl = BIT(I_DL1_CH1) | BIT(I_DL1_CH2) |
+			  BIT(I_DL3_CH1) | BIT(I_DL3_CH2);
 
-	/* DL1 left + right, halved, into the ASRC; its first output into AWB2. */
+	/* DL1 and DL3 into the ASRC; its first output into AWB2. */
 	regmap_update_bits(afe->regmap, AFE_CONN40, dl, on ? dl : 0);
 	regmap_update_bits(afe->regmap, AFE_CONN_RS_1, BIT(O_SRC_1_IN_CH1 - O_32_OFFSET),
 			   on ? BIT(O_SRC_1_IN_CH1 - O_32_OFFSET) : 0);
@@ -136,7 +146,7 @@ static void mt6785_afe_dsp_ref_route(struct mtk_base_afe *afe, bool on)
 			   on ? BIT(I_SRC_1_OUT_CH1) : 0);
 }
 
-/* Program the ASRC for DL1 -> 16 kHz; it starts with the memory interfaces. */
+/* Program the ASRC for 48 kHz -> 16 kHz; it starts with the memory interfaces. */
 static void mt6785_afe_dsp_ref_setup(struct mtk_base_afe *afe)
 {
 	unsigned int in = mt6785_general_rate_transform(afe->dev, MT6785_DSP_REF_DL_RATE);
