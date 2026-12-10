@@ -14,7 +14,7 @@
 		adsp-rsv-audio = <0x5c0000>;
 	};
 
-	adsp@10600000 {
+	adsp: adsp@10600000 {
 		compatible = "mediatek,mt6785-adsp", "mediatek,adsp_core_0";
 		reg = <0 0x10600000 0 0x10000>,
 		      <0 0x10630000 0 0x9000>,
@@ -61,5 +61,19 @@
 			alignment = <0 0x1000>;
 			alloc-ranges = <0 0x40000000 0 0x40000000>;
 		};
+
+		/* AFE buffers the HiFi3 can address */
+		afe_dma: afe-dma-memory {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0 0x400000>;
+			alignment = <0 0x1000>;
+			alloc-ranges = <0 0x40000000 0 0x40000000>;
+		};
 	};
+};
+
+&afe {
+	memory-region = <&afe_dma>;
+	mediatek,adsp = <&adsp>;
 };
