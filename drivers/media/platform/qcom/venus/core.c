@@ -84,6 +84,29 @@ static const struct hfi_core_ops venus_core_ops = {
 };
 
 #define RPM_WAIT_FOR_IDLE_MAX_ATTEMPTS 10
+#define SYS_ERROR_RETRY_DELAY_MS 10
+#define SYS_ERROR_RETRY_DELAY_MAX_MS 5000
+
+/*
+ * Each failed recovery attempt may keep a CPU busy for a while (firmware
+ * boot, HFI init timeout). Back off exponentially so that a firmware that
+ * keeps failing cannot starve the rest of the system.
+ */
+static void venus_sys_error_retry(struct venus_core *core, const char *err_msg)
+{
+	unsigned int delay;
+
+	delay = min_t(unsigned int,
+		      SYS_ERROR_RETRY_DELAY_MS << core->sys_error_retries,
+		      SYS_ERROR_RETRY_DELAY_MAX_MS);
+	if (delay < SYS_ERROR_RETRY_DELAY_MAX_MS)
+		core->sys_error_retries++;
+
+	dev_warn_ratelimited(core->dev,
+			     "System error has occurred, recovery failed to %s, retry in %u ms\n",
+			     err_msg, delay);
+	schedule_delayed_work(&core->work, msecs_to_jiffies(delay));
+}
 
 static void venus_sys_error_handler(struct work_struct *work)
 {
@@ -147,12 +170,25 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
+	/*
+	 * Without a running firmware the interrupt line may stay asserted.
+	 * Unmasking it then makes the threaded handler fire continuously on
+	 * one CPU while hfi_core_init() waits for a firmware that cannot
+	 * answer. Keep the interrupt masked and retry later instead.
+	 */
+	if (failed) {
+		mutex_unlock(&core->lock);
+		pm_runtime_put_sync(core->dev);
+		venus_sys_error_retry(core, err_msg);
+		return;
+	}
+
 	enable_irq(core->irq);
 
 	mutex_unlock(&core->lock);
 
 	ret = hfi_core_init(core);
-	if (ret && !failed) {
+	if (ret) {
 		err_msg = "init HFI";
 		failed = true;
 	}
@@ -161,13 +197,11 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	if (failed) {
 		disable_irq_nosync(core->irq);
-		dev_warn_ratelimited(core->dev,
-				     "System error has occurred, recovery failed to %s\n",
-				     err_msg);
-		schedule_delayed_work(&core->work, msecs_to_jiffies(10));
+		venus_sys_error_retry(core, err_msg);
 		return;
 	}
 
+	core->sys_error_retries = 0;
 	dev_warn(core->dev, "system error has occurred (recovered)\n");
 
 	mutex_lock(&core->lock);
