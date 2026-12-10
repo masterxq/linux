@@ -59,7 +59,8 @@
 /*
  * Out ports, numbered like their AFE_CONNn/AFE_CONNn_1 registers; bit n of
  * AFE_CONN_RS (n - 32 of AFE_CONN_RS_1) shifts the sum at out port n right by
- * one bit.
+ * one bit. The sum (after the shift) saturates at full scale, it does not
+ * wrap. An input whose memory interface is stopped adds zero.
  */
 #define O_AWB_CH1 5
 #define O_AWB_CH2 6
