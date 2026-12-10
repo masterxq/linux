@@ -659,20 +659,9 @@ static int nq_boot_tee(void)
 #endif
 	l_ctx.mcp_buffer->message.init_values.flags |= MC_IV_FLAG_TIME;
 	if (irq_d) {
-#ifdef CONFIG_MTK_SYSIRQ
-		if (irq_d->parent_data) {
-			l_ctx.mcp_buffer->message.init_values.flags |=
-				MC_IV_FLAG_IRQ;
-			l_ctx.mcp_buffer->message.init_values.irq =
-				irq_d->parent_data->hwirq;
-			mc_dev_info("irq_d->parent_data->hwirq is 0x%lx\n",
-				irq_d->parent_data->hwirq);
-		}
-#else
 		l_ctx.mcp_buffer->message.init_values.flags |= MC_IV_FLAG_IRQ;
 		l_ctx.mcp_buffer->message.init_values.irq = irq_d->hwirq;
 		mc_dev_info("irq_d->hwirq is 0x%lx\n", irq_d->hwirq);
-#endif
 	}
 	l_ctx.mcp_buffer->message.init_values.time_ofs =
 		(u32)((uintptr_t)l_ctx.time - (uintptr_t)l_ctx.mci);
@@ -1060,10 +1049,6 @@ int nq_start(void)
 #if defined(CONFIG_OF)
 	l_ctx.irq = irq_of_parse_and_map(g_ctx.mcd->of_node, 0);
 	mc_dev_info("SSIQ from dts is 0x%08x", l_ctx.irq);
-#endif
-#if defined(MC_INTR_SSIQ)
-	if (l_ctx.irq <= 0)
-		l_ctx.irq = MC_INTR_SSIQ;
 #endif
 
 	if (l_ctx.irq <= 0) {
