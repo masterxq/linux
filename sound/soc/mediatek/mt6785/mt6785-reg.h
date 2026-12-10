@@ -2049,6 +2049,28 @@ enum {
 #define G_SRC_COEFF_SRAM_ADR_MASK                      0x3f
 #define G_SRC_COEFF_SRAM_ADR_MASK_SFT                  (0x3f << 0)
 
+/* AFE_GENERAL1_ASRC_2CH_CON3/CON4: output/input rate in units of 100/4096 Hz */
+#define G_SRC_ASM_FREQ(rate)                           ((rate) * 4096 / 100)
+
+/*
+ * AFE_GENERAL1_ASRC_2CH_CON5: bit 0 enables the rate calibration of the ASRC;
+ * the other fields (calibration period and limits) are not described. The
+ * initial value is written with the enable bit cleared, then set.
+ */
+#define G_SRC_CALI_EN_SFT                              0
+#define G_SRC_CALI_EN_MASK_SFT                         (0x1 << 0)
+#define G_SRC_CALI_CON5_INIT                           0x003f5986
+
+/* AFE_GENERAL1_ASRC_2CH_CON6: calibration setting, fields not described */
+#define G_SRC_CALI_CON6_INIT                           0x00001fbd
+
+/*
+ * AFE_GENERAL1_ASRC_2CH_CON12: coefficient SRAM data port. The IIR consists of
+ * biquad sections of six words each; CON13 holds the SRAM address, which
+ * advances with every access to CON12.
+ */
+#define G_SRC_IIR_SECTION_WORDS                        6
+
 /* AFE_GENERAL1_ASRC_2CH_CON2 */
 #define G_SRC_CHSET_O16BIT_SFT                         19
 #define G_SRC_CHSET_O16BIT_MASK                        0x1
