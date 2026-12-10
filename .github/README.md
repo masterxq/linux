@@ -11,7 +11,7 @@ kernel maintainers.
 
 | Branch | Base |
 |---|---|
-| `7.3` (default) | `v7.3.6`, rebased onto each new 7.3 stable release; tags `v7.3.<n>-<m>` |
+| `7.3` (default) | latest 7.3 stable release, rebased onto each new one; tags `v7.3.<n>-<m>` |
 | `7.1` | [mt6785-mainline](https://gitlab.nura.eco/mt6785-mainline/linux) `7.1`, frozen |
 
 Each branch has three layers:
