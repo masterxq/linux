@@ -1009,6 +1009,11 @@ static const struct soc_enum rx_int2_dem_inp_mux_enum =
 			ARRAY_SIZE(rx_int_dem_inp_mux_text),
 			rx_int_dem_inp_mux_text);
 
+/*
+ * ADC_MUXn_CFG1 selects the input (DMIC, AMIC, ANC feedback) of decimator n
+ * in bits 1:0, of decimator n + 4 in bits 3:2 and of decimator n + 8 in
+ * bits 5:4.
+ */
 static const struct soc_enum tx_adc_mux0_enum =
 	SOC_ENUM_SINGLE(WCD934X_CDC_TX_INP_MUX_ADC_MUX0_CFG1, 0,
 			ARRAY_SIZE(adc_mux_text), adc_mux_text);
@@ -1034,7 +1039,7 @@ static const struct soc_enum tx_adc_mux7_enum =
 	SOC_ENUM_SINGLE(WCD934X_CDC_TX_INP_MUX_ADC_MUX3_CFG1, 2,
 			ARRAY_SIZE(adc_mux_text), adc_mux_text);
 static const struct soc_enum tx_adc_mux8_enum =
-	SOC_ENUM_SINGLE(WCD934X_CDC_TX_INP_MUX_ADC_MUX1_CFG1, 4,
+	SOC_ENUM_SINGLE(WCD934X_CDC_TX_INP_MUX_ADC_MUX0_CFG1, 4,
 			ARRAY_SIZE(adc_mux_text), adc_mux_text);
 
 static const struct soc_enum rx_int0_1_interp_mux_enum =
