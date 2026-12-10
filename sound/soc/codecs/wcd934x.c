@@ -3343,6 +3343,25 @@ static int wcd934x_rx_hph_mode_put(struct snd_kcontrol *kc,
 	return 1;
 }
 
+/*
+ * Keep the SLIMbus channels of an AIF ordered by port. The stream
+ * configuration pairs its channel list with the ports in ascending port
+ * order (slim_stream_prepare()), and the DSP side takes its channel map from
+ * the same list, so a list in another order connects a port to the channel
+ * of a different port.
+ */
+static void wcd934x_slim_ch_add(struct wcd934x_slim_ch *ch,
+				struct list_head *slim_ch_list)
+{
+	struct wcd934x_slim_ch *pos;
+
+	list_for_each_entry(pos, slim_ch_list, list) {
+		if (pos->port > ch->port)
+			break;
+	}
+	list_add_tail(&ch->list, &pos->list);
+}
+
 static int slim_rx_mux_get(struct snd_kcontrol *kc,
 			   struct snd_ctl_elem_value *ucontrol)
 {
@@ -3424,8 +3443,8 @@ static int slim_rx_mux_put(struct snd_kcontrol *kc,
 			return 0;
 
 		if (list_empty(&wcd->rx_chs[port_id].list)) {
-			list_add_tail(&wcd->rx_chs[port_id].list,
-				      &wcd->dai[aif_id].slim_ch_list);
+			wcd934x_slim_ch_add(&wcd->rx_chs[port_id],
+					    &wcd->dai[aif_id].slim_ch_list);
 		} else {
 			dev_err(wcd->dev ,"SLIM_RX%d PORT is busy\n", port_id);
 			return 0;
@@ -3913,8 +3932,8 @@ static int slim_tx_mixer_put(struct snd_kcontrol *kc,
 				port_id, dai_id);
 			return -EBUSY;
 		}
-		list_add_tail(&wcd->tx_chs[port_id].list,
-			      &wcd->dai[dai_id].slim_ch_list);
+		wcd934x_slim_ch_add(&wcd->tx_chs[port_id],
+				    &wcd->dai[dai_id].slim_ch_list);
 	} else {
 		list_del_init(&wcd->tx_chs[port_id].list);
 	}
