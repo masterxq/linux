@@ -1388,9 +1388,12 @@ do { \
 } while (0)
 
 #if CFG_ENABLE_AEE_MSG
-#define kalSendAeeException                         aee_kernel_exception
-#define kalSendAeeWarning                           aee_kernel_warning
-#define kalSendAeeReminding                         aee_kernel_reminding
+/* the vendor exception engine (AEE) is not available: warn in the kernel log */
+#define kalSendAeeException(_module, _desc, ...)
+#define kalSendAeeWarning(_module, _desc, ...) \
+	pr_warn("connac1: gen4m AEE warning %s:%d %s\n", __FILE__, __LINE__, \
+		_module)
+#define kalSendAeeReminding(_module, _desc, ...)
 #else
 #define kalSendAeeException(_module, _desc, ...)
 #define kalSendAeeWarning(_module, _desc, ...)
