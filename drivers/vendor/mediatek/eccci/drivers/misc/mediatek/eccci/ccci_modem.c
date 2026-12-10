@@ -30,11 +30,9 @@
 #include "ccci_hif.h"
 #include "ccci_modem.h"
 
-#include <mt-plat/mtk_meminfo.h>
 #include <mt-plat/mtk_ccci_common.h>
-#include <mt-plat/mtk_boot_common.h>
 #if defined(ENABLE_32K_CLK_LESS)
-#include <mt-plat/mtk_rtc.h>
+#include <linux/rtc.h>
 #endif
 
 #define TAG "md"
@@ -1632,6 +1630,14 @@ struct ccci_tag_bootmode {
 	u32 tag;
 	u32 bootmode;
 	u32 boottype;
+};
+
+/* boot modes in the "atag,boot" tag of the boot loader */
+enum ccci_lk_boot_mode {
+	META_BOOT = 1,
+	FACTORY_BOOT = 4,
+	ADVMETA_BOOT = 5,
+	ATE_FACTORY_BOOT = 6,
 };
 
 static unsigned int get_boot_mode_from_dts(void)

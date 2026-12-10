@@ -11,7 +11,6 @@
  * GNU General Public License for more details.
  */
 
-#include <mt-plat/sync_write.h>
 #include <mt-plat/mtk_ccci_common.h>
 #include <linux/slab.h>
 #include <linux/kobject.h>

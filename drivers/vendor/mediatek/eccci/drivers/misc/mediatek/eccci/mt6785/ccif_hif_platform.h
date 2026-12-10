@@ -15,17 +15,21 @@
 #define __CCIF_HIF_PLATFORM_H__
 #include "ccci_config.h"
 
-#include <mt-plat/sync_write.h>
+#include <linux/io.h>
 
 extern unsigned int devapc_check_flag;
 #define ccif_write32(b, a, v) \
 do { \
-	if (devapc_check_flag == 1) \
-		mt_reg_sync_writel(v, (b) + (a)); \
+	if (devapc_check_flag == 1) { \
+		writel((v), (void __iomem *)((b) + (a))); \
+		mb(); \
+	} \
 } while (0)
 
-#define ccif_write16(b, a, v)           mt_reg_sync_writew(v, (b)+(a))
-#define ccif_write8(b, a, v)            mt_reg_sync_writeb(v, (b)+(a))
+#define ccif_write16(b, a, v) \
+	do { writew((v), (void __iomem *)((b) + (a))); mb(); } while (0)
+#define ccif_write8(b, a, v) \
+	do { writeb((v), (void __iomem *)((b) + (a))); mb(); } while (0)
 #define ccif_read32(b, a) \
 	((devapc_check_flag == 1) ? ioread32((void __iomem *)((b)+(a))):0)
 

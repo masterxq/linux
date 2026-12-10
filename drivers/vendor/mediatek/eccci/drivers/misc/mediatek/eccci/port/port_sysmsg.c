@@ -16,7 +16,6 @@
 #include <linux/sched/clock.h> /* local_clock() */
 #include <linux/kthread.h>
 #include <linux/kernel.h>
-#include <mt-plat/mtk_battery.h>
 
 #include "ccci_config.h"
 #include "ccci_core.h"

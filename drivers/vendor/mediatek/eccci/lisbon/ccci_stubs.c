@@ -18,7 +18,6 @@
 #include "ccci_hif.h"
 #include "ccci_fsm_internal.h"
 #include "ccmni.h"
-#include "mach/mtk_pbm.h"
 
 static int lisbon_port_dummy_init(struct port_t *port)
 {
@@ -37,15 +36,6 @@ struct port_ops ccci_udc_port_ops = {
 	.init = &lisbon_port_dummy_init,
 	.recv_skb = &lisbon_port_drop_skb,
 };
-
-/*
- * base/power/mdpm_v1: the MD power meter is not used on MT6785
- * (no mdpm platform header, the vendor stub only prints
- * "MD_POWER_METER_ENABLE:0").
- */
-void init_md_section_level(enum pbm_kicker kicker)
-{
-}
 
 /*
  * Battery voltage in mV for MD_GET_BATTERY_INFO (vendor: battery driver).
