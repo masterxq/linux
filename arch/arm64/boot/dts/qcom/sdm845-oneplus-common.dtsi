@@ -25,6 +25,10 @@
 #include "pmi8998.dtsi"
 
 /delete-node/ &rmtfs_mem;
+/delete-node/ &cdsp_mem;
+/delete-node/ &mba_region;
+/delete-node/ &slpi_mem;
+/delete-node/ &spss_mem;
 
 / {
 	chassis-type = "handset";
@@ -155,6 +159,31 @@
 		removed_region: removed-region@88f00000 {
 			no-map;
 			reg = <0 0x88f00000 0 0x1c00000>;
+		};
+
+		/*
+		 * The CDSP firmware of these devices spans 9 MiB, 1 MiB more than
+		 * the SoC default region. Grow the CDSP region and move the MBA,
+		 * SLPI and SPSS regions up by 1 MiB.
+		 */
+		cdsp_mem: cdsp@95d00000 {
+			reg = <0 0x95d00000 0 0x900000>;
+			no-map;
+		};
+
+		mba_region: mba@96600000 {
+			reg = <0 0x96600000 0 0x200000>;
+			no-map;
+		};
+
+		slpi_mem: slpi@96800000 {
+			reg = <0 0x96800000 0 0x1400000>;
+			no-map;
+		};
+
+		spss_mem: spss@97c00000 {
+			reg = <0 0x97c00000 0 0x100000>;
+			no-map;
 		};
 
 		ramoops: ramoops@ac300000 {
