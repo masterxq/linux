@@ -2449,6 +2449,9 @@ wmi_process_mgmt_tx_comp(struct ath10k *ar, struct mgmt_tx_compl_params *param)
 	info = IEEE80211_SKB_CB(msdu);
 	kfree(pkt_addr);
 
+	ath10k_dbg(ar, ATH10K_DBG_WMI, "wmi mgmt tx compl msdu_id %u status %u\n",
+		   param->desc_id, param->status);
+
 	if (param->status) {
 		info->flags &= ~IEEE80211_TX_STAT_ACK;
 	} else {
