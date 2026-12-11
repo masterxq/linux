@@ -37,7 +37,6 @@
 #define IMX371_EXPOSURE_MIN		4
 #define IMX371_EXPOSURE_STEP		1
 #define IMX371_EXPOSURE_DEFAULT		0x640
-#define IMX371_EXPOSURE_MAX		(IMX371_VTS_MAX - IMX371_EXPOSURE_OFFSET)
 
 /*
  * Analog gain control: gain = 1024 / (1024 - code), code 0 is 1x and
@@ -819,6 +818,8 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
 			IMX371_VTS_MAX - imx371->cur_mode->height, 1,
 			vblank_def);
 		__v4l2_ctrl_s_ctrl(imx371->vblank, vblank_def);
+		/* The exposure limit follows VBLANK, also if VBLANK kept its value */
+		imx371_adjust_exposure_range(imx371);
 		h_blank =
 			imx371->link_freq_configs[mode->link_freq_index].pixels_per_line
 			 - imx371->cur_mode->width;
@@ -1095,6 +1096,7 @@ static int imx371_init_controls(struct imx371 *imx371)
 	const struct imx371_link_cfg *link_cfg;
 	s64 vblank_def;
 	s64 vblank_min;
+	int exposure_max;
 	s64 pixel_rate;
 	int ret;
 
@@ -1155,11 +1157,13 @@ static int imx371_init_controls(struct imx371 *imx371)
 	if (imx371->hblank)
 		imx371->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
+	/* Longest exposure within the frame length of the default VBLANK */
+	exposure_max = imx371->cur_mode->vts_def - IMX371_EXPOSURE_OFFSET;
 	imx371->exposure = v4l2_ctrl_new_std(
 				ctrl_hdlr, &imx371_ctrl_ops,
 				V4L2_CID_EXPOSURE, IMX371_EXPOSURE_MIN,
-				IMX371_EXPOSURE_MAX, IMX371_EXPOSURE_STEP,
-				IMX371_EXPOSURE_DEFAULT);
+				exposure_max, IMX371_EXPOSURE_STEP,
+				min(IMX371_EXPOSURE_DEFAULT, exposure_max));
 
 	v4l2_ctrl_new_std(ctrl_hdlr, &imx371_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 				IMX371_ANA_GAIN_MIN, IMX371_ANA_GAIN_MAX,

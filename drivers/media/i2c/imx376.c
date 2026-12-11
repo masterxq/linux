@@ -37,7 +37,6 @@
 #define IMX376_EXPOSURE_MIN		4
 #define IMX376_EXPOSURE_STEP		1
 #define IMX376_EXPOSURE_DEFAULT		0x640
-#define IMX376_EXPOSURE_MAX		(IMX376_VTS_MAX - IMX376_EXPOSURE_OFFSET)
 
 /*
  * Analog gain control: gain = 1024 / (1024 - code), code 0 is 1x and
@@ -948,6 +947,8 @@ static int imx376_set_pad_format(struct v4l2_subdev *sd,
 			IMX376_VTS_MAX - imx376->cur_mode->height, 1,
 			vblank_def);
 		__v4l2_ctrl_s_ctrl(imx376->vblank, vblank_def);
+		/* The exposure limit follows VBLANK, also if VBLANK kept its value */
+		imx376_adjust_exposure_range(imx376);
 		h_blank =
 			imx376->link_freq_configs[mode->link_freq_index].pixels_per_line
 			 - imx376->cur_mode->width;
@@ -1225,6 +1226,7 @@ static int imx376_init_controls(struct imx376 *imx376)
 	const struct imx376_link_cfg *link_cfg;
 	s64 vblank_def;
 	s64 vblank_min;
+	int exposure_max;
 	s64 pixel_rate;
 	int ret;
 
@@ -1285,11 +1287,13 @@ static int imx376_init_controls(struct imx376 *imx376)
 	if (imx376->hblank)
 		imx376->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
+	/* Longest exposure within the frame length of the default VBLANK */
+	exposure_max = imx376->cur_mode->vts_def - IMX376_EXPOSURE_OFFSET;
 	imx376->exposure = v4l2_ctrl_new_std(
 				ctrl_hdlr, &imx376_ctrl_ops,
 				V4L2_CID_EXPOSURE, IMX376_EXPOSURE_MIN,
-				IMX376_EXPOSURE_MAX, IMX376_EXPOSURE_STEP,
-				IMX376_EXPOSURE_DEFAULT);
+				exposure_max, IMX376_EXPOSURE_STEP,
+				min(IMX376_EXPOSURE_DEFAULT, exposure_max));
 
 	v4l2_ctrl_new_std(ctrl_hdlr, &imx376_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 				IMX376_ANA_GAIN_MIN, IMX376_ANA_GAIN_MAX,
