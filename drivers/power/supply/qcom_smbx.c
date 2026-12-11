@@ -9,7 +9,6 @@
  */
 
 #include <linux/bits.h>
-#include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -344,6 +343,10 @@
 #define CDP_CURRENT_UA					1500000
 #define DCP_CURRENT_UA					1500000
 #define CURRENT_MAX_UA					DCP_CURRENT_UA
+/* Type-C Rp 3.0 A advertisement */
+#define TYPEC_3A_CURRENT_UA				3000000
+/* Highest current a Type-C or USB PD source provides at 5 V */
+#define USBIN_CURRENT_MAX_UA				3000000
 
 /* pmi8998 registers represent current in increments of 1/40th of an amp */
 #define CURRENT_SCALE_FACTOR				25000
@@ -602,6 +605,74 @@ static bool smb_apsd_wait(struct smb_chip *chip)
 	return true;
 }
 
+/*
+ * A Type-C port linked through "power-supplies" reports the current its
+ * partner offers: the USB PD contract current, or the Rp advertisement
+ * (0 for USB default power) when there is no contract.
+ */
+static void smb_get_typec_current(struct smb_chip *chip, int *current_ua,
+				  bool *pd_contract)
+{
+	union power_supply_propval val;
+
+	*current_ua = 0;
+	*pd_contract = false;
+
+	if (power_supply_get_property_from_supplier(chip->chg_psy,
+						    POWER_SUPPLY_PROP_ONLINE,
+						    &val) || !val.intval)
+		return;
+
+	if (!power_supply_get_property_from_supplier(chip->chg_psy,
+						     POWER_SUPPLY_PROP_CURRENT_MAX,
+						     &val))
+		*current_ua = val.intval;
+
+	if (!power_supply_get_property_from_supplier(chip->chg_psy,
+						     POWER_SUPPLY_PROP_USB_TYPE,
+						     &val))
+		*pd_contract = val.intval == POWER_SUPPLY_USB_TYPE_PD ||
+			       val.intval == POWER_SUPPLY_USB_TYPE_PD_PPS ||
+			       val.intval == POWER_SUPPLY_USB_TYPE_PD_SPR_AVS ||
+			       val.intval == POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS;
+}
+
+/*
+ * Input current limit for the attached source:
+ *  - USB PD contract: the contract current,
+ *  - SDP: USB 2.0 default; CDP: 1.5 A (BC 1.2),
+ *  - DCP (also proprietary and floating data lines): 1.5 A, or 3 A when the
+ *    Type-C source advertises 3 A with Rp.
+ * Rp is not taken for SDP and CDP: a USB-A host port behind a legacy cable
+ * cannot provide more than BC 1.2 allows.
+ */
+static unsigned int smb_input_current_limit(struct smb_chip *chip,
+					    int charger_type)
+{
+	bool pd_contract;
+	int typec_ua;
+
+	smb_get_typec_current(chip, &typec_ua, &pd_contract);
+
+	dev_dbg(chip->dev, "usb type %d, Type-C %d uA%s\n", charger_type,
+		typec_ua, pd_contract ? " (PD contract)" : "");
+
+	if (pd_contract && typec_ua > 0)
+		return min(typec_ua, USBIN_CURRENT_MAX_UA);
+
+	switch (charger_type) {
+	case POWER_SUPPLY_USB_TYPE_CDP:
+		return CDP_CURRENT_UA;
+	case POWER_SUPPLY_USB_TYPE_DCP:
+		if (typec_ua >= TYPEC_3A_CURRENT_UA)
+			return TYPEC_3A_CURRENT_UA;
+		return DCP_CURRENT_UA;
+	case POWER_SUPPLY_USB_TYPE_SDP:
+	default:
+		return SDP_CURRENT_UA;
+	}
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int current_ua;
@@ -611,6 +682,10 @@ static void smb_status_change_work(struct work_struct *work)
 	struct smb_chip *chip;
 
 	chip = container_of(work, struct smb_chip, status_change_work.work);
+
+	/* A supplier can queue the worker while the power supply registers */
+	if (!READ_ONCE(chip->chg_psy))
+		return;
 
 	if (test_and_clear_bit(SMB_EVENT_PLUGIN, &chip->events)) {
 		chip->apsd_state = SMB_APSD_WAIT;
@@ -631,21 +706,8 @@ static void smb_status_change_work(struct work_struct *work)
 		return;
 	}
 
-	switch (charger_type) {
-	case POWER_SUPPLY_USB_TYPE_CDP:
-		current_ua = CDP_CURRENT_UA;
-		break;
-	case POWER_SUPPLY_USB_TYPE_DCP:
-		current_ua = DCP_CURRENT_UA;
-		break;
-	case POWER_SUPPLY_USB_TYPE_SDP:
-	default:
-		current_ua = SDP_CURRENT_UA;
-		break;
-	}
-
-	dev_dbg(chip->dev, "usb type %d, input current limit %u uA\n",
-		charger_type, current_ua);
+	current_ua = smb_input_current_limit(chip, charger_type);
+	dev_dbg(chip->dev, "input current limit %u uA\n", current_ua);
 
 	smb_set_current_limit(chip, current_ua);
 	power_supply_changed(chip->chg_psy);
@@ -825,6 +887,14 @@ static irqreturn_t smb_handle_wdog_bark(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/* The Type-C port changed the current its partner offers */
+static void smb_external_power_changed(struct power_supply *psy)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	mod_delayed_work(system_percpu_wq, &chip->status_change_work, 0);
+}
+
 static const struct power_supply_desc smb_psy_desc = {
 	.name = "pmi8998_charger",
 	.type = POWER_SUPPLY_TYPE_USB,
@@ -836,6 +906,7 @@ static const struct power_supply_desc smb_psy_desc = {
 	.num_properties = ARRAY_SIZE(smb_properties),
 	.get_property = smb_get_property,
 	.set_property = smb_set_property,
+	.external_power_changed = smb_external_power_changed,
 	.property_is_writeable = smb_property_is_writable,
 };
 
@@ -1013,6 +1084,13 @@ static bool smb_has_typec_port(struct device *dev)
 	return false;
 }
 
+static void smb_disable_status_work(void *data)
+{
+	struct smb_chip *chip = data;
+
+	disable_delayed_work_sync(&chip->status_change_work);
+}
+
 static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 			 irqreturn_t (*handler)(int irq, void *data))
 {
@@ -1038,6 +1116,7 @@ static int smb_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
 	struct power_supply_desc *desc;
+	struct power_supply *psy;
 	struct smb_chip *chip;
 	unsigned int charge_enable;
 	unsigned int float_voltage_sel;
@@ -1103,22 +1182,29 @@ static int smb_probe(struct platform_device *pdev)
 	if (!desc->name)
 		return -ENOMEM;
 
-	chip->chg_psy =
-		devm_power_supply_register(chip->dev, desc, &supply_config);
-	if (IS_ERR(chip->chg_psy))
-		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
+	/*
+	 * Ready before the power supply registers: a Type-C supplier can
+	 * queue it from then on. Disabled again before the power supply is
+	 * unregistered.
+	 */
+	set_bit(SMB_EVENT_PLUGIN, &chip->events);
+	INIT_DELAYED_WORK(&chip->status_change_work, smb_status_change_work);
+
+	psy = devm_power_supply_register(chip->dev, desc, &supply_config);
+	if (IS_ERR(psy))
+		return dev_err_probe(chip->dev, PTR_ERR(psy),
 				     "failed to register power supply\n");
+	WRITE_ONCE(chip->chg_psy, psy);
+
+	rc = devm_add_action_or_reset(chip->dev, smb_disable_status_work, chip);
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "Failed to init status change work\n");
 
 	rc = power_supply_get_battery_info(chip->chg_psy, &chip->batt_info);
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to get battery info\n");
-
-	rc = devm_delayed_work_autocancel(chip->dev, &chip->status_change_work,
-					  smb_status_change_work);
-	if (rc)
-		return dev_err_probe(chip->dev, rc,
-				     "Failed to init status change work\n");
 
 	if (power_supply_battery_info_has_prop(chip->batt_info,
 					       POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX)) {
@@ -1177,7 +1263,6 @@ skip_float_voltage:
 	platform_set_drvdata(pdev, chip);
 
 	/* Initialise charger state */
-	set_bit(SMB_EVENT_PLUGIN, &chip->events);
 	schedule_delayed_work(&chip->status_change_work, 0);
 
 	return 0;
