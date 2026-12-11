@@ -128,7 +128,6 @@ struct imx376_reg_list {
 };
 
 struct imx376_link_cfg {
-	unsigned int lf_to_pix_rate_factor;
 	struct imx376_reg_list reg_list;
 };
 
@@ -140,6 +139,8 @@ enum {
 /* Link frequency config */
 struct imx376_link_freq_config {
 	u32 pixels_per_line;
+	/* Pixel rate of the pixel array with the PLL setup of this config */
+	u64 pixel_rate;
 
 	/* Configuration for this link frequency / num lanes selection */
 	struct imx376_link_cfg link_cfg[IMX376_LANE_CONFIGS];
@@ -597,13 +598,13 @@ enum {
 	IMX376_LINK_FREQ_1000MBPS,
 };
 
-static u64 link_freq_to_pixel_rate(u64 f, const struct imx376_link_cfg *link_cfg)
-{
-	f *= 2 * link_cfg->lf_to_pix_rate_factor;
-	do_div(f, 10);
-
-	return f;
-}
+/*
+ * The pixel array processes 4 / IVTSYCK_DIV pixels per cycle of the VT pixel
+ * clock (EXCK / PREPLLCK_VT_DIV * PLL_IVT_MPY / IVTPXCK_DIV). Its rate does
+ * not follow the link frequency, a FIFO sits between the pixel array and
+ * the CSI-2 transmitter. The frame interval of the mode matches this rate.
+ */
+#define IMX376_PIXEL_RATE_1000MBPS	(24000000ULL / 3 * 250 / 5 * 4 / 2)
 
 static const s64 link_freq_menu_items_24[] = {
 	500000000ULL,
@@ -614,9 +615,9 @@ static const s64 link_freq_menu_items_24[] = {
 static const struct imx376_link_freq_config link_freq_configs_24[] = {
 	[IMX376_LINK_FREQ_1000MBPS] = {
 		.pixels_per_line = IMX376_PPL_DEFAULT,
+		.pixel_rate = IMX376_PIXEL_RATE_1000MBPS,
 		.link_cfg = {
 			[IMX376_4_LANE_MODE] = {
-				.lf_to_pix_rate_factor = 4,
 				.reg_list = REGS(mipi_1000mbps_24mhz_4l),
 			},
 		}
@@ -904,15 +905,13 @@ static int imx376_set_pad_format(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_format *fmt)
 {
 	struct imx376 *imx376 = to_imx376(sd);
-	const struct imx376_link_freq_config *link_freq_cfgs;
-	const struct imx376_link_cfg *link_cfg;
+	const struct imx376_link_freq_config *link_freq_cfg;
 	struct v4l2_mbus_framefmt *framefmt;
 	const struct imx376_mode *mode;
 	s32 vblank_def;
 	s32 vblank_min;
 	s64 h_blank;
 	s64 pixel_rate;
-	s64 link_freq;
 
 	mutex_lock(&imx376->mutex);
 
@@ -929,12 +928,9 @@ static int imx376_set_pad_format(struct v4l2_subdev *sd,
 		imx376->cur_mode = mode;
 		__v4l2_ctrl_s_ctrl(imx376->link_freq, mode->link_freq_index);
 
-		link_freq = imx376->link_freq_menu_items[mode->link_freq_index];
-		link_freq_cfgs =
+		link_freq_cfg =
 			&imx376->link_freq_configs[mode->link_freq_index];
-
-		link_cfg = &link_freq_cfgs->link_cfg[imx376->lane_mode_idx];
-		pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
+		pixel_rate = link_freq_cfg->pixel_rate;
 		__v4l2_ctrl_modify_range(imx376->pixel_rate, pixel_rate,
 					 pixel_rate, 1, pixel_rate);
 		/* Update limits and set FPS to default */
@@ -1220,10 +1216,9 @@ static const struct v4l2_subdev_internal_ops imx376_internal_ops = {
 static int imx376_init_controls(struct imx376 *imx376)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx376->sd);
-	const struct imx376_link_freq_config *link_freq_cfgs;
+	const struct imx376_link_freq_config *link_freq_cfg;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
-	const struct imx376_link_cfg *link_cfg;
 	s64 vblank_def;
 	s64 vblank_min;
 	int exposure_max;
@@ -1257,10 +1252,8 @@ static int imx376_init_controls(struct imx376 *imx376)
 	if (imx376->vflip)
 		imx376->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 
-	link_freq_cfgs = &imx376->link_freq_configs[0];
-	link_cfg = link_freq_cfgs[imx376->lane_mode_idx].link_cfg;
-	pixel_rate = link_freq_to_pixel_rate(imx376->link_freq_menu_items[0],
-					     link_cfg);
+	link_freq_cfg = &imx376->link_freq_configs[imx376->cur_mode->link_freq_index];
+	pixel_rate = link_freq_cfg->pixel_rate;
 	dev_dbg(&client->dev, "pixel_rate: %lld\n", pixel_rate);
 
 	/* By default, PIXEL_RATE is read only */
