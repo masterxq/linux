@@ -298,6 +298,19 @@ static int dsi_pll_10nm_lock_status(struct dsi_pll_10nm *pll)
 	return rc;
 }
 
+static void dsi_pll_10nm_dump_state(struct dsi_pll_10nm *pll, const char *when)
+{
+	struct msm_dsi_phy *phy = pll->phy;
+
+	dev_dbg(&phy->pdev->dev,
+		"%s: CMN_CTRL_0 %#x PLL_CNTRL %#x PHY_STATUS %#x CLK_CFG1 %#x PLL_STATUS %#x\n",
+		when, readl(phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0),
+		readl(phy->base + REG_DSI_10nm_PHY_CMN_PLL_CNTRL),
+		readl(phy->base + REG_DSI_10nm_PHY_CMN_PHY_STATUS),
+		readl(phy->base + REG_DSI_10nm_PHY_CMN_CLK_CFG1),
+		readl(phy->pll_base + REG_DSI_10nm_PHY_PLL_COMMON_STATUS_ONE));
+}
+
 static void dsi_pll_disable_pll_bias(struct dsi_pll_10nm *pll)
 {
 	u32 data = readl(pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
@@ -337,6 +350,8 @@ static int dsi_pll_10nm_vco_prepare(struct clk_hw *hw)
 	struct dsi_pll_10nm *pll_10nm = to_pll_10nm(hw);
 	struct device *dev = &pll_10nm->phy->pdev->dev;
 	int rc;
+
+	dsi_pll_10nm_dump_state(pll_10nm, "prepare");
 
 	dsi_pll_enable_pll_bias(pll_10nm);
 	if (pll_10nm->slave)
@@ -690,6 +705,8 @@ static int dsi_pll_10nm_init(struct msm_dsi_phy *phy)
 	spin_lock_init(&pll_10nm->postdiv_lock);
 
 	pll_10nm->phy = phy;
+
+	dsi_pll_10nm_dump_state(pll_10nm, "init");
 
 	ret = pll_10nm_register(pll_10nm, phy->provided_clocks->hws);
 	if (ret) {
