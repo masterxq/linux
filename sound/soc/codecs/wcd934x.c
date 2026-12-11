@@ -1914,20 +1914,6 @@ static int wcd934x_hw_params(struct snd_pcm_substream *substream,
 	return wcd934x_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
 }
 
-/*
- * The DSP side of a SLIMbus link (q6afe) starts its port in the prepare
- * stage. Enable the codec side of the stream at the same point, so that
- * links whose front end is never triggered, such as the DSP voice call
- * path, carry audio as soon as they are prepared.
- */
-static int wcd934x_prepare(struct snd_pcm_substream *substream,
-			   struct snd_soc_dai *dai)
-{
-	struct wcd934x_codec *wcd = snd_soc_component_get_drvdata(dai->component);
-
-	return wcd934x_slim_stream_start(wcd, &wcd->dai[dai->id]);
-}
-
 static int wcd934x_hw_free(struct snd_pcm_substream *substream,
 			   struct snd_soc_dai *dai)
 {
@@ -2068,7 +2054,6 @@ static int wcd934x_get_channel_map(const struct snd_soc_dai *dai,
 static const struct snd_soc_dai_ops wcd934x_dai_ops = {
 	.hw_params = wcd934x_hw_params,
 	.hw_free = wcd934x_hw_free,
-	.prepare = wcd934x_prepare,
 	.trigger = wcd934x_trigger,
 	.set_channel_map = wcd934x_set_channel_map,
 	.get_channel_map = wcd934x_get_channel_map,
