@@ -2259,8 +2259,10 @@ static void ath10k_peer_assoc_h_crypto(struct ath10k *ar,
 	}
 
 	if (sta->mfp &&
-	    test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT,
-		     ar->running_fw->fw_file.fw_features)) {
+	    (ar->hw_params.peer_pmf ||
+	     test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT,
+		      ar->running_fw->fw_file.fw_features))) {
+		ath10k_dbg(ar, ATH10K_DBG_MAC, "mac peer %pM pmf\n", sta->addr);
 		arg->peer_flags |= ar->wmi.peer_flags->pmf;
 	}
 }
