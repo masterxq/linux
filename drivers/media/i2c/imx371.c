@@ -324,7 +324,7 @@ static const struct cci_reg_sequence mode_common_regs[] = {
 	{CCI_REG8(0x5617), 0x0A},
 };
 
-static const struct cci_reg_sequence mode_4656x3496_regs[] = {
+static const struct cci_reg_sequence mode_4656x3456_regs[] = {
 	{CCI_REG8(0x0112), 0x0A},
 	{CCI_REG8(0x0113), 0x0A},
 	{CCI_REG8(0x0114), 0x03},
@@ -497,20 +497,24 @@ static const struct imx371_link_freq_config link_freq_configs_24[] = {
 /* Mode configs */
 static const struct imx371_mode supported_modes[] = {
 	{
-		.width = IMX371_PIXEL_ARRAY_WIDTH,
-		.height = IMX371_PIXEL_ARRAY_HEIGHT,
+		/*
+		 * All 3496 lines are read out, the digital crop drops 20 lines
+		 * at the top and at the bottom.
+		 */
+		.width = 4656,
+		.height = 3456,
 		.vts_def = IMX371_VTS_30FPS,
 		.vts_min = IMX371_VTS_30FPS,
 		.reg_list = {
-			.num_of_regs = ARRAY_SIZE(mode_4656x3496_regs),
-			.regs = mode_4656x3496_regs,
+			.num_of_regs = ARRAY_SIZE(mode_4656x3456_regs),
+			.regs = mode_4656x3456_regs,
 		},
 		.link_freq_index = IMX371_LINK_FREQ_1308MBPS,
 		.crop = {
 			.left = IMX371_PIXEL_ARRAY_LEFT,
-			.top = IMX371_PIXEL_ARRAY_TOP,
-			.width = IMX371_PIXEL_ARRAY_WIDTH,
-			.height = IMX371_PIXEL_ARRAY_HEIGHT,
+			.top = IMX371_PIXEL_ARRAY_TOP + 20,
+			.width = 4656,
+			.height = 3456,
 		},
 	},
 };
