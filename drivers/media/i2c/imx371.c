@@ -25,12 +25,10 @@
 #define IMX371_CHIP_ID			0x0371
 
 /* V_TIMING internal */
-#define IMX371_VTS_30FPS		3552
 #define IMX371_VTS_BINNED		2544
 #define IMX371_VTS_MAX			65525
 
 /* HBLANK control - read only */
-#define IMX371_PPL_DEFAULT		6032
 #define IMX371_PPL_BINNED		3488
 
 /* Exposure control */
@@ -166,21 +164,6 @@ struct imx371_mode {
 
 	/* Analog crop rectangle */
 	struct v4l2_rect crop;
-};
-
-static const struct cci_reg_sequence mipi_1308mbps_24mhz_4l[] = {
-	{ IMX371_REG_EXCK_FREQ, 0x1800 },
-	{ IMX371_REG_IVTPXCK_DIV, 5 },
-	{ IMX371_REG_IVTSYCK_DIV, 2 },
-	{ IMX371_REG_PREPLLCK_VT_DIV, 4 },
-	{ IMX371_REG_PLL_IVT_MPY, 268 },
-	{ IMX371_REG_IOPSYCK_DIV, 1 },
-	{ IMX371_REG_PREPLLCK_OP_DIV, 4 },
-	{ IMX371_REG_PLL_IOP_MPY, 218 },
-	{ IMX371_REG_PLL_MULT_DRIV, 1 },
-	{ IMX371_REG_CSI_LANE_MODE, 3 },
-	{ IMX371_REG_REQ_LINK_BIT_RATE_MBPS_H, 1308 * 4 },
-	{ IMX371_REG_REQ_LINK_BIT_RATE_MBPS_L, 0 },
 };
 
 static const struct cci_reg_sequence mipi_798mbps_24mhz_4l[] = {
@@ -342,87 +325,11 @@ static const struct cci_reg_sequence mode_common_regs[] = {
 	{CCI_REG8(0x5617), 0x0A},
 };
 
-static const struct cci_reg_sequence mode_4656x3456_regs[] = {
-	{CCI_REG8(0x0112), 0x0A},
-	{CCI_REG8(0x0113), 0x0A},
-	{CCI_REG8(0x0342), 0x17},
-	{CCI_REG8(0x0343), 0x90},
-	{CCI_REG8(0x0340), 0x0D},
-	{CCI_REG8(0x0341), 0xE0},
-	{CCI_REG8(0x0344), 0x00},
-	{CCI_REG8(0x0345), 0x00},
-	{CCI_REG8(0x0346), 0x00},
-	{CCI_REG8(0x0347), 0x00},
-	{CCI_REG8(0x0348), 0x12},
-	{CCI_REG8(0x0349), 0x2F},
-	{CCI_REG8(0x034A), 0x0D},
-	{CCI_REG8(0x034B), 0xA7},
-	{CCI_REG8(0x0381), 0x01},
-	{CCI_REG8(0x0383), 0x01},
-	{CCI_REG8(0x0385), 0x01},
-	{CCI_REG8(0x0387), 0x01},
-	{CCI_REG8(0x0900), 0x00},
-	{CCI_REG8(0x0901), 0x11},
-	{CCI_REG8(0x0902), 0x0A},
-	{CCI_REG8(0x3F4C), 0x01},
-	{CCI_REG8(0x3F4D), 0x01},
-	{CCI_REG8(0x4254), 0x7F},
-	{CCI_REG8(0x0401), 0x00},
-	{CCI_REG8(0x0404), 0x00},
-	{CCI_REG8(0x0405), 0x10},
-	{CCI_REG8(0x0408), 0x00},
-	{CCI_REG8(0x0409), 0x00},
-	{CCI_REG8(0x040A), 0x00},
-	{CCI_REG8(0x040B), 0x14},
-	{CCI_REG8(0x040C), 0x12},
-	{CCI_REG8(0x040D), 0x30},
-	{CCI_REG8(0x040E), 0x0D},
-	{CCI_REG8(0x040F), 0x80},
-	{CCI_REG8(0xBC41), 0x01},
-	{CCI_REG8(0x034C), 0x12},
-	{CCI_REG8(0x034D), 0x30},
-	{CCI_REG8(0x034E), 0x0D},
-	{CCI_REG8(0x034F), 0x80},
-	{CCI_REG8(0x3E20), 0x00},
-	{CCI_REG8(0x3E37), 0x00},
-	{CCI_REG8(0x3E3B), 0x00},
-	{CCI_REG8(0x3614), 0x00},
-	{CCI_REG8(0x3616), 0x0E},
-	{CCI_REG8(0x3617), 0x66},
-	{CCI_REG8(0x0106), 0x00},
-	{CCI_REG8(0x0B00), 0x00},
-	{CCI_REG8(0x0B05), 0x00},
-	{CCI_REG8(0x0B06), 0x00},
-	{CCI_REG8(0x3230), 0x00},
-	{CCI_REG8(0x3602), 0x00},
-	{CCI_REG8(0x3C00), 0x5B},
-	{CCI_REG8(0x3C01), 0x54},
-	{CCI_REG8(0x3C02), 0x77},
-	{CCI_REG8(0x3C03), 0x66},
-	{CCI_REG8(0x3C04), 0xC8},
-	{CCI_REG8(0x3C05), 0x14},
-	{CCI_REG8(0x3C06), 0x01},
-	{CCI_REG8(0x3C07), 0x01},
-	{CCI_REG8(0x3F14), 0x01},
-	{CCI_REG8(0x3F17), 0x00},
-	{CCI_REG8(0x3F3C), 0x01},
-	{CCI_REG8(0x3F78), 0x00},
-	{CCI_REG8(0x3F79), 0xB4},
-	{CCI_REG8(0x3F7C), 0x00},
-	{CCI_REG8(0x3F7D), 0x00},
-	{CCI_REG8(0x0202), 0x03},
-	{CCI_REG8(0x0203), 0xE8},
-	{CCI_REG8(0x0204), 0x00},
-	{CCI_REG8(0x0205), 0x00},
-	{CCI_REG8(0x020E), 0x01},
-	{CCI_REG8(0x020F), 0x00},
-};
-
 /*
  * The colour filter is a Quad Bayer array: each 2x2 block of pixels has
- * the same colour. The full resolution mode is not a regular Bayer
- * pattern, the 2x2 binned mode sums each same-colour block and outputs
- * RGGB.
+ * the same colour. The full resolution readout is not a regular Bayer
+ * pattern and no media bus code describes it, so it is not offered. The
+ * 2x2 binned mode sums each same-colour block and outputs RGGB.
  */
 static const struct cci_reg_sequence mode_2304x1728_regs[] = {
 	{CCI_REG8(0x0112), 0x0A},
@@ -531,7 +438,6 @@ static const char * const imx371_supply_name[] = {
 #define IMX371_NUM_SUPPLIES ARRAY_SIZE(imx371_supply_name)
 
 enum {
-	IMX371_LINK_FREQ_1308MBPS,
 	IMX371_LINK_FREQ_798MBPS,
 };
 
@@ -539,28 +445,17 @@ enum {
  * The pixel array processes 4 / IVTSYCK_DIV pixels per cycle of the VT pixel
  * clock (EXCK / PREPLLCK_VT_DIV * PLL_IVT_MPY / IVTPXCK_DIV). Its rate does
  * not follow the link frequency, a FIFO sits between the pixel array and
- * the CSI-2 transmitter. The frame intervals of both modes match these rates.
+ * the CSI-2 transmitter. The frame interval of the mode matches this rate.
  */
-#define IMX371_PIXEL_RATE_1308MBPS	(24000000ULL / 4 * 268 / 5 * 4 / 2)
 #define IMX371_PIXEL_RATE_798MBPS	(24000000ULL / 4 * 222 / 5 * 4 / 4)
 
 static const s64 link_freq_menu_items_24[] = {
-	[IMX371_LINK_FREQ_1308MBPS] = 654000000ULL,
 	[IMX371_LINK_FREQ_798MBPS] = 399000000ULL,
 };
 
 #define REGS(_list) { .num_of_regs = ARRAY_SIZE(_list), .regs = _list, }
 
 static const struct imx371_link_freq_config link_freq_configs_24[] = {
-	[IMX371_LINK_FREQ_1308MBPS] = {
-		.pixels_per_line = IMX371_PPL_DEFAULT,
-		.pixel_rate = IMX371_PIXEL_RATE_1308MBPS,
-		.link_cfg = {
-			[IMX371_4_LANE_MODE] = {
-				.reg_list = REGS(mipi_1308mbps_24mhz_4l),
-			},
-		}
-	},
 	[IMX371_LINK_FREQ_798MBPS] = {
 		.pixels_per_line = IMX371_PPL_BINNED,
 		.pixel_rate = IMX371_PIXEL_RATE_798MBPS,
@@ -574,27 +469,6 @@ static const struct imx371_link_freq_config link_freq_configs_24[] = {
 
 /* Mode configs */
 static const struct imx371_mode supported_modes[] = {
-	{
-		/*
-		 * All 3496 lines are read out, the digital crop drops 20 lines
-		 * at the top and at the bottom.
-		 */
-		.width = 4656,
-		.height = 3456,
-		.vts_def = IMX371_VTS_30FPS,
-		.vts_min = IMX371_VTS_30FPS,
-		.reg_list = {
-			.num_of_regs = ARRAY_SIZE(mode_4656x3456_regs),
-			.regs = mode_4656x3456_regs,
-		},
-		.link_freq_index = IMX371_LINK_FREQ_1308MBPS,
-		.crop = {
-			.left = IMX371_PIXEL_ARRAY_LEFT,
-			.top = IMX371_PIXEL_ARRAY_TOP + 20,
-			.width = 4656,
-			.height = 3456,
-		},
-	},
 	{
 		/*
 		 * 2328x1748 after binning, the digital crop drops 12 columns
