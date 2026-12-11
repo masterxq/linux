@@ -696,9 +696,17 @@ static int venc_set_properties(struct venus_inst *inst)
 		struct hfi_h264_db_control deblock;
 		struct hfi_h264_8x8_transform h264_transform;
 
+		/*
+		 * Leave the timing information out of the VUI. The frame
+		 * interval set with VIDIOC_S_PARM is nominal: buffers carry
+		 * their own timestamps and may come at any interval, while
+		 * the VUI would signal a fixed frame rate. Decoders that
+		 * time the display by it drop or delay pictures of streams
+		 * with a varying rate.
+		 */
 		ptype = HFI_PROPERTY_PARAM_VENC_H264_VUI_TIMING_INFO;
-		info.enable = 1;
-		info.fixed_framerate = 1;
+		info.enable = 0;
+		info.fixed_framerate = 0;
 		info.time_scale = NSEC_PER_SEC;
 
 		ret = hfi_session_set_property(inst, ptype, &info);
