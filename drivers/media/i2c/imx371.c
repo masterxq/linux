@@ -545,6 +545,38 @@ static inline struct imx371 *to_imx371(struct v4l2_subdev *_sd)
 	return container_of(_sd, struct imx371, sd);
 }
 
+/* A mode is usable if the board supports the link frequency it needs */
+static bool imx371_mode_usable(const struct imx371 *imx371,
+			       const struct imx371_mode *mode)
+{
+	return test_bit(mode->link_freq_index, &imx371->link_freq_bitmap);
+}
+
+static const struct imx371_mode *
+imx371_find_mode(const struct imx371 *imx371, u32 width, u32 height)
+{
+	const struct imx371_mode *best = NULL;
+	u32 best_error = U32_MAX;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+		const struct imx371_mode *mode = &supported_modes[i];
+		u32 error;
+
+		if (!imx371_mode_usable(imx371, mode))
+			continue;
+
+		error = abs_diff(mode->width, width) +
+			abs_diff(mode->height, height);
+		if (error < best_error) {
+			best = mode;
+			best_error = error;
+		}
+	}
+
+	return best;
+}
+
 /* Get bayer order based on flip setting. */
 static u32 imx371_get_format_code(const struct imx371 *imx371)
 {
@@ -567,8 +599,8 @@ static int imx371_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	struct v4l2_rect *try_crop;
 
 	/* Initialize try_fmt */
-	try_fmt->width = supported_modes[0].width;
-	try_fmt->height = supported_modes[0].height;
+	try_fmt->width = imx371->cur_mode->width;
+	try_fmt->height = imx371->cur_mode->height;
 	try_fmt->code = imx371_get_format_code(imx371);
 	try_fmt->field = V4L2_FIELD_NONE;
 
@@ -707,19 +739,27 @@ static int imx371_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
 	struct imx371 *imx371 = to_imx371(sd);
-
-	if (fse->index >= ARRAY_SIZE(supported_modes))
-		return -EINVAL;
+	unsigned int index = fse->index;
+	unsigned int i;
 
 	if (fse->code != imx371_get_format_code(imx371))
 		return -EINVAL;
 
-	fse->min_width = supported_modes[fse->index].width;
-	fse->max_width = fse->min_width;
-	fse->min_height = supported_modes[fse->index].height;
-	fse->max_height = fse->min_height;
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+		if (!imx371_mode_usable(imx371, &supported_modes[i]))
+			continue;
+		if (index--)
+			continue;
 
-	return 0;
+		fse->min_width = supported_modes[i].width;
+		fse->max_width = fse->min_width;
+		fse->min_height = supported_modes[i].height;
+		fse->max_height = fse->min_height;
+
+		return 0;
+	}
+
+	return -EINVAL;
 }
 
 static void imx371_update_pad_format(struct imx371 *imx371,
@@ -778,9 +818,7 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
 
 	fmt->format.code = imx371_get_format_code(imx371);
 
-	mode = v4l2_find_nearest_size(supported_modes,
-		ARRAY_SIZE(supported_modes), width, height,
-		fmt->format.width, fmt->format.height);
+	mode = imx371_find_mode(imx371, fmt->format.width, fmt->format.height);
 	imx371_update_pad_format(imx371, mode, fmt);
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 		framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
@@ -1079,7 +1117,8 @@ static const struct v4l2_subdev_internal_ops imx371_internal_ops = {
 static int imx371_init_controls(struct imx371 *imx371)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx371->sd);
-	const struct imx371_link_freq_config *link_freq_cfgs;
+	const struct imx371_mode *mode = imx371->cur_mode;
+	const struct imx371_link_freq_config *link_freq_cfg;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
 	const struct imx371_link_cfg *link_cfg;
@@ -1087,6 +1126,7 @@ static int imx371_init_controls(struct imx371 *imx371)
 	s64 vblank_min;
 	int exposure_max;
 	s64 pixel_rate;
+	s64 link_freq;
 	int ret;
 
 	ctrl_hdlr = &imx371->ctrl_handler;
@@ -1100,7 +1140,7 @@ static int imx371_init_controls(struct imx371 *imx371)
 				&imx371_ctrl_ops,
 				V4L2_CID_LINK_FREQ,
 				ARRAY_SIZE(link_freq_menu_items_24) - 1,
-				0,
+				mode->link_freq_index,
 				imx371->link_freq_menu_items);
 
 	if (imx371->link_freq)
@@ -1116,10 +1156,10 @@ static int imx371_init_controls(struct imx371 *imx371)
 	if (imx371->vflip)
 		imx371->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 
-	link_freq_cfgs = &imx371->link_freq_configs[0];
-	link_cfg = link_freq_cfgs[imx371->lane_mode_idx].link_cfg;
-	pixel_rate = link_freq_to_pixel_rate(imx371->link_freq_menu_items[0],
-					     link_cfg);
+	link_freq_cfg = &imx371->link_freq_configs[mode->link_freq_index];
+	link_cfg = &link_freq_cfg->link_cfg[imx371->lane_mode_idx];
+	link_freq = imx371->link_freq_menu_items[mode->link_freq_index];
+	pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
 	dev_dbg(&client->dev, "pixel_rate: %lld\n", pixel_rate);
 
 	/* By default, PIXEL_RATE is read only */
@@ -1138,10 +1178,10 @@ static int imx371_init_controls(struct imx371 *imx371)
 
 	imx371->hblank = v4l2_ctrl_new_std(
 				ctrl_hdlr, &imx371_ctrl_ops, V4L2_CID_HBLANK,
-				IMX371_PPL_DEFAULT - imx371->cur_mode->width,
-				IMX371_PPL_DEFAULT - imx371->cur_mode->width,
+				link_freq_cfg->pixels_per_line - mode->width,
+				link_freq_cfg->pixels_per_line - mode->width,
 				1,
-				IMX371_PPL_DEFAULT - imx371->cur_mode->width);
+				link_freq_cfg->pixels_per_line - mode->width);
 
 	if (imx371->hblank)
 		imx371->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
@@ -1323,8 +1363,9 @@ static int imx371_probe(struct i2c_client *client)
 	if (ret)
 		goto error_identify;
 
-	/* Set default mode to max resolution */
-	imx371->cur_mode = &supported_modes[0];
+	/* Default to the largest mode the board supports */
+	imx371->cur_mode = imx371_find_mode(imx371, IMX371_PIXEL_ARRAY_WIDTH,
+					    IMX371_PIXEL_ARRAY_HEIGHT);
 
 	ret = imx371_init_controls(imx371);
 	if (ret)
