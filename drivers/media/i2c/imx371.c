@@ -130,7 +130,6 @@ struct imx371_reg_list {
 };
 
 struct imx371_link_cfg {
-	unsigned int lf_to_pix_rate_factor;
 	struct imx371_reg_list reg_list;
 };
 
@@ -142,6 +141,8 @@ enum {
 /* Link frequency config */
 struct imx371_link_freq_config {
 	u32 pixels_per_line;
+	/* Pixel rate of the pixel array with the PLL setup of this config */
+	u64 pixel_rate;
 
 	/* Configuration for this link frequency / num lanes selection */
 	struct imx371_link_cfg link_cfg[IMX371_LANE_CONFIGS];
@@ -535,26 +536,13 @@ enum {
 };
 
 /*
- * Pixel rate does not necessarily relate to link frequency on this sensor as
- * there is a FIFO between the pixel array pipeline and the MIPI serializer.
- * The recommendation from Sony is that the pixel array is always run with a
- * line length of 6032 pixels, which means that there is a large amount of
- * blanking time for the 1048x780 mode. There is no need to replicate this
- * blanking on the CSI2 bus, and the configuration of register 0x0301 allows the
- * divider to be altered.
- *
- * The actual factor between link frequency and pixel rate is in the
- * imx371_link_cfg, so use this to convert between the two.
- * bits per pixel being 10, and D-PHY being DDR is assumed by this function, so
- * the value is only the combination of number of lanes and pixel clock divider.
+ * The pixel array processes 4 / IVTSYCK_DIV pixels per cycle of the VT pixel
+ * clock (EXCK / PREPLLCK_VT_DIV * PLL_IVT_MPY / IVTPXCK_DIV). Its rate does
+ * not follow the link frequency, a FIFO sits between the pixel array and
+ * the CSI-2 transmitter. The frame intervals of both modes match these rates.
  */
-static u64 link_freq_to_pixel_rate(u64 f, const struct imx371_link_cfg *link_cfg)
-{
-	f *= 2 * link_cfg->lf_to_pix_rate_factor;
-	do_div(f, 10);
-
-	return f;
-}
+#define IMX371_PIXEL_RATE_1308MBPS	(24000000ULL / 4 * 268 / 5 * 4 / 2)
+#define IMX371_PIXEL_RATE_798MBPS	(24000000ULL / 4 * 222 / 5 * 4 / 4)
 
 static const s64 link_freq_menu_items_24[] = {
 	[IMX371_LINK_FREQ_1308MBPS] = 654000000ULL,
@@ -566,18 +554,18 @@ static const s64 link_freq_menu_items_24[] = {
 static const struct imx371_link_freq_config link_freq_configs_24[] = {
 	[IMX371_LINK_FREQ_1308MBPS] = {
 		.pixels_per_line = IMX371_PPL_DEFAULT,
+		.pixel_rate = IMX371_PIXEL_RATE_1308MBPS,
 		.link_cfg = {
 			[IMX371_4_LANE_MODE] = {
-				.lf_to_pix_rate_factor = 4,
 				.reg_list = REGS(mipi_1308mbps_24mhz_4l),
 			},
 		}
 	},
 	[IMX371_LINK_FREQ_798MBPS] = {
 		.pixels_per_line = IMX371_PPL_BINNED,
+		.pixel_rate = IMX371_PIXEL_RATE_798MBPS,
 		.link_cfg = {
 			[IMX371_4_LANE_MODE] = {
-				.lf_to_pix_rate_factor = 4,
 				.reg_list = REGS(mipi_798mbps_24mhz_4l),
 			},
 		}
@@ -930,15 +918,13 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_format *fmt)
 {
 	struct imx371 *imx371 = to_imx371(sd);
-	const struct imx371_link_freq_config *link_freq_cfgs;
-	const struct imx371_link_cfg *link_cfg;
+	const struct imx371_link_freq_config *link_freq_cfg;
 	struct v4l2_mbus_framefmt *framefmt;
 	const struct imx371_mode *mode;
 	s32 vblank_def;
 	s32 vblank_min;
 	s64 h_blank;
 	s64 pixel_rate;
-	s64 link_freq;
 
 	mutex_lock(&imx371->mutex);
 
@@ -953,12 +939,9 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
 		imx371->cur_mode = mode;
 		__v4l2_ctrl_s_ctrl(imx371->link_freq, mode->link_freq_index);
 
-		link_freq = imx371->link_freq_menu_items[mode->link_freq_index];
-		link_freq_cfgs =
+		link_freq_cfg =
 			&imx371->link_freq_configs[mode->link_freq_index];
-
-		link_cfg = &link_freq_cfgs->link_cfg[imx371->lane_mode_idx];
-		pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
+		pixel_rate = link_freq_cfg->pixel_rate;
 		__v4l2_ctrl_modify_range(imx371->pixel_rate, pixel_rate,
 					 pixel_rate, 1, pixel_rate);
 		/* Update limits and set FPS to default */
@@ -973,9 +956,7 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
 		__v4l2_ctrl_s_ctrl(imx371->vblank, vblank_def);
 		/* The exposure limit follows VBLANK, also if VBLANK kept its value */
 		imx371_adjust_exposure_range(imx371);
-		h_blank =
-			imx371->link_freq_configs[mode->link_freq_index].pixels_per_line
-			 - imx371->cur_mode->width;
+		h_blank = link_freq_cfg->pixels_per_line - mode->width;
 		__v4l2_ctrl_modify_range(imx371->hblank, h_blank,
 					 h_blank, 1, h_blank);
 	}
@@ -1247,12 +1228,10 @@ static int imx371_init_controls(struct imx371 *imx371)
 	const struct imx371_link_freq_config *link_freq_cfg;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
-	const struct imx371_link_cfg *link_cfg;
 	s64 vblank_def;
 	s64 vblank_min;
 	int exposure_max;
 	s64 pixel_rate;
-	s64 link_freq;
 	int ret;
 
 	ctrl_hdlr = &imx371->ctrl_handler;
@@ -1283,9 +1262,7 @@ static int imx371_init_controls(struct imx371 *imx371)
 		imx371->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 
 	link_freq_cfg = &imx371->link_freq_configs[mode->link_freq_index];
-	link_cfg = &link_freq_cfg->link_cfg[imx371->lane_mode_idx];
-	link_freq = imx371->link_freq_menu_items[mode->link_freq_index];
-	pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
+	pixel_rate = link_freq_cfg->pixel_rate;
 	dev_dbg(&client->dev, "pixel_rate: %lld\n", pixel_rate);
 
 	/* By default, PIXEL_RATE is read only */
