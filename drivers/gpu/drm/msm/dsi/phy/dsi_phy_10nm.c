@@ -311,12 +311,27 @@ static void dsi_pll_10nm_dump_state(struct dsi_pll_10nm *pll, const char *when)
 		readl(phy->pll_base + REG_DSI_10nm_PHY_PLL_COMMON_STATUS_ONE));
 }
 
+#define DSI_10nm_PHY_CMN_CTRL_0_LANES_MASK \
+	(DSI_10nm_PHY_CMN_CTRL_0_DLN0_SHUTDOWNB | \
+	 DSI_10nm_PHY_CMN_CTRL_0_DLN1_SHUTDOWNB | \
+	 DSI_10nm_PHY_CMN_CTRL_0_CLK_SHUTDOWNB | \
+	 DSI_10nm_PHY_CMN_CTRL_0_DLN2_SHUTDOWNB | \
+	 DSI_10nm_PHY_CMN_CTRL_0_DLN3_SHUTDOWNB)
+
 static void dsi_pll_disable_pll_bias(struct dsi_pll_10nm *pll)
 {
 	u32 data = readl(pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
 
+	data &= ~DSI_10nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+	/*
+	 * dsi_pll_enable_pll_bias() powered the digital top up. Unless the
+	 * PHY is enabled (lanes on), nothing else needs it.
+	 */
+	if (!(data & DSI_10nm_PHY_CMN_CTRL_0_LANES_MASK))
+		data &= ~DSI_10nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B;
+
 	writel(0, pll->phy->pll_base + REG_DSI_10nm_PHY_PLL_SYSTEM_MUXES);
-	writel(data & ~BIT(5), pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	writel(data, pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
 	ndelay(250);
 }
 
@@ -324,7 +339,15 @@ static void dsi_pll_enable_pll_bias(struct dsi_pll_10nm *pll)
 {
 	u32 data = readl(pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
 
-	writel(data | BIT(5), pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	/*
+	 * The PLL does not lock while the digital top is powered down. The
+	 * clock framework can enable the PLL before dsi_10nm_phy_enable()
+	 * ran, e.g. when of_clk_add_hw_provider() reparents an enabled
+	 * orphan display clock at probe, so power it up here as well.
+	 */
+	data |= DSI_10nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
+		DSI_10nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+	writel(data, pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
 	writel(0xc0, pll->phy->pll_base + REG_DSI_10nm_PHY_PLL_SYSTEM_MUXES);
 	ndelay(250);
 }
@@ -837,7 +860,8 @@ static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 	}
 
 	/* de-assert digital and pll power down */
-	data = BIT(6) | BIT(5);
+	data = DSI_10nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
+	       DSI_10nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
 	writel(data, base + REG_DSI_10nm_PHY_CMN_CTRL_0);
 
 	/* Assert PLL core reset */
