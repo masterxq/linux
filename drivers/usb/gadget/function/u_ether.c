@@ -1179,6 +1179,12 @@ struct net_device *gether_connect(struct gether *link)
 
 		spin_lock(&dev->lock);
 		dev->port_usb = link;
+		/*
+		 * The host selected the data interface, so the bus is active.
+		 * A suspend seen while the link was not connected ended with
+		 * a bus reset, which does not resume the function.
+		 */
+		link->is_suspend = false;
 		if (netif_running(dev->net)) {
 			if (link->open)
 				link->open(link);
