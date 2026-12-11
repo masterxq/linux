@@ -1386,6 +1386,8 @@ int q6afe_port_stop(struct q6afe_port *port)
 	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP);
 	if (ret)
 		dev_err(afe->dev, "AFE close failed %d\n", ret);
+	else
+		dev_dbg(afe->dev, "port 0x%x stopped\n", port_id);
 
 	return ret;
 }
@@ -1791,6 +1793,8 @@ int q6afe_port_start(struct q6afe_port *port)
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
+	else
+		dev_dbg(afe->dev, "port 0x%x started\n", port_id);
 
 	return ret;
 }
