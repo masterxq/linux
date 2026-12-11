@@ -543,10 +543,16 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 	}
 }
 
+/*
+ * The input current limit set for the attached source. ICL_STATUS holds what
+ * AICL currently allows below it; with the periodic AICL rerun it restarts
+ * from 0 every few seconds on a source that cannot deliver the full limit.
+ */
 static inline int smb_get_current_limit(struct smb_chip *chip,
 					 unsigned int *val)
 {
-	int rc = regmap_read(chip->regmap, chip->base + ICL_STATUS, val);
+	int rc = regmap_read(chip->regmap,
+			     chip->base + USBIN_CURRENT_LIMIT_CFG, val);
 
 	if (rc >= 0)
 		*val *= CURRENT_SCALE_FACTOR;
@@ -872,11 +878,18 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * AICL moved the effective input current limit. None of the reported
+ * properties follow it, so this is only a debug aid.
+ */
 static irqreturn_t smb_handle_usb_icl_change(int irq, void *data)
 {
 	struct smb_chip *chip = data;
+	unsigned int icl;
 
-	power_supply_changed(chip->chg_psy);
+	if (!regmap_read(chip->regmap, chip->base + ICL_STATUS, &icl))
+		dev_dbg(chip->dev, "AICL input current %u uA\n",
+			icl * CURRENT_SCALE_FACTOR);
 
 	return IRQ_HANDLED;
 }
