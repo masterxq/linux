@@ -333,6 +333,13 @@
 #define STAT_FUNCTION_CFG_BIT				BIT(1)
 #define STAT_IRQ_PULSING_EN_BIT				BIT(0)
 
+/*
+ * APSD runs by itself on every plug-in and needs about a second. Poll for
+ * its result and restart it once if it has not finished in time.
+ */
+#define APSD_POLL_MS					250
+#define APSD_TIMEOUT_MS					5000
+
 #define SDP_CURRENT_UA					500000
 #define CDP_CURRENT_UA					1500000
 #define DCP_CURRENT_UA					1500000
@@ -344,6 +351,15 @@
 #define SMB2_FLOAT_VOLTAGE_MAX_UV			4920000
 #define SMB2_FLOAT_VOLTAGE_STEP_UV			7500
 /* clang-format on */
+
+enum smb_apsd_state {
+	SMB_APSD_WAIT,		/* waiting for the run started by the plug-in */
+	SMB_APSD_RERUN,		/* waiting for our restart */
+	SMB_APSD_TIMEOUT,	/* no result, using the SDP limit */
+};
+
+/* chip->events */
+#define SMB_EVENT_PLUGIN				0
 
 enum charger_status {
 	TRICKLE_CHARGE = 0,
@@ -371,6 +387,9 @@ struct smb_init_register {
  * @batt_info:		Battery data from DT
  * @initial_charge_enable: Charging enable state before hardware setup
  * @status_change_work: Worker to handle plug/unplug events
+ * @events:		Events for the worker (SMB_EVENT_*)
+ * @apsd_state:		APSD progress since the last plug event
+ * @apsd_start:		Start of the current APSD wait, in jiffies
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -387,6 +406,9 @@ struct smb_chip {
 	u8 initial_charge_enable;
 
 	struct delayed_work status_change_work;
+	unsigned long events;
+	enum smb_apsd_state apsd_state;
+	unsigned long apsd_start;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -543,38 +565,69 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 			    val_raw);
 }
 
+/*
+ * Returns true while the worker keeps waiting for APSD. Restarting APSD on
+ * every poll would keep it from ever finishing, so it is restarted once per
+ * plug-in, after APSD_TIMEOUT_MS without a result.
+ */
+static bool smb_apsd_wait(struct smb_chip *chip)
+{
+	unsigned long timeout = chip->apsd_start +
+				msecs_to_jiffies(APSD_TIMEOUT_MS);
+
+	switch (chip->apsd_state) {
+	case SMB_APSD_WAIT:
+		if (time_before(jiffies, timeout))
+			break;
+
+		dev_dbg(chip->dev, "APSD has no result, rerunning it\n");
+		regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+				   APSD_RERUN_BIT, APSD_RERUN_BIT);
+		chip->apsd_state = SMB_APSD_RERUN;
+		chip->apsd_start = jiffies;
+		break;
+	case SMB_APSD_RERUN:
+		if (time_before(jiffies, timeout))
+			break;
+
+		dev_warn(chip->dev, "APSD has no result, using the SDP limit\n");
+		chip->apsd_state = SMB_APSD_TIMEOUT;
+		return false;
+	case SMB_APSD_TIMEOUT:
+		return false;
+	}
+
+	schedule_delayed_work(&chip->status_change_work,
+			      msecs_to_jiffies(APSD_POLL_MS));
+	return true;
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
-	unsigned int charger_type, current_ua;
+	unsigned int current_ua;
+	int charger_type;
 	int usb_online = 0;
-	int count, rc;
+	int rc;
 	struct smb_chip *chip;
 
 	chip = container_of(work, struct smb_chip, status_change_work.work);
+
+	if (test_and_clear_bit(SMB_EVENT_PLUGIN, &chip->events)) {
+		chip->apsd_state = SMB_APSD_WAIT;
+		chip->apsd_start = jiffies;
+	}
 
 	smb_get_prop_usb_online(chip, &usb_online);
 	if (!usb_online)
 		return;
 
-	for (count = 0; count < 3; count++) {
-		dev_dbg(chip->dev, "get charger type retry %d\n", count);
-		rc = smb_apsd_get_charger_type(chip, &charger_type);
-		if (rc != -EAGAIN)
-			break;
-		msleep(100);
-	}
-
-	if (rc < 0 && rc != -EAGAIN) {
+	rc = smb_apsd_get_charger_type(chip, &charger_type);
+	if (rc == -EAGAIN) {
+		if (smb_apsd_wait(chip))
+			return;
+		charger_type = POWER_SUPPLY_USB_TYPE_SDP;
+	} else if (rc < 0) {
 		dev_err(chip->dev, "get charger type failed: %d\n", rc);
-		return;
-	}
-
-	if (rc < 0) {
-		rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-					APSD_RERUN_BIT, APSD_RERUN_BIT);
-		schedule_delayed_work(&chip->status_change_work,
-				      msecs_to_jiffies(1000));
-		dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
 		return;
 	}
 
@@ -590,6 +643,9 @@ static void smb_status_change_work(struct work_struct *work)
 		current_ua = SDP_CURRENT_UA;
 		break;
 	}
+
+	dev_dbg(chip->dev, "usb type %d, input current limit %u uA\n",
+		charger_type, current_ua);
 
 	smb_set_current_limit(chip, current_ua);
 	power_supply_changed(chip->chg_psy);
@@ -736,6 +792,7 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 {
 	struct smb_chip *chip = data;
 
+	set_bit(SMB_EVENT_PLUGIN, &chip->events);
 	power_supply_changed(chip->chg_psy);
 
 	schedule_delayed_work(&chip->status_change_work,
@@ -1120,6 +1177,7 @@ skip_float_voltage:
 	platform_set_drvdata(pdev, chip);
 
 	/* Initialise charger state */
+	set_bit(SMB_EVENT_PLUGIN, &chip->events);
 	schedule_delayed_work(&chip->status_change_work, 0);
 
 	return 0;
