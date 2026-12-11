@@ -3203,10 +3203,23 @@ static void ath10k_bss_disassoc(struct ieee80211_hw *hw,
 	ath10k_dbg(ar, ATH10K_DBG_MAC, "mac vdev %i disassoc bssid %pM\n",
 		   arvif->vdev_id, arvif->bssid);
 
-	ret = ath10k_wmi_vdev_down(ar, arvif->vdev_id);
-	if (ret)
-		ath10k_warn(ar, "failed to down vdev %i: %d\n",
-			    arvif->vdev_id, ret);
+	/* mac80211 also reports a disassociation for a vdev that never came
+	 * up, e.g. when it replays the station state after a firmware restart
+	 * while a connection attempt is pending. A down for a vdev that is not
+	 * up while its peer still exists makes WCN3990 firmware assert; such a
+	 * vdev is brought down after the stop instead.
+	 */
+	if (arvif->is_up) {
+		ret = ath10k_wmi_vdev_down(ar, arvif->vdev_id);
+		if (ret)
+			ath10k_warn(ar, "failed to down vdev %i: %d\n",
+				    arvif->vdev_id, ret);
+		arvif->u.sta.down_pending = false;
+	} else {
+		ath10k_dbg(ar, ATH10K_DBG_MAC,
+			   "mac vdev %i disassoc without down (not up)\n",
+			   arvif->vdev_id);
+	}
 
 	arvif->def_wep_key_idx = -1;
 
@@ -8985,6 +8998,26 @@ unlock:
 	mutex_unlock(&ar->conf_mutex);
 }
 
+/* Whether a peer other than the vdev's own address exists on the vdev */
+static bool ath10k_mac_vif_has_remote_peer(struct ath10k *ar,
+					   struct ath10k_vif *arvif)
+{
+	struct ath10k_peer *peer;
+	bool found = false;
+
+	spin_lock_bh(&ar->data_lock);
+	list_for_each_entry(peer, &ar->peers, list) {
+		if (peer->vdev_id == arvif->vdev_id &&
+		    !ether_addr_equal(peer->addr, arvif->vif->addr)) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_bh(&ar->data_lock);
+
+	return found;
+}
+
 static int
 ath10k_mac_op_assign_vif_chanctx(struct ieee80211_hw *hw,
 				 struct ieee80211_vif *vif,
@@ -9015,6 +9048,9 @@ ath10k_mac_op_assign_vif_chanctx(struct ieee80211_hw *hw,
 	}
 
 	arvif->is_started = true;
+
+	if (arvif->vdev_type == WMI_VDEV_TYPE_STA)
+		arvif->u.sta.down_pending = true;
 
 	ret = ath10k_mac_vif_setup_ps(arvif);
 	if (ret) {
@@ -9098,6 +9134,29 @@ ath10k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
 	if (ret)
 		ath10k_warn(ar, "failed to stop vdev %i: %d\n",
 			    arvif->vdev_id, ret);
+
+	/* A station vdev whose connection attempt failed before it came up
+	 * (authentication or association failure, rejection) never got a
+	 * down. WCN3990 firmware then keeps the vdev in a state that holds
+	 * the Auth frames of the next attempt for about 20 seconds. The down
+	 * has to come after the peer deletion and the stop: a down while the
+	 * AP peer exists makes the firmware assert. mac80211 also unassigns
+	 * the channel context between authentication and association when
+	 * the channel width changes, with the AP peer still present; the
+	 * down then stays pending for the next unassignment.
+	 */
+	if (arvif->vdev_type == WMI_VDEV_TYPE_STA &&
+	    arvif->u.sta.down_pending &&
+	    !ath10k_mac_vif_has_remote_peer(ar, arvif)) {
+		ath10k_dbg(ar, ATH10K_DBG_MAC, "mac vdev %i down after stop\n",
+			   arvif->vdev_id);
+
+		ret = ath10k_wmi_vdev_down(ar, arvif->vdev_id);
+		if (ret)
+			ath10k_warn(ar, "failed to down vdev %i after stop: %d\n",
+				    arvif->vdev_id, ret);
+		arvif->u.sta.down_pending = false;
+	}
 
 	arvif->is_started = false;
 

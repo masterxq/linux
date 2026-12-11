@@ -605,6 +605,8 @@ struct ath10k_vif {
 	union {
 		struct {
 			u32 uapsd;
+			/* vdev started and not brought down since */
+			bool down_pending;
 		} sta;
 		struct {
 			/* 512 stations */
