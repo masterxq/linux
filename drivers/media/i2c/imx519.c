@@ -98,23 +98,15 @@
 #define IMX519_LINK_FREQ_CPHY		500399375LL
 
 /*
- * Pixel rates reported to userspace.
- * D-PHY: 4 lanes * 740 MHz * 2 bits/symbol / 10 bpp = 592 Mpix/s
- * C-PHY: 3 trios * 500.4 MHz * 2.28 bits/symbol * 16/7 / 10 bpp ≈ 1143.77 Mpix/s
- */
-#define IMX519_PIXEL_RATE_DPHY		592000000LL
-#define IMX519_PIXEL_RATE_CPHY		1143770000LL
-
-/*
- * Internal total pixel clock used for frame-length timing math.
- * This is line_length_pix * frame_length_lines * fps for the mode and is
- * distinct from the V4L2 pixel rate (active data bandwidth on the link).
+ * Pixel rate of the pixel array: a line of line_length_pix pixels takes
+ * line_length_pix / pixel rate, a frame frame_length lines of it.
  *
- * D-PHY: 8320 * 4006 * 30 = 999897600
- * C-PHY: 16896 * 3572 * 10 = 603471120 (full-res 10fps), verified across modes
+ * D-PHY: 8320 * 4006 * 30 = 999897600, the full resolution mode at 30 fps.
+ * C-PHY: VT pixel clock 24 MHz / 4 * 343 / 6 = 343 MHz, two pixels per
+ *        clock. The frame intervals of all C-PHY modes match this rate.
  */
-#define IMX519_PIXCLK_DPHY		999897600LL
-#define IMX519_PIXCLK_CPHY		603471120LL
+#define IMX519_PIXEL_RATE_DPHY		999897600LL
+#define IMX519_PIXEL_RATE_CPHY		686000000LL
 
 #define IMX519_FRAME_LENGTH_MAX		0xffdc
 
@@ -205,7 +197,6 @@ struct imx519_phy_config {
 	u32 bus_type;
 	s64 link_freq;
 	s64 pixel_rate;
-	s64 pixclk_hz;
 	unsigned int num_lanes;
 	struct imx519_reg_list phy_regs;
 	const struct imx519_mode *modes;
@@ -598,7 +589,7 @@ static const struct cci_reg_sequence mode_4656x3496_dphy_regs[] = {
 	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0da8 },
 };
 
-/* 16 mpix C-PHY: 4656x3496 @ 10fps, line_length=0x4200, frame_length=0x0df4 */
+/* 16 mpix C-PHY: 4656x3496, line_length=0x4200, frame_length=0x0df4 */
 static const struct cci_reg_sequence mode_4656x3496_cphy_regs[] = {
 	{ IMX519_REG_LINE_LENGTH_PCK, 0x4200 },
 	{ IMX519_REG_FRAME_LENGTH, 0x0df4 },
@@ -625,7 +616,7 @@ static const struct cci_reg_sequence mode_4656x3496_cphy_regs[] = {
 	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0da8 },
 };
 
-/* 4K C-PHY: 3840x2160 @ 21fps, line_length=0x3870, frame_length=0x08d4 */
+/* 4K C-PHY: 3840x2160, line_length=0x3870, frame_length=0x08d4 */
 static const struct cci_reg_sequence mode_3840x2160_cphy_regs[] = {
 	{ IMX519_REG_LINE_LENGTH_PCK, 0x3870 },
 	{ IMX519_REG_FRAME_LENGTH, 0x08d4 },
@@ -652,7 +643,7 @@ static const struct cci_reg_sequence mode_3840x2160_cphy_regs[] = {
 	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0870 },
 };
 
-/* 2x2 binned C-PHY: 2328x1748 @ 30fps, line_length=0x2412, frame_length=0x09ac */
+/* 2x2 binned C-PHY: 2328x1748, line_length=0x2412, frame_length=0x09ac */
 static const struct cci_reg_sequence mode_2328x1748_cphy_regs[] = {
 	{ IMX519_REG_LINE_LENGTH_PCK, 0x2412 },
 	{ IMX519_REG_FRAME_LENGTH, 0x09ac },
@@ -679,7 +670,7 @@ static const struct cci_reg_sequence mode_2328x1748_cphy_regs[] = {
 	{ IMX519_REG_Y_OUTPUT_SIZE, 0x06d4 },
 };
 
-/* 1080p C-PHY: 1920x1080 @ 60fps, line_length=0x25d9, frame_length=0x049c */
+/* 1080p C-PHY: 1920x1080, line_length=0x25d9, frame_length=0x049c */
 static const struct cci_reg_sequence mode_1920x1080_cphy_regs[] = {
 	{ IMX519_REG_LINE_LENGTH_PCK, 0x25d9 },
 	{ IMX519_REG_FRAME_LENGTH, 0x049c },
@@ -706,7 +697,7 @@ static const struct cci_reg_sequence mode_1920x1080_cphy_regs[] = {
 	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0438 },
 };
 
-/* 720p C-PHY: 1280x720 @ 120fps, line_length=0x1b3b, frame_length=0x0334 */
+/* 720p C-PHY: 1280x720, line_length=0x1b3b, frame_length=0x0334 */
 static const struct cci_reg_sequence mode_1280x720_cphy_regs[] = {
 	{ IMX519_REG_LINE_LENGTH_PCK, 0x1b3b },
 	{ IMX519_REG_FRAME_LENGTH, 0x0334 },
@@ -889,7 +880,6 @@ static const struct imx519_phy_config imx519_phy_dphy = {
 	.bus_type = V4L2_MBUS_CSI2_DPHY,
 	.link_freq = IMX519_LINK_FREQ_DPHY,
 	.pixel_rate = IMX519_PIXEL_RATE_DPHY,
-	.pixclk_hz = IMX519_PIXCLK_DPHY,
 	.num_lanes = 4,
 	.phy_regs = {
 		.num_of_regs = ARRAY_SIZE(imx519_dphy_regs),
@@ -903,7 +893,6 @@ static const struct imx519_phy_config imx519_phy_cphy = {
 	.bus_type = V4L2_MBUS_CSI2_CPHY,
 	.link_freq = IMX519_LINK_FREQ_CPHY,
 	.pixel_rate = IMX519_PIXEL_RATE_CPHY,
-	.pixclk_hz = IMX519_PIXCLK_CPHY,
 	.num_lanes = 3,
 	.phy_regs = {
 		.num_of_regs = ARRAY_SIZE(imx519_cphy_regs),
@@ -1308,7 +1297,7 @@ unsigned int imx519_get_frame_length(const struct imx519 *imx519,
 {
 	u64 frame_length;
 
-	frame_length = (u64)timeperframe->numerator * imx519->phy_cfg->pixclk_hz;
+	frame_length = (u64)timeperframe->numerator * imx519->phy_cfg->pixel_rate;
 	do_div(frame_length,
 	       (u64)timeperframe->denominator * mode->line_length_pix);
 
