@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/backlight.h>
@@ -23,6 +24,10 @@ struct sofef00_panel {
 	struct mipi_dsi_device *dsi;
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
+
+	/* Serializes backlight updates against display on/off */
+	struct mutex lock;
+	bool enabled;
 };
 
 static const struct regulator_bulk_data sofef00_supplies[] = {
@@ -82,7 +87,12 @@ static int sofef00_enable(struct drm_panel *panel)
 	struct sofef00_panel *ctx = to_sofef00_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	mutex_lock(&ctx->lock);
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	ctx->enabled = !dsi_ctx.accum_err;
+	mutex_unlock(&ctx->lock);
+
+	dev_dbg(&ctx->dsi->dev, "enable: %d\n", dsi_ctx.accum_err);
 
 	return dsi_ctx.accum_err;
 }
@@ -114,10 +124,13 @@ static int sofef00_panel_prepare(struct drm_panel *panel)
 
 	ret = sofef00_panel_on(ctx);
 	if (ret < 0) {
+		dev_err(&ctx->dsi->dev, "Failed to initialize panel: %d\n", ret);
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(sofef00_supplies), ctx->supplies);
 		return ret;
 	}
+
+	dev_dbg(&ctx->dsi->dev, "prepare\n");
 
 	return 0;
 }
@@ -125,8 +138,17 @@ static int sofef00_panel_prepare(struct drm_panel *panel)
 static int sofef00_disable(struct drm_panel *panel)
 {
 	struct sofef00_panel *ctx = to_sofef00_panel(panel);
+	int ret;
 
-	sofef00_panel_off(ctx);
+	mutex_lock(&ctx->lock);
+	ctx->enabled = false;
+	mutex_unlock(&ctx->lock);
+
+	ret = sofef00_panel_off(ctx);
+	if (ret < 0)
+		dev_err(&ctx->dsi->dev, "Failed to un-initialize panel: %d\n", ret);
+	else
+		dev_dbg(&ctx->dsi->dev, "disable\n");
 
 	return 0;
 }
@@ -135,7 +157,10 @@ static int sofef00_panel_unprepare(struct drm_panel *panel)
 {
 	struct sofef00_panel *ctx = to_sofef00_panel(panel);
 
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(sofef00_supplies), ctx->supplies);
+
+	dev_dbg(&ctx->dsi->dev, "unprepare\n");
 
 	return 0;
 }
@@ -176,21 +201,23 @@ static int sofef00_panel_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
 	struct sofef00_panel *ctx = mipi_dsi_get_drvdata(dsi);
-	int err;
 	u16 brightness = (u16)backlight_get_brightness(bl);
+	int err = 0;
 
-	if (!ctx->panel.prepared)
-		return 0;
+	/*
+	 * The level is written while the display is on, in high speed mode.
+	 * While it is off, backlight_enable() writes it after power on.
+	 */
+	mutex_lock(&ctx->lock);
+	if (ctx->enabled) {
+		dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+		err = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		dev_dbg(&dsi->dev, "brightness %u: %d\n", brightness, err);
+	}
+	mutex_unlock(&ctx->lock);
 
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-
-	err = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	if (err < 0)
-		return err;
-
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-
-	return 0;
+	return err < 0 ? err : 0;
 }
 
 static const struct backlight_ops sofef00_panel_bl_ops = {
@@ -234,6 +261,10 @@ static int sofef00_panel_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
+
+	ret = devm_mutex_init(dev, &ctx->lock);
+	if (ret)
+		return ret;
 
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
