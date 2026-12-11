@@ -644,18 +644,27 @@ static void smb_get_typec_current(struct smb_chip *chip, int *current_ua,
  *  - DCP (also proprietary and floating data lines): 1.5 A, or 3 A when the
  *    Type-C source advertises 3 A with Rp.
  * Rp is not taken for SDP and CDP: a USB-A host port behind a legacy cable
- * cannot provide more than BC 1.2 allows.
+ * cannot provide more than BC 1.2 allows. Behind a legacy cable (USB-A to
+ * USB-C) the Rp comes from the cable, not from the source, so it is not taken
+ * for a DCP either.
  */
 static unsigned int smb_input_current_limit(struct smb_chip *chip,
 					    int charger_type)
 {
+	unsigned int stat5 = 0;
 	bool pd_contract;
+	bool legacy;
 	int typec_ua;
 
 	smb_get_typec_current(chip, &typec_ua, &pd_contract);
 
-	dev_dbg(chip->dev, "usb type %d, Type-C %d uA%s\n", charger_type,
-		typec_ua, pd_contract ? " (PD contract)" : "");
+	regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_5, &stat5);
+	legacy = stat5 & (TYPEC_LEGACY_CABLE_STATUS_BIT |
+			  TYPEC_NONCOMP_LEGACY_CABLE_STATUS_BIT);
+
+	dev_dbg(chip->dev, "usb type %d, Type-C %d uA%s%s\n", charger_type,
+		typec_ua, pd_contract ? " (PD contract)" : "",
+		legacy ? " (legacy cable)" : "");
 
 	if (pd_contract && typec_ua > 0)
 		return min(typec_ua, USBIN_CURRENT_MAX_UA);
@@ -664,7 +673,7 @@ static unsigned int smb_input_current_limit(struct smb_chip *chip,
 	case POWER_SUPPLY_USB_TYPE_CDP:
 		return CDP_CURRENT_UA;
 	case POWER_SUPPLY_USB_TYPE_DCP:
-		if (typec_ua >= TYPEC_3A_CURRENT_UA)
+		if (!legacy && typec_ua >= TYPEC_3A_CURRENT_UA)
 			return TYPEC_3A_CURRENT_UA;
 		return DCP_CURRENT_UA;
 	case POWER_SUPPLY_USB_TYPE_SDP:
