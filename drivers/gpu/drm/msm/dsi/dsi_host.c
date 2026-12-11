@@ -1780,11 +1780,18 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	int ret;
 
-	if (!msg || !msm_host->power_on)
+	if (!msg)
 		return -EINVAL;
 
+	/*
+	 * cmd_mutex keeps msm_dsi_host_power_off() from powering the host
+	 * down while a transfer is in flight.
+	 */
 	mutex_lock(&msm_host->cmd_mutex);
-	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
+	if (msm_host->power_on)
+		ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
+	else
+		ret = -EINVAL;
 	mutex_unlock(&msm_host->cmd_mutex);
 
 	return ret;
@@ -2536,7 +2543,9 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	dsi_sw_reset(msm_host);
 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
 
+	mutex_lock(&msm_host->cmd_mutex);
 	msm_host->power_on = true;
+	mutex_unlock(&msm_host->cmd_mutex);
 	mutex_unlock(&msm_host->dev_mutex);
 
 	return 0;
@@ -2563,6 +2572,11 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 		goto unlock_ret;
 	}
 
+	/* Wait for a running transfer and reject new ones */
+	mutex_lock(&msm_host->cmd_mutex);
+	msm_host->power_on = false;
+	mutex_unlock(&msm_host->cmd_mutex);
+
 	dsi_ctrl_disable(msm_host);
 
 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
@@ -2576,8 +2590,6 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	msm_dsi_sfpb_config(msm_host, false);
 
 	DBG("-");
-
-	msm_host->power_on = false;
 
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);
