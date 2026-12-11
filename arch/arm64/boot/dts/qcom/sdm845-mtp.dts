@@ -703,12 +703,10 @@
 };
 
 &usb_1 {
-	status = "okay";
-};
-
-&usb_1_dwc3 {
 	/* Until we have Type C hooked up we'll force this as peripheral. */
 	dr_mode = "peripheral";
+
+	status = "okay";
 };
 
 &usb_1_hsphy {
@@ -732,10 +730,6 @@
 };
 
 &usb_2 {
-	status = "okay";
-};
-
-&usb_2_dwc3 {
 	/*
 	 * Though the USB block on SDM845 can support host, there's no vbus
 	 * signal for this port on MTP.  Thus (unless you have a non-compliant
@@ -743,6 +737,8 @@
 	 * peripheral mode.
 	 */
 	dr_mode = "peripheral";
+
+	status = "okay";
 };
 
 &usb_2_hsphy {

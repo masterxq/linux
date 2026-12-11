@@ -644,10 +644,7 @@
 &usb_1 {
 	/* We'll use this as USB 2.0 only */
 	qcom,select-utmi-as-pipe-clk;
-	status = "okay";
-};
 
-&usb_1_dwc3 {
 	dr_mode = "peripheral";
 
 	/* Fastest mode for USB 2 */
@@ -656,6 +653,8 @@
 	/* Remove USB3 phy */
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
+
+	status = "okay";
 };
 
 &usb_1_hsphy {

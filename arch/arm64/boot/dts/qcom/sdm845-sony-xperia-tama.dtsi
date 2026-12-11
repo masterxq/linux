@@ -781,17 +781,15 @@
 &ufs_mem_phy { status = "disabled"; };
 
 &usb_1 {
-	status = "okay";
-
 	qcom,select-utmi-as-pipe-clk;
-};
 
-&usb_1_dwc3 {
 	dr_mode = "peripheral";
 
 	maximum-speed = "high-speed";
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
+
+	status = "okay";
 };
 
 &usb_1_hsphy {
