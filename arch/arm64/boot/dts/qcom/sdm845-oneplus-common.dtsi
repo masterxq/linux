@@ -959,6 +959,9 @@
 };
 
 &pmi8998_charger {
+	/* Input current limit follows the Type-C Rp and USB PD contract */
+	power-supplies = <&pmi8998_typec>;
+
 	status = "okay";
 };
 
