@@ -376,6 +376,7 @@ struct smb_init_register {
  * @usb_in_i_chan:	USB_IN current measurement channel
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
+ * @typec_port:		A Type-C port driver owns the Type-C block
  */
 struct smb_chip {
 	struct device *dev;
@@ -393,6 +394,8 @@ struct smb_chip {
 	struct iio_channel *usb_in_v_chan;
 
 	struct power_supply *chg_psy;
+
+	bool typec_port;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -783,8 +786,8 @@ static const struct power_supply_desc smb_psy_desc = {
 static const struct smb_init_register smb_init_seq[] = {
 	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
 	/*
-	 * By default configure us as an upstream facing port
-	 * FIXME: This will be handled by the type-c driver
+	 * No forced power role, VCONN under software control. Skipped when a
+	 * Type-C port driver owns this register (smb_init_hw()).
 	 */
 	{ .addr = TYPE_C_INTRPT_ENB_SOFTWARE_CTRL,
 	  .mask = TYPEC_POWER_ROLE_CMD_MASK | VCONN_EN_SRC_BIT |
@@ -888,6 +891,14 @@ static int smb_init_hw(struct smb_chip *chip)
 	int rc, i;
 
 	for (i = 0; i < ARRAY_SIZE(smb_init_seq); i++) {
+		/*
+		 * The port driver sets the power role and VCONN here; writing
+		 * it would reset the role it chose.
+		 */
+		if (chip->typec_port &&
+		    smb_init_seq[i].addr == TYPE_C_INTRPT_ENB_SOFTWARE_CTRL)
+			continue;
+
 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
 			smb_init_seq[i].val, smb_init_seq[i].addr);
 		rc = regmap_update_bits(chip->regmap,
@@ -914,6 +925,29 @@ static void smb_restore_charge_enable(void *data)
 				chip->initial_charge_enable);
 	if (rc < 0)
 		dev_err(chip->dev, "Couldn't restore charging state: %d\n", rc);
+}
+
+/* The Type-C block of the USBIN peripheral has its own node and driver */
+static bool smb_has_typec_port(struct device *dev)
+{
+	static const char * const compatibles[] = {
+		"qcom,pmi8998-typec",
+		"qcom,pm660-typec",
+	};
+	struct device_node *np;
+	unsigned int i;
+	bool available;
+
+	for (i = 0; i < ARRAY_SIZE(compatibles); i++) {
+		np = of_get_compatible_child(dev->parent->of_node,
+					     compatibles[i]);
+		available = np && of_device_is_available(np);
+		of_node_put(np);
+		if (available)
+			return true;
+	}
+
+	return false;
 }
 
 static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
@@ -986,6 +1020,8 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
 				     "Couldn't register charging state rollback\n");
+
+	chip->typec_port = smb_has_typec_port(chip->dev);
 
 	rc = smb_init_hw(chip);
 	if (rc < 0)
