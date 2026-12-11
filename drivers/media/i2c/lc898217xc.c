@@ -269,6 +269,8 @@ static const struct of_device_id lc898217xc_of_table[] = {
 MODULE_DEVICE_TABLE(of, lc898217xc_of_table);
 
 static const struct dev_pm_ops lc898217xc_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(lc898217xc_runtime_suspend,
 			   lc898217xc_runtime_resume, NULL)
 };
