@@ -213,6 +213,23 @@ static int __fill_rpmh_msg(struct rpmh_request *req, enum rpmh_state state,
 	return 0;
 }
 
+/*
+ * The TCS keeps a reference to a sent request, which lives in the caller's
+ * memory, until its TX-done interrupt. Returning earlier would let a late
+ * interrupt complete() released memory, so past RPMH_TIMEOUT_MS only warn
+ * and keep waiting.
+ */
+static void rpmh_wait_tx_done(struct completion *compl,
+			      const struct rpmh_request *req)
+{
+	if (wait_for_completion_timeout(compl, RPMH_TIMEOUT_MS))
+		return;
+
+	WARN(1, "rpmh: no TX done for addr %#x after %u ms, still waiting\n",
+	     req->msg.cmds[0].addr, jiffies_to_msecs(RPMH_TIMEOUT_MS));
+	wait_for_completion(compl);
+}
+
 /**
  * rpmh_read: Read a resource value
  *
@@ -240,10 +257,10 @@ int rpmh_read(const struct device *dev, struct tcs_cmd *cmd)
 	if (ret)
 		return ret;
 
-	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
+	rpmh_wait_tx_done(&compl, &rpm_msg);
 	cmd[0].data = rpm_msg.cmd[0].data;
 
-	return (ret > 0) ? 0 : -ETIMEDOUT;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(rpmh_read);
 
@@ -304,9 +321,9 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
 	if (ret)
 		return ret;
 
-	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
-	WARN_ON(!ret);
-	return (ret > 0) ? 0 : -ETIMEDOUT;
+	rpmh_wait_tx_done(&compl, &rpm_msg);
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(rpmh_write);
 
@@ -365,7 +382,6 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 	struct rpmh_request *rpm_msgs;
 	struct completion *compls;
 	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
-	unsigned long time_left;
 	int count = 0;
 	int ret, i;
 	void *ptr;
@@ -413,22 +429,9 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 		}
 	}
 
-	time_left = RPMH_TIMEOUT_MS;
-	while (i--) {
-		time_left = wait_for_completion_timeout(&compls[i], time_left);
-		if (!time_left) {
-			/*
-			 * Better hope they never finish because they'll signal
-			 * the completion that we're going to free once
-			 * we've returned from this function.
-			 */
-			WARN_ON(1);
-			ret = -ETIMEDOUT;
-			goto exit;
-		}
-	}
+	while (i--)
+		rpmh_wait_tx_done(&compls[i], &rpm_msgs[i]);
 
-exit:
 	kfree(ptr);
 
 	return ret;
