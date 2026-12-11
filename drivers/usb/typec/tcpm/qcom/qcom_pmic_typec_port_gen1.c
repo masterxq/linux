@@ -16,6 +16,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/string_choices.h>
 #include <linux/usb/tcpm.h>
 
 #include "qcom_pmic_typec.h"
@@ -85,6 +86,7 @@ struct gen1_typec_port {
 	bool			vbus_enabled;
 	bool			vbus_present;
 	bool			vbus_valid;
+	bool			vbus_error;
 	struct mutex		lock; /* serializes register RMW and VBUS state */
 };
 
@@ -154,6 +156,9 @@ static int gen1_typec_set_vbus(struct tcpc_dev *tcpc, bool on, bool sink)
 	if (!ret) {
 		port->vbus_enabled = on;
 		changed = true;
+	} else {
+		dev_err(port->dev, "failed to switch VBUS %s: %d\n",
+			str_on_off(on), ret);
 	}
 
 out:
@@ -437,8 +442,16 @@ static irqreturn_t gen1_typec_irq(int irq, void *data)
 
 	if (!regmap_read(port->regmap, port->base +
 			 TYPEC_STATUS_4_REG, &status4)) {
-		if (status4 & TYPEC_VBUS_ERROR)
-			dev_warn_ratelimited(port->dev, "Type-C VBUS error\n");
+		dev_dbg(port->dev, "Type-C status 4 %#04x\n", status4);
+
+		/*
+		 * The error status stays set while the condition lasts and
+		 * every CC change raises this interrupt again, so only report
+		 * when it appears.
+		 */
+		if ((status4 & TYPEC_VBUS_ERROR) && !port->vbus_error)
+			dev_warn(port->dev, "Type-C VBUS error\n");
+		port->vbus_error = !!(status4 & TYPEC_VBUS_ERROR);
 
 		vbus = !!(status4 & TYPEC_VBUS_STATUS);
 
