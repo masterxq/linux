@@ -998,6 +998,14 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
 					intent->offset,
 					channel->ept.priv,
 					RPMSG_ADDR_ANY);
+			/*
+			 * The endpoint, and with it ept.rpdev, only exists
+			 * while ept.cb is set: a remote channel is reachable
+			 * from the RX path as soon as the remote opened it,
+			 * before qcom_glink_create_ept() ran.
+			 */
+			pm_wakeup_ws_event(channel->ept.rpdev->dev.power.wakeup,
+					   0, true);
 		}
 		spin_unlock(&channel->recv_lock);
 
@@ -1005,9 +1013,6 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
 		channel->buf = NULL;
 
 		qcom_glink_rx_done(glink, channel, intent);
-
-		pm_wakeup_ws_event(channel->ept.rpdev->dev.power.wakeup, 0,
-				   true);
 	}
 
 advance_rx:
@@ -1353,9 +1358,13 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 
 	ept = &channel->ept;
 	ept->rpdev = rpdev;
-	ept->cb = cb;
 	ept->priv = priv;
 	ept->ops = &glink_endpoint_ops;
+
+	/* The RX path uses the endpoint once ept.cb is set */
+	spin_lock_irqsave(&channel->recv_lock, flags);
+	ept->cb = cb;
+	spin_unlock_irqrestore(&channel->recv_lock, flags);
 
 	return ept;
 }
