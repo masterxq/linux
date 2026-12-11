@@ -19,6 +19,8 @@
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
 	unsigned int started;
+	/* the vocproc is attached to the ports and the voice session runs */
+	bool active;
 };
 
 struct q6voice_path {
@@ -73,67 +75,89 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	return cvp;
 }
 
+/*
+ * The vocproc (CVP session) is created for a fixed pair of AFE ports. It is
+ * created whenever the path starts and released whenever it stops, so that a
+ * path started again after a port change uses the current ports.
+ */
 static int q6voice_path_start(struct q6voice_path *p)
 {
+	struct q6voice_path_runtime *rt = p->runtime;
 	struct device *dev = p->v->dev;
 	struct q6voice_session *mvm, *cvp;
 	int ret;
 
-	dev_dbg(dev, "start path %d\n", p->type);
+	dev_dbg(dev, "start path %d: tx port %d, rx port %d\n",
+		p->type, p->tx_port, p->rx_port);
 
-	mvm = p->runtime->sessions[Q6VOICE_SERVICE_MVM];
+	mvm = rt->sessions[Q6VOICE_SERVICE_MVM];
 	if (!mvm) {
 		mvm = q6mvm_session_create(p->type);
 		if (IS_ERR(mvm))
 			return PTR_ERR(mvm);
-		p->runtime->sessions[Q6VOICE_SERVICE_MVM] = mvm;
+		rt->sessions[Q6VOICE_SERVICE_MVM] = mvm;
 	}
 
-	cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
-	if (!cvp) {
-		if (p->v->cvd_v2_3)
-			cvp = session_create_v3(p->type,
-						q6afe_get_port_id(p->tx_port),
-						q6afe_get_port_id(p->rx_port),
-						p->tx_topo, p->rx_topo);
-		else
-			cvp = session_create(p->type,
-					     q6afe_get_port_id(p->tx_port),
-					     q6afe_get_port_id(p->rx_port),
-					     p->tx_topo, p->rx_topo);
-
-		if (IS_ERR(cvp))
-			return PTR_ERR(cvp);
-		p->runtime->sessions[Q6VOICE_SERVICE_CVP] = cvp;
-	}
+	if (p->v->cvd_v2_3)
+		cvp = session_create_v3(p->type,
+					q6afe_get_port_id(p->tx_port),
+					q6afe_get_port_id(p->rx_port),
+					p->tx_topo, p->rx_topo);
+	else
+		cvp = session_create(p->type,
+				     q6afe_get_port_id(p->tx_port),
+				     q6afe_get_port_id(p->rx_port),
+				     p->tx_topo, p->rx_topo);
+	if (IS_ERR(cvp))
+		return PTR_ERR(cvp);
 
 	ret = q6cvp_enable(cvp, true);
 	if (ret) {
 		dev_err(dev, "failed to enable cvp: %d\n", ret);
-		goto cvp_err;
+		goto release;
 	}
 
 	ret = q6mvm_attach(mvm, cvp, true);
 	if (ret) {
 		dev_err(dev, "failed to attach cvp to mvm: %d\n", ret);
-		goto attach_err;
+		goto disable;
 	}
 
 	ret = q6mvm_start(mvm, true);
 	if (ret) {
 		dev_err(dev, "failed to start voice: %d\n", ret);
-		goto start_err;
+		goto detach;
 	}
 
-	return ret;
+	rt->sessions[Q6VOICE_SERVICE_CVP] = cvp;
+	rt->active = true;
 
-start_err:
-	q6mvm_start(mvm, false);
-attach_err:
+	return 0;
+
+detach:
 	q6mvm_attach(mvm, cvp, false);
-cvp_err:
+disable:
 	q6cvp_enable(cvp, false);
+release:
+	q6voice_session_release(cvp);
 	return ret;
+}
+
+/*
+ * Start the voice session once both directions of the front end are open and
+ * both ports are set. A port is unset while its route is switched off.
+ */
+static int q6voice_path_update(struct q6voice_path *p)
+{
+	if (!p->runtime || p->runtime->active || p->runtime->started != 3)
+		return 0;
+
+	if (!p->tx_port || !p->rx_port) {
+		dev_dbg(p->v->dev, "path %d waits for its ports\n", p->type);
+		return 0;
+	}
+
+	return q6voice_path_start(p);
 }
 
 int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
@@ -157,11 +181,7 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
 
 	p->runtime->started |= BIT(capture);
 
-	/* FIXME: For now we only start if both RX/TX are active */
-	if (p->runtime->started != 3)
-		goto out;
-
-	ret = q6voice_path_start(p);
+	ret = q6voice_path_update(p);
 	if (ret) {
 		p->runtime->started &= ~BIT(capture);
 		dev_err(v->dev, "failed to start path %d: %d\n", path, ret);
@@ -176,9 +196,10 @@ EXPORT_SYMBOL_GPL(q6voice_start);
 
 static void q6voice_path_stop(struct q6voice_path *p)
 {
+	struct q6voice_path_runtime *rt = p->runtime;
 	struct device *dev = p->v->dev;
-	struct q6voice_session *mvm = p->runtime->sessions[Q6VOICE_SERVICE_MVM];
-	struct q6voice_session *cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
+	struct q6voice_session *mvm = rt->sessions[Q6VOICE_SERVICE_MVM];
+	struct q6voice_session *cvp = rt->sessions[Q6VOICE_SERVICE_CVP];
 	int ret;
 
 	dev_dbg(dev, "stop path %d\n", p->type);
@@ -194,6 +215,10 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	ret = q6cvp_enable(cvp, false);
 	if (ret)
 		dev_err(dev, "failed to disable cvp: %d\n", ret);
+
+	q6voice_session_release(cvp);
+	rt->sessions[Q6VOICE_SERVICE_CVP] = NULL;
+	rt->active = false;
 }
 
 static void q6voice_path_destroy(struct q6voice_path *p)
@@ -219,7 +244,7 @@ int q6voice_stop(struct q6voice *v, enum q6voice_path_type path, bool capture)
 	if (!p->runtime || !(p->runtime->started & BIT(capture)))
 		goto out;
 
-	if (p->runtime->started == 3)
+	if (p->runtime->active)
 		q6voice_path_stop(p);
 
 	p->runtime->started &= ~BIT(capture);
@@ -247,7 +272,7 @@ static void q6voice_free(void *data)
 				 "q6voice_remove() called while path %d is active\n",
 				 path);
 
-			if (p->runtime->started == 3)
+			if (p->runtime->active)
 				q6voice_path_stop(p);
 			q6voice_path_destroy(p);
 		}
@@ -299,17 +324,69 @@ int q6voice_get_port(struct q6voice *v, enum q6voice_path_type path,
 }
 EXPORT_SYMBOL_GPL(q6voice_get_port);
 
-void q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
+/**
+ * q6voice_set_port() - Set the AFE port of one direction of a voice path
+ * @v: q6voice instance
+ * @path: voice path
+ * @capture: true for the TX (uplink) port, false for the RX (downlink) port
+ * @index: AFE port (DAI ID of q6afe), 0 for none
+ *
+ * The vocproc of a running path is created for its pair of ports and keeps
+ * using them until it is released. A port change therefore stops the voice
+ * session and releases the vocproc before the back end of the old port is
+ * stopped; q6voice_resume() creates the vocproc for the new ports and starts
+ * the session again once their back ends run.
+ *
+ * Return: true if the port changed.
+ */
+bool q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
 		      bool capture, int index)
 {
 	struct q6voice_path *p = &v->paths[path];
+	int *port = capture ? &p->tx_port : &p->rx_port;
+	bool changed;
 
-	if (capture)
-		p->tx_port = index;
-	else
-		p->rx_port = index;
+	mutex_lock(&p->lock);
+	changed = *port != index;
+	if (changed) {
+		dev_dbg(v->dev, "path %d: %s port %d -> %d\n", path,
+			capture ? "tx" : "rx", *port, index);
+		if (p->runtime && p->runtime->active)
+			q6voice_path_stop(p);
+		*port = index;
+	}
+	mutex_unlock(&p->lock);
+
+	return changed;
 }
 EXPORT_SYMBOL_GPL(q6voice_set_port);
+
+/**
+ * q6voice_resume() - Start a voice path stopped for a port change
+ * @v: q6voice instance
+ * @path: voice path
+ *
+ * Starts the voice session if the front end is open in both directions and
+ * both ports are set, after their back ends started.
+ *
+ * Return: 0 on success or if there is nothing to start, a negative error code
+ * otherwise.
+ */
+int q6voice_resume(struct q6voice *v, enum q6voice_path_type path)
+{
+	struct q6voice_path *p = &v->paths[path];
+	int ret;
+
+	mutex_lock(&p->lock);
+	ret = q6voice_path_update(p);
+	mutex_unlock(&p->lock);
+
+	if (ret)
+		dev_err(v->dev, "failed to resume path %d: %d\n", path, ret);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_resume);
 
 u32 q6voice_get_topology(struct q6voice *v, enum q6voice_path_type path,
 			 bool capture)

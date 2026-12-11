@@ -145,6 +145,53 @@ static int q6voice_get_mixer(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static int q6voice_put_mixer_capture(struct snd_kcontrol *kcontrol,
+				     struct snd_ctl_elem_value *ucontrol);
+static int q6voice_put_mixer_playback(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol);
+
+/* The switch of @port in the mixer of front end @dai_id, one direction */
+static struct snd_kcontrol *q6voice_port_kcontrol(struct snd_soc_dapm_context *dapm,
+						  unsigned int dai_id, int port,
+						  bool capture)
+{
+	struct snd_soc_card *card = snd_soc_dapm_to_card(dapm);
+	struct snd_kcontrol *kctl = NULL;
+	struct snd_soc_dapm_widget *w;
+	int i;
+
+	snd_soc_dapm_mutex_lock(card);
+	for_each_card_widgets(card, w) {
+		if (w->dapm != dapm)
+			continue;
+
+		for (i = 0; i < w->num_kcontrols; i++) {
+			struct snd_kcontrol *k = w->kcontrols[i];
+			struct soc_mixer_control *mc;
+
+			if (!k || k->put != (capture ? q6voice_put_mixer_capture
+						     : q6voice_put_mixer_playback))
+				continue;
+
+			mc = (struct soc_mixer_control *)k->private_value;
+			if (mc->shift == dai_id && mc->reg == port) {
+				kctl = k;
+				goto out;
+			}
+		}
+	}
+out:
+	snd_soc_dapm_mutex_unlock(card);
+
+	return kctl;
+}
+
+/*
+ * The mixer switches of a voice path select its port, one per direction:
+ * switching a port on switches the previous one off. A running path is
+ * stopped before its old port goes away (DPCM stops the back end when the
+ * route goes off) and started again after the back end of the new port runs.
+ */
 static int q6voice_put_mixer(struct snd_kcontrol *kcontrol,
 			     struct snd_ctl_elem_value *ucontrol, bool capture)
 {
@@ -155,18 +202,33 @@ static int q6voice_put_mixer(struct snd_kcontrol *kcontrol,
 	struct q6voice *v = snd_soc_component_get_drvdata(c);
 	bool val = !!ucontrol->value.integer.value[0];
 	enum q6voice_path_type path = q6voice_get_path(mc->shift);
+	struct snd_kcontrol *old = NULL;
+	int port;
 
 	if (path == Q6VOICE_PATH_COUNT) {
 		dev_err(c->dev, "Invalid DAI ID %u\n", mc->shift);
 		return -EINVAL;
 	}
 
-	if (val)
-		q6voice_set_port(v, path, capture, mc->reg);
-	else if (q6voice_get_port(v, path, capture) == mc->reg)
-		q6voice_set_port(v, path, capture, 0);
+	port = q6voice_get_port(v, path, capture);
+	if (val == (port == mc->reg))
+		return 0;
 
+	if (val && port)
+		old = q6voice_port_kcontrol(dapm, mc->shift, port, capture);
+
+	q6voice_set_port(v, path, capture, val ? mc->reg : 0);
+
+	if (old) {
+		snd_soc_dapm_mixer_update_power(dapm, old, 0, NULL);
+		snd_ctl_notify(snd_soc_dapm_to_card(dapm)->snd_card,
+			       SNDRV_CTL_EVENT_MASK_VALUE,
+			       &old->id);
+	}
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val, NULL);
+
+	q6voice_resume(v, path);
+
 	return 1;
 }
 
