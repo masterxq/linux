@@ -617,6 +617,8 @@ struct tcpm_port {
 	u8 vdo_count;
 	/* VDO to retry if UFP responder replied busy */
 	u32 vdo_retry;
+	/* header of the last VDM sent, valid while waiting for the response */
+	u32 vdo_sent;
 
 	/* PPS */
 	struct pd_pps_data pps_data;
@@ -2432,6 +2434,34 @@ static int tcpm_handle_discover_mode(struct tcpm_port *port, u32 *response,
 	return 0;
 }
 
+/*
+ * A port partner that answers a discovery request with Not_Supported does not
+ * support Structured VDMs. Asking again only repeats the answer: each request
+ * of the partner and each of our answers returns the port to the ready state,
+ * which restarts discovery, so two such ports exchange Discover Identity
+ * without end and keep the collision avoidance Rp at SinkTxNG.
+ */
+static void tcpm_vdm_discovery_not_supported(struct tcpm_port *port)
+{
+	u32 vdo_hdr = port->vdo_sent;
+
+	if (port->tx_sop_type != TCPC_TX_SOP || !PD_VDO_SVDM(vdo_hdr) ||
+	    PD_VDO_CMDT(vdo_hdr) != CMDT_INIT)
+		return;
+
+	switch (PD_VDO_CMD(vdo_hdr)) {
+	case CMD_DISCOVER_MODES:
+		tcpm_register_partner_altmodes(port);
+		fallthrough;
+	case CMD_DISCOVER_IDENT:
+	case CMD_DISCOVER_SVID:
+		tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
+		break;
+	default:
+		break;
+	}
+}
+
 static int tcpm_pd_svdm(struct tcpm_port *port, struct typec_altmode *adev,
 			const u32 *p, int cnt, u32 *response,
 			enum adev_actions *adev_action,
@@ -3126,6 +3156,7 @@ static void vdm_run_state_machine(struct tcpm_port *port)
 			unsigned long timeout;
 
 			port->vdm_retries = 0;
+			port->vdo_sent = vdo_hdr;
 			port->vdo_data[0] = 0;
 			port->vdm_state = VDM_STATE_BUSY;
 			timeout = vdm_ready_timeout(vdo_hdr);
@@ -3907,6 +3938,9 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		case SRC_READY:
 		case SNK_READY:
 			if (port->vdm_state > VDM_STATE_READY) {
+				if (type == PD_CTRL_NOT_SUPP &&
+				    port->vdm_state == VDM_STATE_BUSY)
+					tcpm_vdm_discovery_not_supported(port);
 				port->vdm_state = VDM_STATE_DONE;
 				/* Like a NAK: the partner has nothing to discover */
 				if (type == PD_CTRL_NOT_SUPP &&
