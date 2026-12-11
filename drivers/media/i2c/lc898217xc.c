@@ -31,10 +31,9 @@ static const char *const lc898217xc_supply_names[] = {
 struct lc898217xc {
 	struct regulator_bulk_data supplies[ARRAY_SIZE(lc898217xc_supply_names)];
 	struct v4l2_ctrl_handler ctrls;
+	struct v4l2_ctrl *focus;
 	struct v4l2_subdev sd;
 	struct regmap *regmap;
-	/* Runtime PM link to the sensor whose lens-focus is this actuator */
-	struct device_link *sensor_link;
 };
 
 static inline struct lc898217xc *sd_to_lc898217xc(struct v4l2_subdev *subdev)
@@ -92,7 +91,14 @@ static int __maybe_unused lc898217xc_runtime_resume(struct device *dev)
 		return ret;
 	}
 
-	__v4l2_ctrl_handler_setup(&lc898217xc->ctrls);
+	/*
+	 * The actuator powers up with the lens at rest. Move it to the
+	 * position of the control, which s_ctrl only stores while the device
+	 * is not active (it is not yet during this callback).
+	 */
+	ret = lc898217xc_set_dac(lc898217xc, v4l2_ctrl_g_ctrl(lc898217xc->focus));
+	if (ret)
+		lc898217xc_power_off(lc898217xc);
 
 	return ret;
 }
@@ -123,70 +129,6 @@ static const struct v4l2_ctrl_ops lc898217xc_ctrl_ops = {
 	.s_ctrl = lc898217xc_set_ctrl,
 };
 
-static int lc898217xc_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
-{
-	struct lc898217xc *lc898217xc = sd_to_lc898217xc(sd);
-
-	/* With a linked sensor the actuator is powered while the sensor is */
-	if (lc898217xc->sensor_link)
-		return 0;
-
-	return pm_runtime_resume_and_get(sd->dev);
-}
-
-static int lc898217xc_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
-{
-	struct lc898217xc *lc898217xc = sd_to_lc898217xc(sd);
-
-	if (!lc898217xc->sensor_link)
-		pm_runtime_put_autosuspend(sd->dev);
-
-	return 0;
-}
-
-/*
- * Applications keep the lens subdev open as long as the camera graph is in
- * use (libcamera even while no camera streams), which would keep the
- * actuator powered. Instead make the sensor that names this actuator in its
- * lens-focus property a runtime PM consumer of it: the actuator is then
- * powered exactly while the sensor is.
- */
-static void lc898217xc_link_sensor(struct lc898217xc *lc898217xc)
-{
-	struct device *dev = lc898217xc->sd.dev;
-	struct device_node *np, *lens;
-	struct i2c_client *sensor;
-
-	for_each_node_with_property(np, "lens-focus") {
-		lens = of_parse_phandle(np, "lens-focus", 0);
-		of_node_put(lens);
-		if (lens != dev->of_node)
-			continue;
-
-		sensor = of_find_i2c_device_by_node(np);
-		of_node_put(np);
-		if (!sensor)
-			break;
-
-		lc898217xc->sensor_link =
-			device_link_add(&sensor->dev, dev,
-					DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
-		put_device(&sensor->dev);
-		break;
-	}
-
-	if (lc898217xc->sensor_link)
-		dev_dbg(dev, "powered with sensor %s\n",
-			dev_name(lc898217xc->sensor_link->consumer));
-	else
-		dev_dbg(dev, "no sensor, powered while the subdev is open\n");
-}
-
-static const struct v4l2_subdev_internal_ops lc898217xc_int_ops = {
-	.open = lc898217xc_open,
-	.close = lc898217xc_close,
-};
-
 static const struct v4l2_subdev_core_ops lc898217xc_core_ops = {
 	.log_status = v4l2_ctrl_subdev_log_status,
 };
@@ -202,10 +144,10 @@ static int lc898217xc_init_controls(struct lc898217xc *lc898217xc)
 
 	v4l2_ctrl_handler_init(hdl, 1);
 
-	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
-		          LC898217XC_MIN_FOCUS_POS,
-			  LC898217XC_MAX_FOCUS_POS,
-			  LC898217XC_FOCUS_STEPS, 0);
+	lc898217xc->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
+					      LC898217XC_MIN_FOCUS_POS,
+					      LC898217XC_MAX_FOCUS_POS,
+					      LC898217XC_FOCUS_STEPS, 0);
 
 	if (hdl->error)
 		return hdl->error;
@@ -255,7 +197,6 @@ static int lc898217xc_probe(struct i2c_client *client)
 
 	/* Initialize subdev */
 	lc898217xc->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-	lc898217xc->sd.internal_ops = &lc898217xc_int_ops;
 
 	/* Initialize media entity pads */
 	ret = media_entity_pads_init(&lc898217xc->sd.entity, 0, NULL);
@@ -273,8 +214,6 @@ static int lc898217xc_probe(struct i2c_client *client)
 	pm_runtime_set_active(dev);
 	pm_runtime_get_noresume(dev);
 	pm_runtime_enable(dev);
-
-	lc898217xc_link_sensor(lc898217xc);
 
 	ret = v4l2_async_register_subdev(&lc898217xc->sd);
 	if (ret < 0) {
@@ -295,8 +234,6 @@ static int lc898217xc_probe(struct i2c_client *client)
 	return 0;
 
 err_pm:
-	if (lc898217xc->sensor_link)
-		device_link_del(lc898217xc->sensor_link);
 	pm_runtime_disable(dev);
 	pm_runtime_put_noidle(dev);
 	media_entity_cleanup(&lc898217xc->sd.entity);
@@ -314,8 +251,6 @@ static void lc898217xc_remove(struct i2c_client *client)
 	struct device *dev = &client->dev;
 
 	v4l2_async_unregister_subdev(&lc898217xc->sd);
-	if (lc898217xc->sensor_link)
-		device_link_del(lc898217xc->sensor_link);
 	v4l2_ctrl_handler_free(&lc898217xc->ctrls);
 	media_entity_cleanup(&lc898217xc->sd.entity);
 
