@@ -30,6 +30,8 @@
 #define SLIM_MAX_TX_PORTS 16
 #define SLIM_MAX_RX_PORTS 13
 #define WCD934X_DEFAULT_MCLK_RATE	9600000
+/* WCD934x RXn Digital Volume: 1 dB steps from -84 dB, step 84 is 0 dB */
+#define WCD934X_RX_VOL_0DB		84
 
 struct sdm845_snd_data {
 	struct snd_soc_jack jack;
@@ -313,6 +315,19 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 				return rval;
 			}
 		}
+
+		/*
+		 * The WCD934x interpolator gains reach +40 dB. Userspace that
+		 * maps full volume to the top of a control (PipeWire,
+		 * PulseAudio) then plays the earpiece and headphones 40 dB hot
+		 * and clips, so stop them at 0 dB.
+		 */
+		snd_soc_limit_volume(card, "RX0 Digital Volume",
+				     WCD934X_RX_VOL_0DB);
+		snd_soc_limit_volume(card, "RX1 Digital Volume",
+				     WCD934X_RX_VOL_0DB);
+		snd_soc_limit_volume(card, "RX2 Digital Volume",
+				     WCD934X_RX_VOL_0DB);
 
 		pdata->slim_port_setup = true;
 
