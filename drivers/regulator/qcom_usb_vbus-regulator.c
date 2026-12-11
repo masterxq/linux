@@ -31,8 +31,6 @@
 #define SMB2_SEC_ACCESS_UNLOCK		0xa5
 
 /* SMB2: the USBIN peripheral follows the OTG peripheral at +0x200 */
-#define SMB2_USBIN_INT_RT_STS		0x210
-#define SMB2_USBIN_PLUGIN_RT_STS	BIT(4)
 #define SMB2_USBIN_CMD_IL		0x240
 #define SMB2_USBIN_SUSPEND		BIT(0)
 
@@ -127,22 +125,17 @@ static int smb2_vbus_set_usbin_suspend(struct qcom_usb_vbus *vbus,
  * The SMB2 boost shares the buck-boost converter and the USBIN path with the
  * charger: USBIN is suspended while boosting, so the charger does not draw
  * from the boost output, and the converter's 1-in-8 mode is halted.
+ *
+ * Whether VBUS may be sourced is decided by the Type-C port: it attaches as
+ * source only at vSafe0V, and during a power role swap it switches the boost
+ * on right after the former source reported its supply off, while the USBIN
+ * plug-in status may still show the decaying VBUS.
  */
 static int smb2_vbus_enable(struct regulator_dev *rdev)
 {
 	struct qcom_usb_vbus *vbus = rdev_get_drvdata(rdev);
 	unsigned int val;
 	int ret;
-
-	ret = regmap_read(vbus->regmap, vbus->base + SMB2_USBIN_INT_RT_STS,
-			  &val);
-	if (ret)
-		return ret;
-
-	if (val & SMB2_USBIN_PLUGIN_RT_STS) {
-		dev_warn(vbus->dev, "VBUS is already present, not boosting\n");
-		return -EBUSY;
-	}
 
 	ret = regmap_read(vbus->regmap, vbus->base + SMB2_USBIN_CMD_IL, &val);
 	if (ret)
