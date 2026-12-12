@@ -8,6 +8,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
+#include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
@@ -66,6 +67,8 @@ struct mtk_ccifreq_drv {
 	struct regulator *sram_reg;
 	struct clk *cci_clk;
 	struct clk *inter_clk;
+	/* DRAM bandwidth of the operating points, NULL without an interconnect */
+	struct icc_path *bw_path;
 	int inter_voltage;
 	unsigned long pre_freq;
 	/* Avoid race condition for regulators between notify and policy */
@@ -669,7 +672,7 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	struct mtk_ccifreq_drv *drv = dev_get_drvdata(dev);
 	struct clk *cci_pll;
 	struct dev_pm_opp *opp;
-	unsigned long opp_rate;
+	unsigned long opp_rate, avg_bw, peak_bw;
 	int voltage, pre_voltage, inter_voltage, target_voltage, ret;
 
 	if (!drv)
@@ -699,7 +702,16 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 	}
 
 	voltage = dev_pm_opp_get_voltage(opp);
+	avg_bw = dev_pm_opp_get_bw(opp, false, 0);
+	peak_bw = dev_pm_opp_get_bw(opp, true, 0);
 	dev_pm_opp_put(opp);
+
+	/* a faster clock gets its bandwidth first, a slower one keeps it until the switch */
+	if (*freq > drv->pre_freq) {
+		ret = icc_set_bw(drv->bw_path, avg_bw, peak_bw);
+		if (ret)
+			dev_err_ratelimited(dev, "failed to raise the bandwidth: %d\n", ret);
+	}
 
 	pre_voltage = regulator_get_voltage(drv->proc_reg);
 	if (pre_voltage < 0) {
@@ -754,6 +766,12 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 			dev_err(dev, "failed to scale down voltage\n");
 			goto out_unlock;
 		}
+	}
+
+	if (*freq < drv->pre_freq) {
+		ret = icc_set_bw(drv->bw_path, avg_bw, peak_bw);
+		if (ret)
+			dev_err_ratelimited(dev, "failed to lower the bandwidth: %d\n", ret);
 	}
 
 	drv->pre_freq = *freq;
@@ -905,6 +923,12 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 	drv->vtrack_max = 3 * DIV_ROUND_UP(max(drv->soc_data->sram_max_volt,
 					       drv->soc_data->proc_max_volt),
 					   drv->soc_data->min_volt_shift);
+
+	drv->bw_path = devm_of_icc_get(dev, NULL);
+	if (IS_ERR(drv->bw_path)) {
+		ret = dev_err_probe(dev, PTR_ERR(drv->bw_path), "failed to get the interconnect\n");
+		goto out_free_resources;
+	}
 
 	ret = clk_prepare_enable(drv->cci_clk);
 	if (ret)
