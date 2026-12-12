@@ -506,6 +506,14 @@ static const struct xhci_driver_overrides xhci_mtk_overrides __initconst = {
 
 static struct hc_driver __read_mostly xhci_mtk_hc_driver;
 
+static bool xhci_mtk_below_role_switch(struct device *dev)
+{
+	struct device_node *parent = dev->parent ? dev->parent->of_node : NULL;
+
+	return parent && of_device_is_compatible(parent, "mediatek,mtu3") &&
+	       of_property_read_bool(parent, "usb-role-switch");
+}
+
 static int xhci_mtk_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -671,7 +679,13 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 
 	device_enable_async_suspend(dev);
 	pm_runtime_put_autosuspend(dev);
-	pm_runtime_forbid(dev);
+	/*
+	 * Below a dual-role MTU3 with a role switch the host is in use only in
+	 * the host role, during which MTU3 holds it resumed: it may runtime
+	 * suspend by default. Elsewhere runtime suspend stays a user choice.
+	 */
+	if (!xhci_mtk_below_role_switch(dev))
+		pm_runtime_forbid(dev);
 
 	return 0;
 
@@ -733,6 +747,14 @@ static void xhci_mtk_remove(struct platform_device *pdev)
 	pm_runtime_disable(dev);
 	pm_runtime_put_noidle(dev);
 	pm_runtime_set_suspended(dev);
+}
+
+/* system suspend and resume start from a runtime resumed controller */
+static int __maybe_unused xhci_mtk_prepare(struct device *dev)
+{
+	pm_runtime_resume(dev);
+
+	return 0;
 }
 
 static int __maybe_unused xhci_mtk_suspend(struct device *dev)
@@ -835,6 +857,7 @@ static int __maybe_unused xhci_mtk_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops xhci_mtk_pm_ops = {
+	.prepare = pm_sleep_ptr(xhci_mtk_prepare),
 	SET_SYSTEM_SLEEP_PM_OPS(xhci_mtk_suspend, xhci_mtk_resume)
 	SET_RUNTIME_PM_OPS(xhci_mtk_runtime_suspend,
 			   xhci_mtk_runtime_resume, NULL)
