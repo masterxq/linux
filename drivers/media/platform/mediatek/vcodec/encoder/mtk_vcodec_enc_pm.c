@@ -55,7 +55,7 @@ int mtk_vcodec_init_enc_clk(struct mtk_vcodec_enc_dev *mtkdev)
 		}
 	}
 
-	return 0;
+	return devm_mtk_dvfsrc_vcore_init(&pdev->dev, &pm->vcore);
 }
 
 int mtk_vcodec_enc_pw_on(struct mtk_vcodec_pm *pm)
@@ -77,7 +77,12 @@ void mtk_vcodec_enc_pw_off(struct mtk_vcodec_pm *pm)
 void mtk_vcodec_enc_clock_on(struct mtk_vcodec_pm *pm)
 {
 	struct mtk_vcodec_clk *enc_clk = &pm->venc_clk;
+	unsigned long rate = 0;
 	int ret, i = 0;
+
+	for (i = 0; i < enc_clk->clk_num; i++)
+		rate = max(rate, clk_get_rate(enc_clk->clk_info[i].vcodec_clk));
+	mtk_dvfsrc_vcore_vote(pm->dev, &pm->vcore, rate);
 
 	for (i = 0; i < enc_clk->clk_num; i++) {
 		ret = clk_prepare_enable(enc_clk->clk_info[i].vcodec_clk);
@@ -93,6 +98,7 @@ void mtk_vcodec_enc_clock_on(struct mtk_vcodec_pm *pm)
 clkerr:
 	for (i -= 1; i >= 0; i--)
 		clk_disable_unprepare(enc_clk->clk_info[i].vcodec_clk);
+	mtk_dvfsrc_vcore_vote(pm->dev, &pm->vcore, 0);
 }
 
 void mtk_vcodec_enc_clock_off(struct mtk_vcodec_pm *pm)
@@ -102,4 +108,5 @@ void mtk_vcodec_enc_clock_off(struct mtk_vcodec_pm *pm)
 
 	for (i = enc_clk->clk_num - 1; i >= 0; i--)
 		clk_disable_unprepare(enc_clk->clk_info[i].vcodec_clk);
+	mtk_dvfsrc_vcore_vote(pm->dev, &pm->vcore, 0);
 }

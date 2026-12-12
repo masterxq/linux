@@ -6,6 +6,7 @@ config MTK_CAMSV
 	depends on OF
 	depends on PM
 	depends on VIDEO_DEV
+	depends on MTK_DVFSRC || !MTK_DVFSRC
 	select MEDIA_CONTROLLER
 	select MTK_SENINF30
 	select VIDEO_V4L2_SUBDEV_API
@@ -56,6 +57,7 @@ config MTK_DIP_MT6785
 	depends on OF
 	depends on PM
 	depends on VIDEO_DEV
+	depends on MTK_DVFSRC || !MTK_DVFSRC
 	select MEDIA_CONTROLLER
 	select V4L2_ISP
 	select VIDEOBUF2_DMA_CONTIG
@@ -86,6 +88,7 @@ config MTK_MFB_MT6785
 	depends on OF
 	depends on PM
 	depends on VIDEO_DEV
+	depends on MTK_DVFSRC || !MTK_DVFSRC
 	select MEDIA_CONTROLLER
 	select V4L2_ISP
 	select VIDEOBUF2_DMA_CONTIG

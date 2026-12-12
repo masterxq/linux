@@ -11,6 +11,7 @@
 
 #include <linux/clk.h>
 #include <linux/interrupt.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fh.h>
@@ -217,6 +218,7 @@ struct mtk_jpegdec_comp_dev {
  * @dec_hw_dev:	jpg decode hardware device
  * @hw_index:		jpg hw index
  * @irq:		interrupt of a single core device, 0 otherwise
+ * @vcore:		Vcore vote of a single core device while it is powered
  */
 struct mtk_jpeg_dev {
 	struct mutex		lock;
@@ -240,6 +242,7 @@ struct mtk_jpeg_dev {
 	struct mtk_jpegdec_comp_dev *dec_hw_dev[MTK_JPEGDEC_HW_MAX];
 	atomic_t hw_index;
 	int irq;
+	struct mtk_dvfsrc_vcore vcore;
 };
 
 /**

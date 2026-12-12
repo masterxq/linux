@@ -4,6 +4,7 @@ config VIDEO_MEDIATEK_MDP_LINEAR
 	depends on VIDEO_DEV && HAS_DMA
 	depends on MTK_IOMMU || COMPILE_TEST
 	depends on MTK_MMSYS && MTK_CMDQ
+	depends on MTK_DVFSRC || !MTK_DVFSRC
 	select VIDEOBUF2_DMA_CONTIG
 	select V4L2_MEM2MEM_DEV
 	help

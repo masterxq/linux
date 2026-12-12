@@ -11,6 +11,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/wait.h>
@@ -245,6 +246,7 @@ struct mtk_dip_nr3d {
  * @dev: the platform device
  * @regs: DIP register window
  * @clk: clock of the block
+ * @vcore: Vcore vote while the block is powered
  * @irq: interrupt of the block, enabled only while the block is powered
  * @v4l2_dev: V4L2 device
  * @mdev: media device
@@ -285,6 +287,7 @@ struct mtk_dip {
 	struct device *dev;
 	void __iomem *regs;
 	struct clk *clk;
+	struct mtk_dvfsrc_vcore vcore;
 	int irq;
 
 	struct v4l2_device v4l2_dev;
