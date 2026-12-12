@@ -2470,7 +2470,6 @@ uint32_t kalGetEmiMetOffset(void);
 uint32_t kalGetProjectId(void);
 void kalDumpPlatGPIOStat(void);
 void kalSetEmiMetOffset(uint32_t newEmiMetOffset);
-void kalSetRpsMap(struct GLUE_INFO *glue, unsigned long value);
 extern int set_task_util_min_pct(pid_t pid, unsigned int min);
 #if (CFG_COALESCING_INTERRUPT == 1)
 int32_t kalCoalescingInt(struct ADAPTER *prAdapter,
