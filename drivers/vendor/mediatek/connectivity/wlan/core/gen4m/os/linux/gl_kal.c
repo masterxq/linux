@@ -40,14 +40,7 @@
 #include <tc1_partition.h>
 #endif
 
-/* for rps */
 #include <linux/netdevice.h>
-#if KERNEL_VERSION(6, 8, 0) <= CFG80211_VERSION_CODE
-#include <net/rps.h>
-#endif
-#if KERNEL_VERSION(6, 6, 0) <= LINUX_VERSION_CODE
-#include <net/netdev_rx_queue.h>
-#endif
 #include <linux/ip.h>
 #include <linux/tcp.h>
 #include <linux/ipv6.h>
@@ -11015,9 +11008,6 @@ inline int32_t kalPerMonInit(struct GLUE_INFO
 #if CFG_SUPPORT_PERF_IND
 	kalPerfIndReset(prGlueInfo->prAdapter);
 #endif
-	/* enable rps on all cpu cores */
-	kalSetRpsMap(prGlueInfo, 0xff);
-
 	kalBoostCpuInit(prGlueInfo->prAdapter);
 
 	KAL_SET_BIT(PERF_MON_INIT_BIT, prPerMonitor->ulPerfMonFlag);
@@ -12682,85 +12672,6 @@ uint32_t __weak kalGetConnInfraId(void)
 uint32_t __weak kalGetTxBigCpuMask(void)
 {
 	return 0xFF;
-}
-
-/* mimic store_rps_map as net-sysfs.c does */
-int wlan_set_rps_map(struct netdev_rx_queue *queue, unsigned long rps_value)
-{
-#if KERNEL_VERSION(4, 14, 0) <= CFG80211_VERSION_CODE
-	struct rps_map *old_map, *map;
-	cpumask_var_t mask;
-	int cpu, i;
-	static DEFINE_MUTEX(rps_map_mutex);
-
-	if (!alloc_cpumask_var(&mask, GFP_KERNEL))
-		return -ENOMEM;
-
-	*cpumask_bits(mask) = rps_value;
-	map = kzalloc(max_t(unsigned int,
-			RPS_MAP_SIZE(cpumask_weight(mask)), L1_CACHE_BYTES),
-			GFP_KERNEL);
-	if (!map) {
-		free_cpumask_var(mask);
-		return -ENOMEM;
-	}
-
-	i = 0;
-	for_each_cpu_and(cpu, mask, cpu_online_mask)
-		map->cpus[i++] = cpu;
-
-	if (i) {
-		map->len = i;
-	} else {
-		kfree(map);
-		map = NULL;
-		DBGLOG(RX, WARN, "Empty RPS bits, rps=0x%lx; cpu=0x%lx\n",
-			rps_value, cpu_online_mask->bits[0]);
-		return -EINVAL;
-	}
-
-	mutex_lock(&rps_map_mutex);
-	old_map = rcu_dereference_protected(queue->rps_map,
-				mutex_is_locked(&rps_map_mutex));
-	rcu_assign_pointer(queue->rps_map, map);
-	if (map)
-#if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE
-		static_branch_inc(&rps_needed);
-#else
-		static_key_slow_inc(&rps_needed);
-#endif
-	if (old_map)
-#if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE
-		static_branch_dec(&rps_needed);
-#else
-		static_key_slow_dec(&rps_needed);
-#endif
-	mutex_unlock(&rps_map_mutex);
-
-	if (old_map)
-		kfree_rcu(old_map, rcu);
-	free_cpumask_var(mask);
-
-	return 0;
-#else
-	return 0;
-#endif
-}
-
-void kalSetRpsMap(struct GLUE_INFO *glue, unsigned long value)
-{
-	int32_t i = 0, j = 0;
-	struct net_device *dev = NULL;
-
-	for (i = 0; i < MAX_BSSID_NUM; i++) {
-		dev = wlanGetNetDev(glue, i);
-		if (dev) {
-			DBGLOG(INIT, INFO, "Set bss %u(%s) RPS 0x%02x\n",
-			       i, dev->name, value);
-			for (j = 0; j < dev->real_num_rx_queues; ++j)
-				wlan_set_rps_map(&dev->_rx[j], value);
-		}
-	}
 }
 
 #if CFG_SUPPORT_SKIP_RX_GRO_FOR_TC
