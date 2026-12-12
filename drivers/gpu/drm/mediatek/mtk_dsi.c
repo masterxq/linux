@@ -12,6 +12,7 @@
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/units.h>
 
@@ -221,6 +222,7 @@ struct mtk_dsi_driver_data {
 struct mtk_dsi_boot_state {
 	bool valid;		/* registers captured */
 	bool running;		/* link still untouched since probe */
+	bool rpm_held;		/* runtime PM reference kept since probe */
 	u32 mode_ctrl, txrx, psctrl, size;
 	u32 vsa, vbp, vfp, vact;
 	u32 hsa, hbp, hfp, hstx_ckl_wc;
@@ -914,9 +916,21 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	ret = mipi_dsi_pixel_format_to_bpp(dsi->format);
 	if (ret < 0) {
 		dev_err(dev, "Unknown MIPI DSI format %d\n", dsi->format);
-		return ret;
+		goto err_refcount;
 	}
 	bit_per_pixel = ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		dev_err(dev, "Failed to resume: %d\n", ret);
+		goto err_refcount;
+	}
+
+	/* the reference taken for the running boot link is no longer needed */
+	if (dsi->boot.rpm_held) {
+		dsi->boot.rpm_held = false;
+		pm_runtime_put_noidle(dev);
+	}
 
 	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
 					  dsi->lanes);
@@ -924,7 +938,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 	if (ret < 0) {
 		dev_err(dev, "Failed to set data rate: %d\n", ret);
-		goto err_refcount;
+		goto err_pm_put;
 	}
 
 	phy_power_on(dsi->phy);
@@ -978,6 +992,8 @@ err_disable_engine_clk:
 	clk_disable_unprepare(dsi->engine_clk);
 err_phy_power_off:
 	phy_power_off(dsi->phy);
+err_pm_put:
+	pm_runtime_put(dev);
 err_refcount:
 	dsi->refcount--;
 	return ret;
@@ -1013,6 +1029,8 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	clk_disable_unprepare(dsi->digital_clk);
 
 	phy_power_off(dsi->phy);
+
+	pm_runtime_put(dsi->dev);
 
 	dsi->lanes_ready = false;
 }
@@ -1591,6 +1609,26 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "Failed to request DSI irq\n");
 	}
 
+	/*
+	 * A running boot link needs its power domain until the first power-on
+	 * takes it over: start runtime PM as active and hold a reference.
+	 */
+	if (dsi->boot.running) {
+		pm_runtime_set_active(dev);
+		pm_runtime_get_noresume(dev);
+		dsi->boot.rpm_held = true;
+	}
+
+	ret = devm_pm_runtime_enable(dev);
+	if (ret) {
+		if (dsi->boot.rpm_held) {
+			pm_runtime_put_noidle(dev);
+			pm_runtime_set_suspended(dev);
+		}
+		mipi_dsi_host_unregister(&dsi->host);
+		return ret;
+	}
+
 	dsi->bridge.of_node = dev->of_node;
 	dsi->bridge.type = DRM_MODE_CONNECTOR_DSI;
 
@@ -1603,6 +1641,10 @@ static void mtk_dsi_remove(struct platform_device *pdev)
 
 	mtk_output_dsi_disable(dsi);
 	mipi_dsi_host_unregister(&dsi->host);
+	if (dsi->boot.rpm_held) {
+		dsi->boot.rpm_held = false;
+		pm_runtime_put_noidle(&pdev->dev);
+	}
 }
 
 static const struct mtk_dsi_driver_data mt8173_dsi_driver_data = {
