@@ -21,6 +21,7 @@
  * vencsys and vdecsys clock drivers have to be built in as well. The MM domain holds the SMI
  * common, larb0/1 and GALS gates for the display while SMI common runs runtime PM.
  * The microSD slot (MSDC1) is enabled with its supplies on MT6360 LDO3/LDO5.
+ * The DVFSRC scales Vcore and the DRAM rate by the requests of these blocks.
  */
 
 #include "mt6785-motorola-lisbon-drm-gpu.dts"
@@ -40,3 +41,4 @@
 #include "mt6785-motorola-lisbon-mdp.dtsi"
 #include "mt6785-motorola-lisbon-sd.dtsi"
 #include "mt6785-motorola-lisbon-adsp.dtsi"
+#include "mt6785-motorola-lisbon-dvfsrc.dtsi"

@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Motorola Moto G60s (lisbon): DVFSRC. The SPM firmware switches Vcore (650/725/825 mV) and the
+ * DRAM rate (819..4266 Mbps) by the requests of the blocks:
+ *  - Vcore: each multimedia block, the display and the audio DSP vote through dvfsrc-vcore-supply
+ *    for the Vcore of their clock rate (dvfsrc_vcore_opp) while they run.
+ *  - DRAM: the display requests its scanout bandwidth (average and hard real-time), the GPU and
+ *    the CCI the bandwidth of their operating points; the EMI bandwidth monitor of the DVFSRC
+ *    adds the measured traffic.
+ * Until every consumer has probed, the regulator keeps Vcore at 825 mV and the interconnect keeps
+ * the highest bandwidth (sync_state).
+ *
+ * GPU: 8 bytes per GPU clock as average bandwidth.
+ * CCI: CCI OPP 3..6 request DRAM 3094 Mbps, CCI OPP 7..15 4266 Mbps (vendor CPU to DRAM table: the
+ * four fastest big cluster OPPs at 4266, the next five at 3094 Mbps). The DVFSRC raises the DRAM
+ * rate above 7.6 GB/s to 3094 and above 10.2 GB/s to 4266 Mbps.
+ */
+
+&dvfsrc {
+	status = "okay";
+};
+
+&ovl0 {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+	interconnects = <&emi_icc MASTER_MM_DISP &emi_icc SLAVE_DDR_EMI>,
+			<&emi_icc MASTER_HRT_MM_DISP &emi_icc SLAVE_HRT_DDR_EMI>;
+	interconnect-names = "dma", "hrt";
+};
+
+&dip {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&mfb {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&vcodec_dec {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&vcodec_enc {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&venc_jpg {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&camsv1 {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&camsv2 {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&camsv3 {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&camsv4 {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&adsp {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&{/soc/video-converter@14001000} {
+	dvfsrc-vcore-supply = <&dvfsrc_vcore>;
+	operating-points-v2 = <&dvfsrc_vcore_opp>;
+};
+
+&gpu {
+	interconnects = <&emi_icc MASTER_GPUSYS &emi_icc SLAVE_DDR_EMI>;
+};
+
+&gpu_opp_table {
+	opp-270000000 {
+		opp-peak-kBps = <2160000>;
+		opp-avg-kBps = <2160000>;
+	};
+
+	opp-295000000 {
+		opp-peak-kBps = <2360000>;
+		opp-avg-kBps = <2360000>;
+	};
+
+	opp-320000000 {
+		opp-peak-kBps = <2560000>;
+		opp-avg-kBps = <2560000>;
+	};
+
+	opp-345000000 {
+		opp-peak-kBps = <2760000>;
+		opp-avg-kBps = <2760000>;
+	};
+
+	opp-370000000 {
+		opp-peak-kBps = <2960000>;
+		opp-avg-kBps = <2960000>;
+	};
+
+	opp-395000000 {
+		opp-peak-kBps = <3160000>;
+		opp-avg-kBps = <3160000>;
+	};
+
+	opp-420000000 {
+		opp-peak-kBps = <3360000>;
+		opp-avg-kBps = <3360000>;
+	};
+
+	opp-445000000 {
+		opp-peak-kBps = <3560000>;
+		opp-avg-kBps = <3560000>;
+	};
+
+	opp-470000000 {
+		opp-peak-kBps = <3760000>;
+		opp-avg-kBps = <3760000>;
+	};
+
+	opp-495000000 {
+		opp-peak-kBps = <3960000>;
+		opp-avg-kBps = <3960000>;
+	};
+
+	opp-520000000 {
+		opp-peak-kBps = <4160000>;
+		opp-avg-kBps = <4160000>;
+	};
+
+	opp-545000000 {
+		opp-peak-kBps = <4360000>;
+		opp-avg-kBps = <4360000>;
+	};
+
+	opp-570000000 {
+		opp-peak-kBps = <4560000>;
+		opp-avg-kBps = <4560000>;
+	};
+
+	opp-595000000 {
+		opp-peak-kBps = <4760000>;
+		opp-avg-kBps = <4760000>;
+	};
+
+	opp-620000000 {
+		opp-peak-kBps = <4960000>;
+		opp-avg-kBps = <4960000>;
+	};
+
+	opp-634000000 {
+		opp-peak-kBps = <5072000>;
+		opp-avg-kBps = <5072000>;
+	};
+
+	opp-648000000 {
+		opp-peak-kBps = <5184000>;
+		opp-avg-kBps = <5184000>;
+	};
+
+	opp-663000000 {
+		opp-peak-kBps = <5304000>;
+		opp-avg-kBps = <5304000>;
+	};
+
+	opp-677000000 {
+		opp-peak-kBps = <5416000>;
+		opp-avg-kBps = <5416000>;
+	};
+
+	opp-691000000 {
+		opp-peak-kBps = <5528000>;
+		opp-avg-kBps = <5528000>;
+	};
+
+	opp-706000000 {
+		opp-peak-kBps = <5648000>;
+		opp-avg-kBps = <5648000>;
+	};
+
+	opp-720000000 {
+		opp-peak-kBps = <5760000>;
+		opp-avg-kBps = <5760000>;
+	};
+
+	opp-735000000 {
+		opp-peak-kBps = <5880000>;
+		opp-avg-kBps = <5880000>;
+	};
+};
+
+&cci {
+	interconnects = <&emi_icc MASTER_MCUSYS &emi_icc SLAVE_DDR_EMI>;
+};
+
+&cci_opp_0 { opp-peak-kBps = <0>; };
+&cci_opp_1 { opp-peak-kBps = <0>; };
+&cci_opp_2 { opp-peak-kBps = <0>; };
+&cci_opp_3 { opp-peak-kBps = <7700000>; };
+&cci_opp_4 { opp-peak-kBps = <7700000>; };
+&cci_opp_5 { opp-peak-kBps = <7700000>; };
+&cci_opp_6 { opp-peak-kBps = <7700000>; };
+&cci_opp_7 { opp-peak-kBps = <10300000>; };
+&cci_opp_8 { opp-peak-kBps = <10300000>; };
+&cci_opp_9 { opp-peak-kBps = <10300000>; };
+&cci_opp_10 { opp-peak-kBps = <10300000>; };
+&cci_opp_11 { opp-peak-kBps = <10300000>; };
+&cci_opp_12 { opp-peak-kBps = <10300000>; };
+&cci_opp_13 { opp-peak-kBps = <10300000>; };
+&cci_opp_14 { opp-peak-kBps = <10300000>; };
+&cci_opp_15 { opp-peak-kBps = <10300000>; };
