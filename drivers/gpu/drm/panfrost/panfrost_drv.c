@@ -1105,7 +1105,7 @@ static const struct panfrost_compatible mediatek_mt6785_data = {
 	.supply_names = default_supplies,
 	.num_pm_domains = 4,
 	.pm_domain_names = mediatek_pm_domains,
-	.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF),
+	.pm_features = BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_VREG_OFF) | BIT(GPU_PM_RT_OPP_OFF),
 };
 
 /*
