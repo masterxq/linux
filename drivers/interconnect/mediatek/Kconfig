@@ -14,6 +14,15 @@ config INTERCONNECT_MTK_DVFSRC_EMI
 	  interconnect on SoCs equipped with the integrated Dynamic
 	  Voltage Frequency Scaling Resource Collector (DVFSRC) MCU
 
+config INTERCONNECT_MTK_MT6785
+	tristate "MediaTek MT6785 interconnect driver"
+	depends on INTERCONNECT_MTK_DVFSRC_EMI
+	help
+	  This is a driver for the MediaTek bus interconnect on MT6785-based
+	  platforms. It passes the DRAM bandwidth requests of the CPU, GPU
+	  and multimedia masters, and the hard real-time bandwidth of display
+	  and camera, to the DVFSRC.
+
 config INTERCONNECT_MTK_MT8183
 	tristate "MediaTek MT8183 interconnect driver"
 	depends on INTERCONNECT_MTK_DVFSRC_EMI
