@@ -11,6 +11,7 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <drm/drm_print.h>
 
@@ -714,3 +715,33 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 
 	return 0;
 }
+
+/*
+ * Components without a driver of their own (e.g. DITHER, POSTMASK) are set up
+ * by mtk_ddp_comp_init() through their device. Bind these devices to a plain
+ * driver: an unbound consumer keeps its device links to the power domain and
+ * clock providers from becoming active, and the providers then never reach
+ * sync_state (a domain left on by the bootloader stays on). Runtime PM is
+ * enabled, so genpd does not count the device as in use; the component is
+ * only accessed while the path runs, when the other components hold the
+ * domain.
+ */
+static int mtk_ddp_comp_plain_probe(struct platform_device *pdev)
+{
+	return devm_pm_runtime_enable(&pdev->dev);
+}
+
+static const struct of_device_id mtk_ddp_comp_plain_dt_match[] = {
+	{ .compatible = "mediatek,mt6785-disp-dither" },
+	{ .compatible = "mediatek,mt6785-disp-postmask" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, mtk_ddp_comp_plain_dt_match);
+
+struct platform_driver mtk_ddp_comp_plain_driver = {
+	.probe = mtk_ddp_comp_plain_probe,
+	.driver = {
+		.name = "mediatek-disp-plain",
+		.of_match_table = mtk_ddp_comp_plain_dt_match,
+	},
+};
