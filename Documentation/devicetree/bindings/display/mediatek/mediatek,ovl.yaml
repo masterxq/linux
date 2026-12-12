@@ -107,6 +107,22 @@ properties:
       - port@0
       - port@1
 
+  dvfsrc-vcore-supply:
+    description: DVFSRC Vcore regulator, voted for while the block runs.
+
+  operating-points-v2:
+    description: Lowest Vcore for the clock rate of the block.
+
+  interconnects:
+    items:
+      - description: DRAM bandwidth of the scanout
+      - description: Hard real-time DRAM bandwidth of the scanout
+
+  interconnect-names:
+    items:
+      - const: dma
+      - const: hrt
+
 required:
   - compatible
   - reg
