@@ -7,7 +7,6 @@
  * Author: Chunfeng Yun <chunfeng.yun@mediatek.com>
  */
 
-#include <linux/pm_runtime.h>
 #include <linux/string_choices.h>
 #include "mtu3.h"
 #include "mtu3_dr.h"
@@ -126,33 +125,6 @@ int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
 	return 0;
 }
 
-/*
- * The xHCI child may runtime suspend while it is not the active role (it is
- * allowed to below a role switch): hold it resumed in the host role.
- */
-static void ssusb_host_hold(struct ssusb_mtk *ssusb, bool hold)
-{
-	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
-	struct device_node *np;
-	struct device *host;
-
-	if (hold && !otg_sx->host_held) {
-		np = of_get_compatible_child(ssusb->dev->of_node, "mediatek,mtk-xhci");
-		if (!np)
-			return;
-		host = device_find_child(ssusb->dev, np, device_match_of_node);
-		of_node_put(np);
-		if (!host)
-			return;
-		pm_runtime_get_sync(host);
-		otg_sx->host_held = host;
-	} else if (!hold && otg_sx->host_held) {
-		pm_runtime_put_autosuspend(otg_sx->host_held);
-		put_device(otg_sx->host_held);
-		otg_sx->host_held = NULL;
-	}
-}
-
 static void ssusb_mode_sw_work(struct work_struct *work)
 {
 	struct otg_switch_mtk *otg_sx =
@@ -161,18 +133,6 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	struct mtu3 *mtu = ssusb->u3d;
 	enum usb_role desired_role = otg_sx->desired_role;
 	enum usb_role current_role;
-	bool partner = READ_ONCE(otg_sx->partner);
-
-	/*
-	 * With a role switch the controller stays resumed while a partner is
-	 * attached (either role) and may runtime suspend while none is: a role
-	 * that does not change (e.g. none -> device with device as default)
-	 * would otherwise not resume a suspended controller.
-	 */
-	if (partner && !otg_sx->partner_held) {
-		pm_runtime_get_sync(ssusb->dev);
-		otg_sx->partner_held = true;
-	}
 
 	current_role = ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
 
@@ -184,7 +144,7 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	}
 
 	if (current_role == desired_role)
-		goto out;
+		return;
 
 	dev_dbg(ssusb->dev, "set role : %s\n", usb_role_string(desired_role));
 	mtu3_dbg_trace(ssusb->dev, "set role : %s", usb_role_string(desired_role));
@@ -210,14 +170,6 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 		dev_err(ssusb->dev, "invalid role\n");
 	}
 	pm_runtime_put(ssusb->dev);
-
-out:
-	ssusb_host_hold(ssusb, ssusb->is_host);
-
-	if (!partner && otg_sx->partner_held) {
-		otg_sx->partner_held = false;
-		pm_runtime_put_autosuspend(ssusb->dev);
-	}
 }
 
 static void ssusb_set_mode(struct otg_switch_mtk *otg_sx, enum usb_role role)
@@ -311,7 +263,6 @@ static int ssusb_role_sw_set(struct usb_role_switch *sw, enum usb_role role)
 	struct ssusb_mtk *ssusb = usb_role_switch_get_drvdata(sw);
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
 
-	WRITE_ONCE(otg_sx->partner, role != USB_ROLE_NONE);
 	ssusb_set_mode(otg_sx, role);
 
 	return 0;
@@ -377,9 +328,4 @@ void ssusb_otg_switch_exit(struct ssusb_mtk *ssusb)
 
 	cancel_work_sync(&otg_sx->dr_work);
 	usb_role_switch_unregister(otg_sx->role_sw);
-	ssusb_host_hold(ssusb, false);
-	if (otg_sx->partner_held) {
-		otg_sx->partner_held = false;
-		pm_runtime_put_noidle(ssusb->dev);
-	}
 }
