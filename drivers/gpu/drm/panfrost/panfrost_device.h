@@ -45,12 +45,16 @@ enum panfrost_drv_comp_bits {
  *  system runtime suspend
  * @GPU_PM_RT_OPP_OFF: Drop the operating point (supply and interconnect
  *  bandwidth) during runtime suspend
+ * @GPU_PM_RT_CLK_UNPREPARE: With GPU_PM_RT, also unprepare the clocks during
+ *  runtime suspend, and make the provider of the core clock a runtime PM
+ *  supplier of the GPU
  */
 enum panfrost_gpu_pm {
 	GPU_PM_CLK_DIS,
 	GPU_PM_VREG_OFF,
 	GPU_PM_RT,
-	GPU_PM_RT_OPP_OFF
+	GPU_PM_RT_OPP_OFF,
+	GPU_PM_RT_CLK_UNPREPARE
 };
 
 /**
@@ -145,6 +149,8 @@ struct panfrost_device {
 	/* pm_domains for devices with more than one. */
 	struct device *pm_domain_devs[MAX_PM_DOMAINS];
 	struct device_link *pm_domain_links[MAX_PM_DOMAINS];
+	/* runtime PM link to the provider of the core clock */
+	struct device_link *clk_provider_link;
 	bool coherent;
 
 	struct panfrost_features features;
