@@ -77,6 +77,18 @@
 #define WDT_REQ_KEY_MASK	GENMASK(31, 24)
 #define WDT_REQ_SPM_SCPSYS	BIT(1)	/* watchdog of the SPM PCM firmware */
 
+/*
+ * DVFSRC handling of a watchdog reset: DEBUG_CTL2 DVFSRC_EN and LATCH_CTL DVFSRC are set before
+ * the DVFSRC changes Vcore and the DRAM rate; their exact effect is not described.
+ */
+#define WDT_LATCH_CTL		0x44
+#define WDT_LATCH_CTL_KEY	0x95000000
+#define WDT_LATCH_CTL_DVFSRC	BIT(13)
+#define WDT_DEBUG_CTL2		0xa0
+#define WDT_DEBUG_CTL2_KEY	0x55000000
+#define WDT_DEBUG_CTL2_DVFSRC_EN	BIT(9)
+#define WDT_CTL_KEY_MASK	GENMASK(31, 24)
+
 #define DRV_NAME		"mtk-wdt"
 #define DRV_VERSION		"1.0"
 
@@ -123,6 +135,7 @@ struct mtk_wdt_data {
 	int toprgu_sw_rst_num;
 	bool has_swsysrst_en;
 	bool has_spm_req;
+	bool has_dvfsrc;
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -136,6 +149,7 @@ static const struct mtk_wdt_data mt6735_data = {
 static const struct mtk_wdt_data mt6785_data = {
 	.toprgu_sw_rst_num = MT6785_TOPRGU_RST_NUM,
 	.has_spm_req = true,
+	.has_dvfsrc = true,
 };
 
 static const struct mtk_wdt_data mt6795_data = {
@@ -666,6 +680,18 @@ static void mtk_wdt_unregister_syscore(void *data)
 	unregister_syscore(&mtk_wdt->syscore);
 }
 
+static void mtk_wdt_dvfsrc_init(struct mtk_wdt_dev *mtk_wdt)
+{
+	void __iomem *base = mtk_wdt->wdt_base;
+	u32 reg;
+
+	reg = readl(base + WDT_DEBUG_CTL2) & ~WDT_CTL_KEY_MASK;
+	writel(reg | WDT_DEBUG_CTL2_DVFSRC_EN | WDT_DEBUG_CTL2_KEY, base + WDT_DEBUG_CTL2);
+
+	reg = readl(base + WDT_LATCH_CTL) & ~WDT_CTL_KEY_MASK;
+	writel(reg | WDT_LATCH_CTL_DVFSRC | WDT_LATCH_CTL_KEY, base + WDT_LATCH_CTL);
+}
+
 static int mtk_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -746,6 +772,8 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
 		mtk_wdt->has_spm_req = wdt_data->has_spm_req;
+		if (wdt_data->has_dvfsrc)
+			mtk_wdt_dvfsrc_init(mtk_wdt);
 	}
 
 	if (mtk_wdt->has_spm_req) {
