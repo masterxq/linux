@@ -6,6 +6,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <linux/regulator/driver.h>
@@ -21,6 +22,15 @@ enum dvfsrc_regulator_id {
 struct dvfsrc_regulator_pdata {
 	const struct regulator_desc *descs;
 	u32 size;
+	/* keep Vcore at its highest level until all consumers have probed */
+	bool vcore_boot_floor;
+};
+
+struct dvfsrc_regulator {
+	/* serializes the requests with the release of the boot level */
+	struct mutex lock;
+	bool boot_floor;
+	unsigned int sel[DVFSRC_ID_MAX];
 };
 
 #define MTK_DVFSRC_VREG(match, _name, _volt_table)	\
@@ -64,6 +74,7 @@ static int dvfsrc_get_cmd(int rdev_id, enum mtk_dvfsrc_cmd *cmd)
 static int dvfsrc_set_voltage_sel(struct regulator_dev *rdev,
 				  unsigned int selector)
 {
+	struct dvfsrc_regulator *drv = rdev_get_drvdata(rdev);
 	struct device *dvfsrc_dev = to_dvfsrc_dev(rdev);
 	enum mtk_dvfsrc_cmd req_cmd;
 	int id = rdev_get_id(rdev);
@@ -73,7 +84,14 @@ static int dvfsrc_set_voltage_sel(struct regulator_dev *rdev,
 	if (ret)
 		return ret;
 
-	return mtk_dvfsrc_send_request(dvfsrc_dev, req_cmd, selector);
+	mutex_lock(&drv->lock);
+	drv->sel[id] = selector;
+	if (drv->boot_floor && id == DVFSRC_ID_VCORE)
+		selector = rdev->desc->n_voltages - 1;
+	ret = mtk_dvfsrc_send_request(dvfsrc_dev, req_cmd, selector);
+	mutex_unlock(&drv->lock);
+
+	return ret;
 }
 
 static int dvfsrc_get_voltage_sel(struct regulator_dev *rdev)
@@ -98,6 +116,23 @@ static const struct regulator_ops dvfsrc_vcore_ops = {
 	.list_voltage = regulator_list_voltage_table,
 	.get_voltage_sel = dvfsrc_get_voltage_sel,
 	.set_voltage_sel = dvfsrc_set_voltage_sel,
+};
+
+static const unsigned int mt6785_voltages[] = {
+	650000,
+	725000,
+	825000,
+};
+
+static const struct regulator_desc mt6785_regulators[] = {
+	MTK_DVFSRC_VREG("dvfsrc-vcore", VCORE, mt6785_voltages),
+	MTK_DVFSRC_VREG("dvfsrc-vscp", VSCP, mt6785_voltages),
+};
+
+static const struct dvfsrc_regulator_pdata mt6785_data = {
+	.descs = mt6785_regulators,
+	.size = ARRAY_SIZE(mt6785_regulators),
+	.vcore_boot_floor = true,
 };
 
 static const unsigned int mt6873_voltages[] = {
@@ -184,15 +219,62 @@ static const struct dvfsrc_regulator_pdata mt8196_data = {
 	.size = ARRAY_SIZE(mt8196_regulators),
 };
 
+/*
+ * Consumers vote for Vcore from their probe or later. Until all of them have probed, Vcore stays
+ * at the highest level, as the blocks may still run at the clock rates set by the bootloader.
+ */
+static void dvfsrc_vcore_regulator_sync_state(struct device *dev)
+{
+	struct dvfsrc_regulator *drv = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&drv->lock);
+	if (drv->boot_floor) {
+		drv->boot_floor = false;
+		ret = mtk_dvfsrc_send_request(dev->parent, MTK_DVFSRC_CMD_VCORE_LEVEL,
+					      drv->sel[DVFSRC_ID_VCORE]);
+		if (ret)
+			dev_warn(dev, "cannot release the boot Vcore level: %d\n", ret);
+	}
+	mutex_unlock(&drv->lock);
+}
+
 static int dvfsrc_vcore_regulator_probe(struct platform_device *pdev)
 {
 	struct regulator_config config = { .dev = &pdev->dev };
 	const struct dvfsrc_regulator_pdata *pdata;
-	int i;
+	struct dvfsrc_regulator *drv;
+	int i, ret;
 
 	pdata = device_get_match_data(&pdev->dev);
 	if (!pdata)
 		return -EINVAL;
+
+	drv = devm_kzalloc(&pdev->dev, sizeof(*drv), GFP_KERNEL);
+	if (!drv)
+		return -ENOMEM;
+
+	ret = devm_mutex_init(&pdev->dev, &drv->lock);
+	if (ret)
+		return ret;
+
+	platform_set_drvdata(pdev, drv);
+	config.driver_data = drv;
+
+	if (pdata->vcore_boot_floor) {
+		for (i = 0; i < pdata->size; i++) {
+			if (pdata->descs[i].id != DVFSRC_ID_VCORE)
+				continue;
+			drv->boot_floor = true;
+			drv->sel[DVFSRC_ID_VCORE] = pdata->descs[i].n_voltages - 1;
+			ret = mtk_dvfsrc_send_request(pdev->dev.parent,
+						      MTK_DVFSRC_CMD_VCORE_LEVEL,
+						      drv->sel[DVFSRC_ID_VCORE]);
+			if (ret)
+				return dev_err_probe(&pdev->dev, ret,
+						     "cannot request the boot Vcore level\n");
+		}
+	}
 
 	for (i = 0; i < pdata->size; i++) {
 		const struct regulator_desc *vrdesc = &pdata->descs[i];
@@ -208,6 +290,7 @@ static int dvfsrc_vcore_regulator_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id mtk_dvfsrc_regulator_match[] = {
+	{ .compatible = "mediatek,mt6785-dvfsrc-regulator", .data = &mt6785_data },
 	{ .compatible = "mediatek,mt6873-dvfsrc-regulator", .data = &mt6873_data },
 	{ .compatible = "mediatek,mt6893-dvfsrc-regulator", .data = &mt6893_data },
 	{ .compatible = "mediatek,mt8183-dvfsrc-regulator", .data = &mt8183_data },
@@ -223,6 +306,7 @@ static struct platform_driver mtk_dvfsrc_regulator_driver = {
 		.name  = "mtk-dvfsrc-regulator",
 		.of_match_table = mtk_dvfsrc_regulator_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.sync_state = dvfsrc_vcore_regulator_sync_state,
 	},
 	.probe = dvfsrc_vcore_regulator_probe,
 };
