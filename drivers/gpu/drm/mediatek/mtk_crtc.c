@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
+#include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/kernel_stat.h>
@@ -15,6 +16,7 @@
 #include <linux/of_irq.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
@@ -24,6 +26,8 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
@@ -81,6 +85,14 @@ struct mtk_crtc {
 	struct device			*mmsys_dev;
 	struct mtk_drm_private		*mmsys_priv;
 	struct device			*dma_dev;
+
+	/* Vcore for the multimedia clock and DRAM bandwidth of the scanout */
+	struct mtk_dvfsrc_vcore		vcore;
+	struct clk			*vcore_clk;
+	struct icc_path			*bw_path;
+	struct icc_path			*hrt_path;
+	u32				bw_kbps;
+	u32				last_kbps;
 	struct mtk_mutex		*mutex;
 	unsigned int			ddp_comp_nr;
 	unsigned int			num_conn_routes;
@@ -1070,6 +1082,61 @@ static int mtk_crtc_comps_get(struct mtk_crtc *mtk_crtc)
 	return 0;
 }
 
+/* Scanout bandwidth of the visible planes in kB/s */
+static u32 mtk_crtc_scanout_kbps(struct drm_crtc *crtc)
+{
+	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	int vrefresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
+	u64 bytes = 0;
+	int i;
+
+	for (i = 0; i < mtk_crtc->layer_nr; i++) {
+		struct drm_plane_state *ps = mtk_crtc->planes[i].state;
+
+		if (!ps || !ps->visible || !ps->fb)
+			continue;
+		bytes += (u64)(drm_rect_width(&ps->src) >> 16) *
+			 (drm_rect_height(&ps->src) >> 16) * ps->fb->format->cpp[0];
+	}
+
+	return min_t(u64, div_u64(bytes * vrefresh, 1000), U32_MAX);
+}
+
+static void mtk_crtc_set_bw(struct mtk_crtc *mtk_crtc, u32 kbps)
+{
+	int ret;
+
+	if (kbps == mtk_crtc->bw_kbps)
+		return;
+
+	ret = icc_set_bw(mtk_crtc->hrt_path, kbps, kbps);
+	if (!ret)
+		ret = icc_set_bw(mtk_crtc->bw_path, kbps, kbps);
+	if (ret)
+		dev_warn(mtk_crtc->dma_dev, "cannot set the scanout bandwidth: %d\n", ret);
+	else
+		mtk_crtc->bw_kbps = kbps;
+}
+
+static int mtk_crtc_dvfsrc_init(struct mtk_crtc *mtk_crtc)
+{
+	struct device *dev = mtk_crtc->dma_dev;
+
+	mtk_crtc->bw_path = devm_of_icc_get(dev, "dma");
+	if (IS_ERR(mtk_crtc->bw_path))
+		return dev_err_probe(dev, PTR_ERR(mtk_crtc->bw_path), "no dma interconnect\n");
+
+	mtk_crtc->hrt_path = devm_of_icc_get(dev, "hrt");
+	if (IS_ERR(mtk_crtc->hrt_path))
+		return dev_err_probe(dev, PTR_ERR(mtk_crtc->hrt_path), "no hrt interconnect\n");
+
+	mtk_crtc->vcore_clk = devm_clk_get(dev, NULL);
+	if (IS_ERR(mtk_crtc->vcore_clk))
+		return dev_err_probe(dev, PTR_ERR(mtk_crtc->vcore_clk), "no clock\n");
+
+	return devm_mtk_dvfsrc_vcore_init(dev, &mtk_crtc->vcore);
+}
+
 static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 				   struct drm_atomic_commit *state)
 {
@@ -1081,17 +1148,20 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	drm_dbg_driver(dev, "%s %d\n", __func__, crtc->base.id);
 
+	mtk_dvfsrc_vcore_vote(mtk_crtc->dma_dev, &mtk_crtc->vcore,
+			      clk_get_rate(mtk_crtc->vcore_clk));
+
 	ret = mtk_ddp_comp_power_on(comp);
 	if (ret < 0) {
 		DRM_DEV_ERROR(comp->dev, "Failed to enable power domain: %d\n", ret);
-		return;
+		goto err_vcore;
 	}
 
 	ret = mtk_crtc_comps_get(mtk_crtc);
 	if (ret < 0) {
 		drm_err(dev, "Failed to resume the path components: %d\n", ret);
 		mtk_ddp_comp_power_off(comp);
-		return;
+		goto err_vcore;
 	}
 
 	mtk_crtc_update_output(crtc, state);
@@ -1100,7 +1170,7 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	if (ret) {
 		mtk_crtc_comps_put(mtk_crtc, mtk_crtc->ddp_comp_nr);
 		mtk_ddp_comp_power_off(comp);
-		return;
+		goto err_vcore;
 	}
 
 	/* vblank is off here: no vbl_lock needed to pick the source */
@@ -1125,6 +1195,10 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 		queue_delayed_work(system_freezable_wq, &mtk_crtc->link_watch,
 				   mtk_crtc->link_failed ? 0 :
 				   msecs_to_jiffies(READ_ONCE(link_check_ms)));
+	return;
+
+err_vcore:
+	mtk_dvfsrc_vcore_vote(mtk_crtc->dma_dev, &mtk_crtc->vcore, 0);
 }
 
 static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -1177,6 +1251,10 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	mtk_ddp_comp_power_off(comp);
 
 	mtk_crtc->enabled = false;
+
+	mtk_crtc_set_bw(mtk_crtc, 0);
+	mtk_crtc->last_kbps = 0;
+	mtk_dvfsrc_vcore_vote(mtk_crtc->dma_dev, &mtk_crtc->vcore, 0);
 }
 
 static int mtk_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
@@ -1219,6 +1297,7 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	u32 kbps;
 	int i;
 
 	if (crtc->state->color_mgmt_changed)
@@ -1226,6 +1305,14 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
 			mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
 		}
+
+	/*
+	 * The previous planes may scan out until the next vblank: request the larger of the old and
+	 * the new bandwidth, a lower request follows with the next commit.
+	 */
+	kbps = crtc->state->active ? mtk_crtc_scanout_kbps(crtc) : 0;
+	mtk_crtc_set_bw(mtk_crtc, max(kbps, mtk_crtc->last_kbps));
+	mtk_crtc->last_kbps = kbps;
 	mtk_crtc_update_config(mtk_crtc, !!mtk_crtc->event);
 }
 
@@ -1749,6 +1836,10 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	 * dma_dev_get function to get representative dma dev.
 	 */
 	mtk_crtc->dma_dev = mtk_ddp_comp_dma_dev_get(&priv->ddp_comp[path[0]]);
+
+	ret = mtk_crtc_dvfsrc_init(mtk_crtc);
+	if (ret)
+		return ret;
 
 	/* before the CRTC exists: mtk_crtc_destroy() cancels them */
 	INIT_DELAYED_WORK(&mtk_crtc->link_watch, mtk_crtc_link_watch);
