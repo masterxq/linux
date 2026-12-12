@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/videodev2.h>
 #include <linux/workqueue.h>
 #include <media/media-entity.h>
@@ -107,6 +108,7 @@ struct mtk_cam_video_device {
  * @regs_tg: Base address of CAMSV TG.
  * @num_clks: Number of clocks.
  * @clks: The clocks.
+ * @vcore: Vcore vote while the block is powered.
  * @irq: Irq fired when buffer is ready.
  * @conf: soc specific driver data.
  * @subdev: The V4L2 sub-device instance.
@@ -138,6 +140,7 @@ struct mtk_cam_dev {
 
 	unsigned int num_clks;
 	struct clk_bulk_data *clks;
+	struct mtk_dvfsrc_vcore vcore;
 	unsigned int irq;
 	const struct mtk_cam_conf *conf;
 

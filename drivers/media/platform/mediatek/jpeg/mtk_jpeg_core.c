@@ -1121,7 +1121,12 @@ static int mtk_jpeg_queue_init(void *priv, struct vb2_queue *src_vq,
 
 static void mtk_jpeg_clk_on(struct mtk_jpeg_dev *jpeg)
 {
-	int ret;
+	unsigned long rate = 0;
+	int i, ret;
+
+	for (i = 0; i < jpeg->variant->num_clks; i++)
+		rate = max(rate, clk_get_rate(jpeg->variant->clks[i].clk));
+	mtk_dvfsrc_vcore_vote(jpeg->dev, &jpeg->vcore, rate);
 
 	ret = clk_bulk_prepare_enable(jpeg->variant->num_clks,
 				      jpeg->variant->clks);
@@ -1133,6 +1138,7 @@ static void mtk_jpeg_clk_off(struct mtk_jpeg_dev *jpeg)
 {
 	clk_bulk_disable_unprepare(jpeg->variant->num_clks,
 				   jpeg->variant->clks);
+	mtk_dvfsrc_vcore_vote(jpeg->dev, &jpeg->vcore, 0);
 }
 
 static void mtk_jpeg_set_default_params(struct mtk_jpeg_ctx *ctx)
@@ -1347,6 +1353,10 @@ static int mtk_jpeg_probe(struct platform_device *pdev)
 			v4l2_err(&jpeg->v4l2_dev, "mtk_jpeg_single_core_init failed.");
 			return -EINVAL;
 		}
+
+		ret = devm_mtk_dvfsrc_vcore_init(&pdev->dev, &jpeg->vcore);
+		if (ret)
+			return ret;
 	} else {
 		init_waitqueue_head(&jpeg->hw_wq);
 

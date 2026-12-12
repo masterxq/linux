@@ -725,6 +725,9 @@ static int mdp_linear_probe(struct platform_device *pdev)
 	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(mdp->clocks), mdp->clocks);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot get clocks\n");
+	ret = devm_mtk_dvfsrc_vcore_init(dev, &mdp->vcore);
+	if (ret)
+		return ret;
 	mdp->mmsys = mdp_linear_supplier(dev, "mediatek,mmsys");
 	if (IS_ERR(mdp->mmsys))
 		return dev_err_probe(dev, PTR_ERR(mdp->mmsys), "MMSYS unavailable\n");

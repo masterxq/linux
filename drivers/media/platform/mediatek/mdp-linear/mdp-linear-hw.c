@@ -414,9 +414,12 @@ int mdp_linear_process(struct mdp_linear_ctx *ctx, struct vb2_buffer *source,
 	ret = pm_runtime_resume_and_get(gce);
 	if (ret < 0)
 		goto power_off;
+	mtk_dvfsrc_vcore_vote(mdp->dev, &mdp->vcore,
+			      max(clk_get_rate(mdp->clocks[0].clk),
+				  clk_get_rate(mdp->clocks[1].clk)));
 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(mdp->clocks), mdp->clocks);
 	if (ret)
-		goto gce_off;
+		goto vcore_off;
 	ret = mtk_mutex_prepare(mdp->hw_mutex);
 	if (ret)
 		goto clocks_off;
@@ -479,7 +482,8 @@ mutex_off:
 	mtk_mutex_unprepare(mdp->hw_mutex);
 clocks_off:
 	clk_bulk_disable_unprepare(ARRAY_SIZE(mdp->clocks), mdp->clocks);
-gce_off:
+vcore_off:
+	mtk_dvfsrc_vcore_vote(mdp->dev, &mdp->vcore, 0);
 	pm_runtime_mark_last_busy(gce);
 	pm_runtime_put_autosuspend(gce);
 power_off:

@@ -788,6 +788,10 @@ static int mtk_camsv_probe(struct platform_device *pdev)
 					     ret);
 	}
 
+	ret = devm_mtk_dvfsrc_vcore_init(dev, &cam_dev->vcore);
+	if (ret)
+		return ret;
+
 	cam_dev->irq = platform_get_irq(pdev, 0);
 	ret = devm_request_irq(dev, cam_dev->irq, isp_irq_camsv, 0,
 			       dev_name(dev), cam_dev);
@@ -849,6 +853,7 @@ static int mtk_camsv_runtime_suspend(struct device *dev)
 	struct mtk_cam_dev *cam_dev = dev_get_drvdata(dev);
 
 	clk_bulk_disable_unprepare(cam_dev->num_clks, cam_dev->clks);
+	mtk_dvfsrc_vcore_vote(dev, &cam_dev->vcore, 0);
 
 	return 0;
 }
@@ -856,10 +861,17 @@ static int mtk_camsv_runtime_suspend(struct device *dev)
 static int mtk_camsv_runtime_resume(struct device *dev)
 {
 	struct mtk_cam_dev *cam_dev = dev_get_drvdata(dev);
+	unsigned long rate = 0;
+	unsigned int i;
 	int ret;
+
+	for (i = 0; i < cam_dev->num_clks; i++)
+		rate = max(rate, clk_get_rate(cam_dev->clks[i].clk));
+	mtk_dvfsrc_vcore_vote(dev, &cam_dev->vcore, rate);
 
 	ret = clk_bulk_prepare_enable(cam_dev->num_clks, cam_dev->clks);
 	if (ret) {
+		mtk_dvfsrc_vcore_vote(dev, &cam_dev->vcore, 0);
 		dev_err(dev, "failed to enable clock:%d\n", ret);
 		return ret;
 	}

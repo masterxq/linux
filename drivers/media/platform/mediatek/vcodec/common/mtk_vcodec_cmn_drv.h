@@ -8,6 +8,7 @@
 #define _MTK_VCODEC_COM_DRV_H_
 
 #include <linux/platform_device.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/videodev2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -74,6 +75,7 @@ struct mtk_vcodec_pm {
 	struct mtk_vcodec_clk	vdec_clk;
 	struct mtk_vcodec_clk	venc_clk;
 	struct device	*dev;
+	struct mtk_dvfsrc_vcore	vcore;
 };
 
 /*

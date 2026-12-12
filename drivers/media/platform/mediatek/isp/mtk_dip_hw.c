@@ -189,8 +189,10 @@ static int mtk_dip_runtime_resume(struct device *dev)
 	struct mtk_dip *dip = dev_get_drvdata(dev);
 	int ret;
 
+	mtk_dvfsrc_vcore_vote(dev, &dip->vcore, clk_get_rate(dip->clk));
 	ret = clk_prepare_enable(dip->clk);
 	if (ret) {
+		mtk_dvfsrc_vcore_vote(dev, &dip->vcore, 0);
 		dev_err(dev, "failed to enable the clock: %d\n", ret);
 		return ret;
 	}
@@ -214,6 +216,7 @@ static int mtk_dip_runtime_suspend(struct device *dev)
 	disable_irq(dip->irq);
 
 	clk_disable_unprepare(dip->clk);
+	mtk_dvfsrc_vcore_vote(dev, &dip->vcore, 0);
 
 	return 0;
 }
@@ -1083,6 +1086,10 @@ static int mtk_dip_probe(struct platform_device *pdev)
 	if (IS_ERR(dip->clk))
 		return dev_err_probe(dev, PTR_ERR(dip->clk),
 				     "failed to get the clock\n");
+
+	ret = devm_mtk_dvfsrc_vcore_init(dev, &dip->vcore);
+	if (ret)
+		return ret;
 
 	dip->irq = platform_get_irq(pdev, 0);
 	if (dip->irq < 0)

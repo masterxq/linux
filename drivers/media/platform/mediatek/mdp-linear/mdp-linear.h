@@ -6,6 +6,7 @@
 #include <linux/completion.h>
 #include <linux/platform_device.h>
 #include <linux/sizes.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
@@ -26,6 +27,7 @@ struct mdp_linear_dev {
 	struct device *mmsys;
 	struct mtk_mutex *hw_mutex;
 	struct clk_bulk_data clocks[2];
+	struct mtk_dvfsrc_vcore vcore;
 	void __iomem *reader;
 	void __iomem *writer;
 	struct cmdq_client *cmdq;

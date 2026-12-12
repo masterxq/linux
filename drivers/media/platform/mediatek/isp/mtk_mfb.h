@@ -10,6 +10,7 @@
 #include <linux/completion.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -84,6 +85,7 @@ struct mtk_mfb_aux {
  * @dev: the platform device
  * @regs: MFB register window
  * @clk: clock of the block
+ * @vcore: Vcore vote while the block is powered
  * @irq: interrupt of the block, enabled only while the block is powered
  * @v4l2_dev: V4L2 device
  * @mdev: media device
@@ -111,6 +113,7 @@ struct mtk_mfb {
 	struct device *dev;
 	void __iomem *regs;
 	struct clk *clk;
+	struct mtk_dvfsrc_vcore vcore;
 	int irq;
 
 	struct v4l2_device v4l2_dev;
