@@ -7,6 +7,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_runtime.h>
 
 #include <drm/drm_print.h>
 
@@ -33,6 +34,7 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 {
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	struct dev_pm_opp *opp;
+	int active = 0;
 	int err;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
@@ -40,9 +42,25 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
 		return PTR_ERR(opp);
 	dev_pm_opp_put(opp);
 
+	/*
+	 * With GPU_PM_RT_OPP_OFF a suspended GPU has no operating point. A
+	 * target set meanwhile (e.g. by the cooling device) is only recorded,
+	 * the runtime resume sets it.
+	 */
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF)) {
+		active = pm_runtime_get_if_active(dev);
+		if (active <= 0) {
+			pfdev->pfdevfreq.current_frequency = *freq;
+			return 0;
+		}
+	}
+
 	err = dev_pm_opp_set_rate(dev, *freq);
 	if (!err)
 		pfdev->pfdevfreq.current_frequency = *freq;
+
+	if (active > 0)
+		pm_runtime_put_autosuspend(dev);
 
 	return err;
 }

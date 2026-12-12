@@ -3,6 +3,7 @@
 /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
 
 #include <linux/clk.h>
+#include <linux/of_platform.h>
 #include <linux/reset.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -96,6 +97,74 @@ static void panfrost_clk_fini(struct panfrost_device *pfdev)
 	clk_disable_unprepare(pfdev->bus_ace_clock);
 	clk_disable_unprepare(pfdev->bus_clock);
 	clk_disable_unprepare(pfdev->clock);
+}
+
+/*
+ * GPU_PM_RT_CLK_UNPREPARE: the core clock comes from a clock controller with
+ * runtime PM in a power domain of its own. The clock framework resumes such a
+ * controller from clk_prepare() with its prepare lock held, which takes the
+ * lock of the controller's power domain under the prepare lock, while
+ * powering on that domain (as the parent of a GPU core domain) prepares the
+ * domain clocks under the domain lock. With the controller as a runtime PM
+ * supplier of the GPU it is resumed before and released after the GPU's own
+ * runtime PM callbacks, outside the prepare lock, and the clock framework
+ * finds it active whenever the GPU prepares or unprepares its clocks.
+ */
+static int panfrost_clk_link_init(struct panfrost_device *pfdev)
+{
+	struct device *dev = pfdev->base.dev;
+	struct platform_device *provider;
+	struct of_phandle_args args;
+	int err;
+
+	if (!(pfdev->comp->pm_features & BIT(GPU_PM_RT_CLK_UNPREPARE)))
+		return 0;
+
+	err = of_parse_phandle_with_args(dev->of_node, "clocks", "#clock-cells",
+					 0, &args);
+	if (err)
+		return err;
+
+	provider = of_find_device_by_node(args.np);
+	of_node_put(args.np);
+	if (!provider)
+		return -EPROBE_DEFER;
+
+	pfdev->clk_provider_link = device_link_add(dev, &provider->dev,
+						   DL_FLAG_STATELESS |
+						   DL_FLAG_PM_RUNTIME |
+						   DL_FLAG_RPM_ACTIVE);
+	put_device(&provider->dev);
+	if (!pfdev->clk_provider_link) {
+		dev_err(dev, "adding the clock provider link failed\n");
+		return -ENODEV;
+	}
+
+	return 0;
+}
+
+static void panfrost_clk_link_fini(struct panfrost_device *pfdev)
+{
+	if (pfdev->clk_provider_link) {
+		device_link_del(pfdev->clk_provider_link);
+		pfdev->clk_provider_link = NULL;
+	}
+}
+
+static int panfrost_rt_clk_enable(struct panfrost_device *pfdev, struct clk *clk)
+{
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_CLK_UNPREPARE))
+		return clk_prepare_enable(clk);
+
+	return clk_enable(clk);
+}
+
+static void panfrost_rt_clk_disable(struct panfrost_device *pfdev, struct clk *clk)
+{
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_CLK_UNPREPARE))
+		clk_disable_unprepare(clk);
+	else
+		clk_disable(clk);
 }
 
 static int panfrost_regulator_init(struct panfrost_device *pfdev)
@@ -232,10 +301,16 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 		goto out_pm_domain;
 	}
 
+	err = panfrost_clk_link_init(pfdev);
+	if (err) {
+		dev_err_probe(pfdev->base.dev, err, "clk provider link failed\n");
+		goto out_reset;
+	}
+
 	err = panfrost_clk_init(pfdev);
 	if (err) {
 		dev_err(pfdev->base.dev, "clk init failed %d\n", err);
-		goto out_reset;
+		goto out_clk_link;
 	}
 
 	err = panfrost_devfreq_init(pfdev);
@@ -294,6 +369,8 @@ out_devfreq:
 	panfrost_devfreq_fini(pfdev);
 out_clk:
 	panfrost_clk_fini(pfdev);
+out_clk_link:
+	panfrost_clk_link_fini(pfdev);
 out_reset:
 	panfrost_reset_fini(pfdev);
 out_pm_domain:
@@ -311,6 +388,7 @@ void panfrost_device_fini(struct panfrost_device *pfdev)
 	panfrost_devfreq_fini(pfdev);
 	panfrost_regulator_fini(pfdev);
 	panfrost_clk_fini(pfdev);
+	panfrost_clk_link_fini(pfdev);
 	panfrost_reset_fini(pfdev);
 	panfrost_pm_domain_fini(pfdev);
 }
@@ -448,15 +526,15 @@ static int panfrost_device_runtime_resume(struct device *dev)
 		if (ret)
 			return ret;
 
-		ret = clk_enable(pfdev->clock);
+		ret = panfrost_rt_clk_enable(pfdev, pfdev->clock);
 		if (ret)
 			goto err_clk;
 
-		ret = clk_enable(pfdev->bus_clock);
+		ret = panfrost_rt_clk_enable(pfdev, pfdev->bus_clock);
 		if (ret)
 			goto err_bus_clk;
 
-		ret = clk_enable(pfdev->bus_ace_clock);
+		ret = panfrost_rt_clk_enable(pfdev, pfdev->bus_ace_clock);
 		if (ret)
 			goto err_bus_ace_clk;
 	}
@@ -468,10 +546,10 @@ static int panfrost_device_runtime_resume(struct device *dev)
 
 err_bus_ace_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
-		clk_disable(pfdev->bus_clock);
+		panfrost_rt_clk_disable(pfdev, pfdev->bus_clock);
 err_bus_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
-		clk_disable(pfdev->clock);
+		panfrost_rt_clk_disable(pfdev, pfdev->clock);
 err_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
 		reset_control_assert(pfdev->rstc);
@@ -494,9 +572,9 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_gpu_power_off(pfdev);
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
-		clk_disable(pfdev->bus_ace_clock);
-		clk_disable(pfdev->bus_clock);
-		clk_disable(pfdev->clock);
+		panfrost_rt_clk_disable(pfdev, pfdev->bus_ace_clock);
+		panfrost_rt_clk_disable(pfdev, pfdev->bus_clock);
+		panfrost_rt_clk_disable(pfdev, pfdev->clock);
 		reset_control_assert(pfdev->rstc);
 	}
 
