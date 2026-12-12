@@ -10,7 +10,9 @@
  * LVTS hardware protection, which stays off here). The VPU zone has no cooling device, only hot and
  * critical.
  *
- * Polling only, no trip interrupt: 1 s, 250 ms when passive.
+ * The LVTS raises an interrupt when a sensor leaves the window between the trips around its
+ * temperature (high/low offset interrupts); a sensor the shared thresholds of its controller do not
+ * cover is polled by the driver. No regular polling, 250 ms while a passive trip is active.
  *
  * #cooling-cells on all CPUs: the CPU maps bind once a cpufreq driver registers the cluster
  * policies (cpu0 = LITTLE cpu0-5, cpu6 = big cpu6-7); without cpufreq they stay unbound and only
@@ -63,7 +65,7 @@
 / {
 	thermal-zones {
 		cpu-big0-thermal {
-			polling-delay = <1000>;
+			polling-delay = <0>;
 			polling-delay-passive = <250>;
 			thermal-sensors = <&lvts MT6785_BIG_CPU0>;
 
@@ -117,7 +119,7 @@
 		};
 
 		cpu-big1-thermal {
-			polling-delay = <1000>;
+			polling-delay = <0>;
 			polling-delay-passive = <250>;
 			thermal-sensors = <&lvts MT6785_BIG_CPU1>;
 
@@ -171,7 +173,7 @@
 		};
 
 		cpu-lit0-thermal {
-			polling-delay = <1000>;
+			polling-delay = <0>;
 			polling-delay-passive = <250>;
 			thermal-sensors = <&lvts MT6785_LITTLE_CPU0>;
 
@@ -225,7 +227,7 @@
 		};
 
 		cpu-lit1-thermal {
-			polling-delay = <1000>;
+			polling-delay = <0>;
 			polling-delay-passive = <250>;
 			thermal-sensors = <&lvts MT6785_LITTLE_CPU1>;
 
@@ -279,7 +281,7 @@
 		};
 
 		cpu-lit2-thermal {
-			polling-delay = <1000>;
+			polling-delay = <0>;
 			polling-delay-passive = <250>;
 			thermal-sensors = <&lvts MT6785_LITTLE_CPU2>;
 
@@ -333,7 +335,7 @@
 		};
 
 		gpu0-thermal {
-			polling-delay = <1000>;
+			polling-delay = <0>;
 			polling-delay-passive = <250>;
 			thermal-sensors = <&lvts MT6785_GPU0>;
 
@@ -387,7 +389,7 @@
 		};
 
 		gpu1-thermal {
-			polling-delay = <1000>;
+			polling-delay = <0>;
 			polling-delay-passive = <250>;
 			thermal-sensors = <&lvts MT6785_GPU1>;
 
@@ -441,7 +443,7 @@
 		};
 
 		vpu-thermal {
-			polling-delay = <1000>;
+			polling-delay = <0>;
 			polling-delay-passive = <250>;
 			thermal-sensors = <&lvts MT6785_VPU>;
 
