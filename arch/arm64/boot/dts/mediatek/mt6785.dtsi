@@ -5,6 +5,7 @@
 
 #include <dt-bindings/clock/mediatek,mt6785-clk.h>
 #include <dt-bindings/gce/mediatek,mt6785-gce.h>
+#include <dt-bindings/interconnect/mediatek,mt6785.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/memory/mediatek,mt6785-memory-port.h>
@@ -574,6 +575,29 @@
 		};
 	};
 
+	/*
+	 * Lowest DVFSRC Vcore for a block clock rate, by the vendor multimedia steps: 312, 315 and
+	 * 364 MHz at 650 mV, 416 and 450 MHz at 725 mV, 560, 624 and 630 MHz at 825 mV.
+	 */
+	dvfsrc_vcore_opp: opp-table-vcore {
+		compatible = "operating-points-v2";
+
+		opp-364000000 {
+			opp-hz = /bits/ 64 <364000000>;
+			opp-microvolt = <650000>;
+		};
+
+		opp-450000000 {
+			opp-hz = /bits/ 64 <450000000>;
+			opp-microvolt = <725000>;
+		};
+
+		opp-630000000 {
+			opp-hz = /bits/ 64 <630000000>;
+			opp-microvolt = <825000>;
+		};
+	};
+
 	gpu_opp_table: opp-table-0 {
 		compatible = "operating-points-v2";
 		opp-shared;
@@ -1081,6 +1105,36 @@
 			clocks = <&clk26m>;
 			clock-names = "kpd";
 			status = "disabled";
+		};
+
+		dvfsrc: system-controller@10012000 {
+			compatible = "mediatek,mt6785-dvfsrc";
+			reg = <0 0x10012000 0 0x1000>;
+			clocks = <&infracfg CLK_INFRA_DVFSRC>;
+			status = "disabled";
+
+			dvfsrc_regulators: regulators {
+				compatible = "mediatek,mt6785-dvfsrc-regulator";
+
+				dvfsrc_vcore: dvfsrc-vcore {
+					regulator-name = "dvfsrc-vcore";
+					regulator-min-microvolt = <650000>;
+					regulator-max-microvolt = <825000>;
+					regulator-always-on;
+				};
+
+				dvfsrc_vscp: dvfsrc-vscp {
+					regulator-name = "dvfsrc-vscp";
+					regulator-min-microvolt = <650000>;
+					regulator-max-microvolt = <825000>;
+					regulator-always-on;
+				};
+			};
+
+			emi_icc: interconnect {
+				compatible = "mediatek,mt6785-emi";
+				#interconnect-cells = <1>;
+			};
 		};
 
 		systimer: timer@10017000 {
