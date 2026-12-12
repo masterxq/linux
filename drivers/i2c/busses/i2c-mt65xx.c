@@ -21,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
@@ -92,6 +93,9 @@
 #define I2C_CONTROL_WRAPPER             (0x1 << 0)
 
 #define I2C_DRV_NAME		"i2c-mt65xx"
+
+/* clocks stay prepared for this long after the last transfer */
+#define MTK_I2C_AUTOSUSPEND_MS	100
 
 /**
  * enum i2c_mt65xx_clks - Clocks enumeration for MT65XX I2C
@@ -1312,10 +1316,14 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 	bool write_then_read_en = false;
 	struct mtk_i2c *i2c = i2c_get_adapdata(adap);
 
+	ret = pm_runtime_resume_and_get(i2c->dev);
+	if (ret)
+		return ret;
+
 	if (i2c->adap.bus_regulator) {
 		ret = regulator_enable(i2c->adap.bus_regulator);
 		if (ret)
-			return ret;
+			goto err_pm_put;
 	}
 
 	ret = clk_bulk_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
@@ -1378,6 +1386,8 @@ err_exit:
 err_regulator:
 	if (i2c->adap.bus_regulator)
 		regulator_disable(i2c->adap.bus_regulator);
+err_pm_put:
+	pm_runtime_put_autosuspend(i2c->dev);
 
 	return ret;
 }
@@ -1575,25 +1585,42 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	mtk_i2c_init_hw(i2c);
 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
 
+	/*
+	 * The clocks stay prepared only while the bus is in use: an unused
+	 * prepared clock keeps its PLL (e.g. UNIVPLL) running. Runtime PM
+	 * starts as active, matching the prepared clocks.
+	 */
+	pm_runtime_set_autosuspend_delay(&pdev->dev, MTK_I2C_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(&pdev->dev);
+	pm_runtime_get_noresume(&pdev->dev);
+	pm_runtime_set_active(&pdev->dev);
+	pm_runtime_enable(&pdev->dev);
+
 	ret = devm_request_irq(&pdev->dev, irq, mtk_i2c_irq,
 			       IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE,
 			       dev_name(&pdev->dev), i2c);
 	if (ret < 0) {
 		dev_err(&pdev->dev,
 			"Request I2C IRQ %d fail\n", irq);
-		goto err_bulk_unprepare;
+		goto err_pm_disable;
 	}
 
 	i2c_set_adapdata(&i2c->adap, i2c);
 	ret = i2c_add_adapter(&i2c->adap);
 	if (ret)
-		goto err_bulk_unprepare;
+		goto err_pm_disable;
 
 	platform_set_drvdata(pdev, i2c);
 
+	pm_runtime_put_autosuspend(&pdev->dev);
+
 	return 0;
 
-err_bulk_unprepare:
+err_pm_disable:
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_set_suspended(&pdev->dev);
+	pm_runtime_put_noidle(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
 
 	return ret;
@@ -1605,15 +1632,40 @@ static void mtk_i2c_remove(struct platform_device *pdev)
 
 	i2c_del_adapter(&i2c->adap);
 
-	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	pm_runtime_disable(&pdev->dev);
+	if (!pm_runtime_status_suspended(&pdev->dev))
+		clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	pm_runtime_set_suspended(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 }
 
+static int mtk_i2c_runtime_suspend(struct device *dev)
+{
+	struct mtk_i2c *i2c = dev_get_drvdata(dev);
+
+	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+
+	return 0;
+}
+
+static int mtk_i2c_runtime_resume(struct device *dev)
+{
+	struct mtk_i2c *i2c = dev_get_drvdata(dev);
+
+	return clk_bulk_prepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+}
+
+/*
+ * Runtime PM is disabled from the late suspend phase on, so the runtime PM
+ * status tells whether the clocks are prepared.
+ */
 static int mtk_i2c_suspend_noirq(struct device *dev)
 {
 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
 
 	i2c_mark_adapter_suspended(&i2c->adap);
-	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	if (!pm_runtime_status_suspended(dev))
+		clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
 
 	return 0;
 }
@@ -1632,6 +1684,8 @@ static int mtk_i2c_resume_noirq(struct device *dev)
 	mtk_i2c_init_hw(i2c);
 
 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	if (pm_runtime_status_suspended(dev))
+		clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
 
 	i2c_mark_adapter_resumed(&i2c->adap);
 
@@ -1641,6 +1695,7 @@ static int mtk_i2c_resume_noirq(struct device *dev)
 static const struct dev_pm_ops mtk_i2c_pm = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(mtk_i2c_suspend_noirq,
 				  mtk_i2c_resume_noirq)
+	RUNTIME_PM_OPS(mtk_i2c_runtime_suspend, mtk_i2c_runtime_resume, NULL)
 };
 
 static struct platform_driver mtk_i2c_driver = {
@@ -1648,7 +1703,7 @@ static struct platform_driver mtk_i2c_driver = {
 	.remove = mtk_i2c_remove,
 	.driver = {
 		.name = I2C_DRV_NAME,
-		.pm = pm_sleep_ptr(&mtk_i2c_pm),
+		.pm = pm_ptr(&mtk_i2c_pm),
 		.of_match_table = mtk_i2c_of_match,
 	},
 };
