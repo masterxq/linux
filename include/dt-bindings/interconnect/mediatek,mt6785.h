@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+
+#ifndef __DT_BINDINGS_INTERCONNECT_MEDIATEK_MT6785_H
+#define __DT_BINDINGS_INTERCONNECT_MEDIATEK_MT6785_H
+
+#define SLAVE_DDR_EMI		0
+#define MASTER_MCUSYS		1
+#define MASTER_GPUSYS		2
+#define MASTER_MMSYS		3
+#define MASTER_MM_DISP		4
+#define MASTER_MM_VDEC		5
+#define MASTER_MM_VENC		6
+#define MASTER_MM_CAM		7
+#define MASTER_MM_IMG		8
+#define MASTER_MM_MDP		9
+#define SLAVE_HRT_DDR_EMI	10
+#define MASTER_HRT_MMSYS	11
+#define MASTER_HRT_MM_DISP	12
+#define MASTER_HRT_MM_CAM	13
+
+#endif
