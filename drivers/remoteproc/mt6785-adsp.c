@@ -20,6 +20,7 @@
 #include <linux/regmap.h>
 #include <linux/remoteproc.h>
 #include <linux/remoteproc/mt6785-adsp.h>
+#include <linux/soc/mediatek/dvfsrc.h>
 #include <linux/unaligned.h>
 
 #include "mt6785-adsp-regs.h"
@@ -101,6 +102,7 @@ struct mt6785_adsp {
 	struct clk *mux_clk;
 	struct clk *run_clk;
 	struct clk *idle_clk;
+	struct mtk_dvfsrc_vcore vcore;
 	struct regmap *infra;
 	const struct reserved_mem *shared;
 	void *itcm_image;
@@ -226,6 +228,7 @@ static void mt6785_adsp_halt(struct mt6785_adsp *dsp)
 static void mt6785_adsp_disable_clocks(struct mt6785_adsp *dsp)
 {
 	clk_set_parent(dsp->mux_clk, dsp->idle_clk);
+	mtk_dvfsrc_vcore_vote(dsp->rproc->dev.parent, &dsp->vcore, 0);
 	clk_bulk_disable_unprepare(ARRAY_SIZE(dsp->infra_clks), dsp->infra_clks);
 	regmap_clear_bits(dsp->infra, MT6785_ADSP_INFRA_WAY, MT6785_ADSP_INFRA_WAY_EN);
 }
@@ -375,6 +378,9 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 	if (ret)
 		goto disable_way;
 
+	mtk_dvfsrc_vcore_vote(rproc->dev.parent, &dsp->vcore,
+			      clk_get_rate(native_voip && voice_low_clock ?
+					   dsp->idle_clk : dsp->run_clk));
 	ret = clk_set_parent(dsp->mux_clk, native_voip && voice_low_clock ?
 			     dsp->idle_clk : dsp->run_clk);
 	if (ret)
@@ -834,6 +840,10 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 	dsp->idle_clk = devm_clk_get(dev, "idle");
 	if (IS_ERR(dsp->idle_clk))
 		return dev_err_probe(dev, PTR_ERR(dsp->idle_clk), "Missing idle clock\n");
+
+	ret = devm_mtk_dvfsrc_vcore_init(dev, &dsp->vcore);
+	if (ret)
+		return ret;
 
 	init_completion(&dsp->boot_done);
 	init_completion(&dsp->suspend_done);
