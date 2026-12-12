@@ -60,6 +60,8 @@ void ssusb_gadget_exit(struct ssusb_mtk *ssusb);
 int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg);
 int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg);
 bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb);
+void ssusb_gadget_detach(struct ssusb_mtk *ssusb);
+void ssusb_gadget_attach(struct ssusb_mtk *ssusb);
 
 #else
 static inline int ssusb_gadget_init(struct ssusb_mtk *ssusb)
@@ -87,8 +89,25 @@ static inline bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
 	return true;
 }
 
+static inline void ssusb_gadget_detach(struct ssusb_mtk *ssusb)
+{}
+
+static inline void ssusb_gadget_attach(struct ssusb_mtk *ssusb)
+{}
+
 #endif
 
+
+/*
+ * In dual-role mode with a role switch (and without manual switching) the
+ * switch reports whether a partner is attached.
+ */
+static inline bool ssusb_tracks_partner(struct ssusb_mtk *ssusb)
+{
+	return ssusb->dr_mode == USB_DR_MODE_OTG &&
+	       ssusb->otg_switch.role_sw_used &&
+	       !ssusb->otg_switch.manual_drd_enabled;
+}
 
 #if IS_ENABLED(CONFIG_USB_MTU3_DUAL_ROLE)
 int ssusb_otg_switch_init(struct ssusb_mtk *ssusb);

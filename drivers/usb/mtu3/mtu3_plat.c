@@ -439,7 +439,13 @@ static int mtu3_probe(struct platform_device *pdev)
 
 	device_enable_async_suspend(dev);
 	pm_runtime_put_autosuspend(dev);
-	pm_runtime_forbid(dev);
+	/*
+	 * Without a role switch nothing tells the driver that a partner
+	 * arrives, so runtime suspend stays a user choice. With one, the
+	 * controller holds itself resumed while a partner is attached.
+	 */
+	if (!ssusb_tracks_partner(ssusb))
+		pm_runtime_forbid(dev);
 
 	return 0;
 
@@ -595,6 +601,14 @@ static int __maybe_unused mtu3_resume(struct device *dev)
 	return mtu3_resume_common(dev, PMSG_SUSPEND);
 }
 
+/* system suspend and resume start from a runtime resumed controller */
+static int __maybe_unused mtu3_prepare(struct device *dev)
+{
+	pm_runtime_resume(dev);
+
+	return 0;
+}
+
 static int __maybe_unused mtu3_runtime_suspend(struct device *dev)
 {
 	if (!device_may_wakeup(dev))
@@ -612,6 +626,7 @@ static int __maybe_unused mtu3_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops mtu3_pm_ops = {
+	.prepare = pm_sleep_ptr(mtu3_prepare),
 	SET_SYSTEM_SLEEP_PM_OPS(mtu3_suspend, mtu3_resume)
 	SET_RUNTIME_PM_OPS(mtu3_runtime_suspend,
 			   mtu3_runtime_resume, NULL)
