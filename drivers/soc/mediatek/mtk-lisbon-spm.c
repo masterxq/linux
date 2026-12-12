@@ -5,7 +5,9 @@
  * The vendor TF-A loads the SPM PCM firmware from its partition but leaves it stopped until the
  * kernel starts it with the SiP call SPM_ARGS(SPMFW_IDX_KICK, firmware index, DRAM data rate).
  * The start also loads the SPM Vcore DVFS tables and runs the firmware with Vcore DVS and DRAM
- * DFS disabled, so Vcore and the DRAM rate stay as the bootloader left them.
+ * DFS disabled, so Vcore and the DRAM rate stay as the bootloader left them until the DVFSRC
+ * driver enables them. The DVFSRC driver probes before this driver's late initcall and starts the
+ * firmware itself through mtk_lisbon_spm_start(); the start happens only once.
  *
  * The TF-A reports PSCI SYSTEM_SUSPEND, but implements it as a power down of the last cluster
  * without the SPM sleep sequence. The SPM sleep (26 MHz clock and PLLs off, DRAM in self-refresh,
@@ -68,10 +70,12 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/math64.h>
+#include <linux/mutex.h>
 #include <linux/psci.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 #include <linux/seq_file.h>
+#include <linux/soc/mediatek/mtk-lisbon-spm.h>
 #include <linux/suspend.h>
 #include <linux/timerqueue.h>
 
@@ -297,6 +301,46 @@ static unsigned long mt6785_spm_args(unsigned long cmd, unsigned long a1, unsign
 	arm_smccc_smc(MTK_SIP_SPM_ARGS, cmd, a1, a2, 0, 0, 0, 0, &res);
 	return res.a0;
 }
+
+static DEFINE_MUTEX(start_lock);
+static bool start_done;
+
+/**
+ * mtk_lisbon_spm_start() - start the SPM firmware once
+ *
+ * Reads the default wake-up sources of the firmware and starts the loaded firmware unless the
+ * module parameter kick is off. Later calls only report the state.
+ *
+ * Return: true when the SPM firmware runs.
+ */
+bool mtk_lisbon_spm_start(void)
+{
+	struct arm_smccc_res res;
+	unsigned long status;
+
+	if (!of_machine_is_compatible("mediatek,mt6785"))
+		return false;
+
+	mutex_lock(&start_lock);
+	if (!start_done) {
+		arm_smccc_smc(MTK_SIP_SPM_GET_PWR_CTRL_ARGS, SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0,
+			      0, 0, 0, 0, &res);
+		fw_wake_src = res.a0;
+
+		status = mt6785_spm_fw_status();
+		if (status == SPM_FW_LOADED && kick) {
+			mt6785_spm_args(SPM_ARGS_SPMFW_IDX_KICK, spmfw_idx, dram_rate);
+			pr_info("SPM firmware started (index %u, DRAM %u): status %lu\n",
+				spmfw_idx, dram_rate, mt6785_spm_fw_status());
+		}
+		start_done = true;
+	}
+	status = mt6785_spm_fw_status();
+	mutex_unlock(&start_lock);
+
+	return status == SPM_FW_RUNNING;
+}
+EXPORT_SYMBOL_GPL(mtk_lisbon_spm_start);
 
 static u32 mt6785_spm_read(unsigned int reg)
 {
@@ -777,9 +821,6 @@ DEFINE_SHOW_ATTRIBUTE(registers);
 
 static int __init mt6785_spm_init(void)
 {
-	struct arm_smccc_res res;
-	unsigned long status;
-
 	if (!of_machine_is_compatible("mediatek,mt6785"))
 		return -ENODEV;
 
@@ -798,24 +839,13 @@ static int __init mt6785_spm_init(void)
 		return -ENODEV;
 	}
 
-	arm_smccc_smc(MTK_SIP_SPM_GET_PWR_CTRL_ARGS, SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0,
-		      0, 0, 0, 0, &res);
-	fw_wake_src = res.a0;
-
 	mt6785_spm_sspm_init();
 
-	status = mt6785_spm_fw_status();
-	if (status == SPM_FW_LOADED && kick) {
-		mt6785_spm_args(SPM_ARGS_SPMFW_IDX_KICK, spmfw_idx, dram_rate);
-		status = mt6785_spm_fw_status();
-		pr_info("SPM firmware started (index %u, DRAM %u): status %lu\n",
-			spmfw_idx, dram_rate, status);
-	}
-
-	if (status == SPM_FW_RUNNING)
+	if (mtk_lisbon_spm_start())
 		suspend_set_ops(&mt6785_spm_suspend_ops);
 	else
-		pr_warn("SPM firmware status %lu, keeping the PSCI system suspend\n", status);
+		pr_warn("SPM firmware status %lu, keeping the PSCI system suspend\n",
+			mt6785_spm_fw_status());
 
 	spm_dir = debugfs_create_dir("mt6785-spm", NULL);
 	debugfs_create_file("fw_status", 0444, spm_dir, NULL, &fw_status_fops);
