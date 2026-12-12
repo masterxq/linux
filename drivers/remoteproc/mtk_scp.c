@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -20,6 +21,7 @@
 #include <linux/remoteproc.h>
 #include <linux/remoteproc/mtk_scp.h>
 #include <linux/rpmsg/mtk_rpmsg.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 
 #include "mtk_common.h"
@@ -986,6 +988,15 @@ static const struct rproc_ops scp_ops = {
  *
  * Values and sequence follow the MediaTek vendor kernel for MT6785
  * (reset_scp(), scp_sys_full_reset(), scp_awake_lock(), scp_A_irq_handler()).
+ *
+ * Instead of the image of the bootloader, a start can load a firmware file
+ * (module parameter "mt6785_firmware"): a flat image linked for SRAM 0x800
+ * whose first two words are the initial stack pointer and the reset entry.
+ * The driver copies it to 0x800 and those two words to the boot vector at
+ * SRAM 0; the core then starts the image directly. The image speaks the same
+ * IPI protocol (READY with the SRAM size, awake requests). With the parameter
+ * empty again, the next start runs the image of the bootloader, which stays
+ * untouched in DRAM.
  */
 #define MT6785_SCP_IPI_READY		12
 #define MT6785_SCP_GPR_LOADER		6
@@ -1010,6 +1021,13 @@ static const struct rproc_ops scp_ops = {
 /* SCP address range the caches serve, as set up at power-on */
 #define MT6785_SCP_CACHE_REGION_START	0x80000
 #define MT6785_SCP_CACHE_REGION_END	0x10000000
+/* boot vector (initial stack pointer, reset entry) of a firmware file */
+#define MT6785_FW_VECTOR_WORDS		2
+
+static char mt6785_firmware[64];
+module_param_string(mt6785_firmware, mt6785_firmware, sizeof(mt6785_firmware), 0644);
+MODULE_PARM_DESC(mt6785_firmware,
+		 "MT6785: firmware file for SRAM 0x800 to start instead of the image of the bootloader");
 
 static void mt6785_scp_irq_handler(struct mtk_scp *scp)
 {
@@ -1195,9 +1213,73 @@ static void mt6785_scp_dump(struct mtk_scp *scp, int ret)
 }
 
 /*
- * Copy the loader and its parameters back to SRAM and check that the reset
- * vector reads back. After a system suspend the SRAM can stay inaccessible
- * from the AP: every address then returns the same word and writes are lost.
+ * Copy a firmware file to SRAM 0x800 and its boot vector to SRAM 0.
+ * Return: 1 if a file was loaded, 0 if none is configured, or an error.
+ */
+static int mt6785_scp_load_file(struct mtk_scp *scp)
+{
+	size_t max = scp->sram_size - MTK_SCP_RTOS_START;
+	void __iomem *sram = scp->sram_base;
+	const struct firmware *fw;
+	char name[sizeof(mt6785_firmware)];
+	const __le32 *vectors;
+	u32 stack, entry;
+	void *buf;
+	int ret;
+
+	kernel_param_lock(THIS_MODULE);
+	strscpy(name, mt6785_firmware, sizeof(name));
+	kernel_param_unlock(THIS_MODULE);
+	strim(name);
+	if (!name[0])
+		return 0;
+
+	/*
+	 * Read into an own buffer: such a request is not kept in the firmware
+	 * cache over a system suspend, and the file may change between starts.
+	 */
+	buf = kvmalloc(max, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	ret = request_firmware_into_buf(&fw, name, scp->dev, buf, max);
+	if (ret) {
+		dev_err(scp->dev, "firmware %s not loaded: %d\n", name, ret);
+		kvfree(buf);
+		return ret;
+	}
+	if (fw->size < MT6785_FW_VECTOR_WORDS * sizeof(u32)) {
+		dev_err(scp->dev, "firmware %s: too short (%zu bytes)\n", name, fw->size);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	vectors = (const __le32 *)fw->data;
+	scp_memcpy_aligned(sram + MTK_SCP_RTOS_START, fw->data, fw->size);
+	writel(le32_to_cpu(vectors[0]), sram);
+	writel(le32_to_cpu(vectors[1]), sram + sizeof(u32));
+
+	stack = readl(sram);
+	entry = readl(sram + sizeof(u32));
+	if (stack != le32_to_cpu(vectors[0]) || entry != le32_to_cpu(vectors[1]) ||
+	    readl(sram + MTK_SCP_RTOS_START) != le32_to_cpu(vectors[0])) {
+		dev_warn(scp->dev, "SCP SRAM not writable (vectors read %#x %#x)\n",
+			 stack, entry);
+		ret = -EIO;
+		goto out;
+	}
+	dev_info(scp->dev, "firmware %s loaded (%zu bytes)\n", name, fw->size);
+	ret = 1;
+out:
+	release_firmware(fw);
+	kvfree(buf);
+	return ret;
+}
+
+/*
+ * Copy the loader and its parameters back to SRAM (or a firmware file, see
+ * mt6785_firmware) and check that the reset vector reads back. After a system
+ * suspend the SRAM can stay inaccessible from the AP: every address then
+ * returns the same word and writes are lost.
  */
 static int mt6785_scp_load(struct mtk_scp *scp)
 {
@@ -1205,6 +1287,11 @@ static int mt6785_scp_load(struct mtk_scp *scp)
 	const __le32 *vectors = scp->loader;
 	void __iomem *sram = scp->sram_base;
 	u32 stack, entry;
+	int ret;
+
+	ret = mt6785_scp_load_file(scp);
+	if (ret)
+		return ret < 0 ? ret : 0;
 
 	scp_memcpy_aligned(sram, scp->loader, ri->ap_loader_size);
 	scp_memcpy_aligned(sram + MTK_SCP_REGION_INFO_OFFSET, ri, sizeof(*ri));
