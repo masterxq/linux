@@ -69,6 +69,7 @@ config MT6785_ADSP
 	tristate "MediaTek MT6785 HiFi3 audio DSP"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	depends on OF && COMMON_CLK
+	depends on MTK_DVFSRC || !MTK_DVFSRC
 	select MFD_SYSCON
 	help
 	  Support the HiFi3 audio DSP on the MediaTek MT6785. The bootloader
