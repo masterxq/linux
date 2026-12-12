@@ -28,7 +28,9 @@
  *    afterwards),
  *  - after each hub setup it hands the factory calibration of the light/proximity sensor
  *    to the hub (config data, see ps_cali/als_cali) and switches the proximity driver of
- *    the hub to the mode the Android HAL uses while an app listens (config data 6),
+ *    the hub to the mode the Android HAL uses while an app listens (config data 6); it also
+ *    hands over the calibration of the motion sensors (accelerometer offset, gyroscope bias,
+ *    magnetometer offset, see LSH_ACC_CALI_FW),
  *  - then it has the hub calibrate the crosstalk offset of the proximity sensor, unless the
  *    sensor is covered at that moment (ps_xtalk),
  *  - after the first hub setup it adds the auxiliary device "lisbon_scp_hub.iio" for the
@@ -75,6 +77,7 @@
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kstrtox.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -384,6 +387,23 @@ MODULE_PARM_DESC(dramlog, "hand the DRAM log buffer to the SCP logger");
 #define LSH_PS_CALI_FW		"lisbon/sensor/ps_cali.json"
 #define LSH_ALS_CALI_FW		"lisbon/sensor/als_cali.json"
 
+/*
+ * Calibration of the motion sensors from the same partition, read the same way and sent after
+ * every setup of the hub as config data in the units of the samples:
+ * acc_cali.json (factory offset, m/s^2 * 1000, the hub adds it) and acc_bias.json (m/s^2):
+ * accelerometer words bias x, y, z * 1000, then offset x, y, z;
+ * gyro_bias.json (rad/s): gyroscope bias, the start value of the hub's own bias tracking;
+ * mag_bias.json (uT): hard iron offset of the magnetometer.
+ */
+#define LSH_ACC_CALI_FW		"lisbon/sensor/acc_cali.json"
+#define LSH_ACC_BIAS_FW		"lisbon/sensor/acc_bias.json"
+#define LSH_GYRO_BIAS_FW	"lisbon/sensor/gyro_bias.json"
+#define LSH_MAG_BIAS_FW		"lisbon/sensor/mag_bias.json"
+#define LSH_MICRO		1000000
+#define LSH_ACCEL_PER_MS2	1000		/* accelerometer unit: m/s^2 * 1000 */
+#define LSH_GYRO_PER_RADS	7505747		/* gyroscope unit: deg/s * 131000 */
+#define LSH_MAG_PER_UT		100		/* magnetometer unit: uT * 100 */
+
 static int ps_cali[4];
 module_param_array(ps_cali, int, NULL, 0644);
 MODULE_PARM_DESC(ps_cali, "proximity factory calibration high,low,cover,uncover (0,0,0,0: from "
@@ -555,6 +575,11 @@ struct lsh {
 	/* factory calibration from the firmware files, 0 if there is none */
 	int fw_ps_cali[4];
 	int fw_als_cali;
+	/* motion sensors: accel bias and offset, gyro bias, mag offset; valid flags */
+	s32 fw_accel[6];
+	s32 fw_gyro[3];
+	s32 fw_mag[3];
+	bool fw_accel_ok, fw_gyro_ok, fw_mag_ok;
 
 	/* system suspend */
 	struct work_struct resume_work;
@@ -1492,10 +1517,11 @@ static int lsh_als_cali(struct lsh *h)
 }
 
 /*
- * Numbers of the array in a vendor calibration file ({"name": [n, ...]}).
+ * Numbers of the array in a vendor calibration file ({"name": [n, ...]}), integers or decimal
+ * fractions, in millionths.
  * Return: count of numbers read, or a negative error
  */
-static int lsh_cali_parse(const u8 *p, size_t size, int *out, int n)
+static int lsh_cali_parse(const u8 *p, size_t size, s64 *out, int n)
 {
 	const u8 *end = p + size;
 	int i = 0;
@@ -1505,7 +1531,7 @@ static int lsh_cali_parse(const u8 *p, size_t size, int *out, int n)
 		return -EINVAL;
 	for (p++; p < end && *p != ']'; ) {
 		bool neg = *p == '-';
-		long v = 0;
+		s64 v = 0, frac = LSH_MICRO;
 
 		if (!neg && !isdigit(*p)) {
 			p++;
@@ -1520,30 +1546,68 @@ static int lsh_cali_parse(const u8 *p, size_t size, int *out, int n)
 			if (v > INT_MAX)
 				return -ERANGE;
 		}
+		v *= LSH_MICRO;
+		if (p < end && *p == '.')
+			for (p++; p < end && isdigit(*p); p++) {
+				frac /= 10;
+				v += (*p - '0') * frac;
+			}
 		out[i++] = neg ? -v : v;
 	}
 
 	return p < end ? i : -EINVAL;
 }
 
-static void lsh_cali_load(struct lsh *h, const char *name, int *out, int n)
+/*
+ * Read a calibration file into n values, each the number times mult.
+ * Return: true if the file had n numbers
+ */
+static bool lsh_cali_load(struct lsh *h, const char *name, s32 *out, int n, s32 mult)
 {
 	const struct firmware *fw;
-	int vals[4];
-	int ret;
+	s64 vals[4];
+	int i, ret;
 
 	ret = firmware_request_nowarn(&fw, name, h->dev);
 	if (ret) {
 		dev_info(h->dev, "no %s (%d), hub default\n", name, ret);
-		return;
+		return false;
 	}
 	ret = lsh_cali_parse(fw->data, fw->size, vals, ARRAY_SIZE(vals));
 	release_firmware(fw);
 	if (ret != n) {
 		dev_warn(h->dev, "%s: %d values instead of %d, not used\n", name, ret, n);
-		return;
+		return false;
 	}
-	memcpy(out, vals, n * sizeof(*out));
+	for (i = 0; i < n; i++)
+		out[i] = div_s64(vals[i] * mult, LSH_MICRO);
+	return true;
+}
+
+static void lsh_send_cfg(struct lsh *h, enum lisbon_scp_sensor id, const s32 *data,
+			 unsigned int n, const char *what)
+{
+	struct lsh_sensor *s = &h->sensors[id];
+	int ret;
+
+	if (s->err)
+		return;
+	mutex_lock(&s->lock);
+	ret = lsh_sensor_cmd(h, s, LSH_CONFIG_CFG_DATA, data, n);
+	mutex_unlock(&s->lock);
+	if (ret < 0)
+		dev_warn(h->scp->dev, "sending the %s calibration failed: %d\n", what, ret);
+}
+
+/* calibration of the motion sensors, after every setup of the hub */
+static void lsh_send_motion_cali(struct lsh *h)
+{
+	if (h->fw_accel_ok)
+		lsh_send_cfg(h, LISBON_SCP_ACCEL, h->fw_accel, ARRAY_SIZE(h->fw_accel), "accel");
+	if (h->fw_gyro_ok)
+		lsh_send_cfg(h, LISBON_SCP_GYRO, h->fw_gyro, ARRAY_SIZE(h->fw_gyro), "gyro");
+	if (h->fw_mag_ok)
+		lsh_send_cfg(h, LISBON_SCP_MAG, h->fw_mag, ARRAY_SIZE(h->fw_mag), "mag");
 }
 
 /* factory calibration of light and proximity, after every setup of the hub (vendor: SCP ready) */
@@ -1683,6 +1747,7 @@ static void lsh_setup_work(struct work_struct *work)
 	spin_unlock_irqrestore(&h->data_lock, flags);
 
 	lsh_send_cali(h);
+	lsh_send_motion_cali(h);
 
 	WRITE_ONCE(h->gen, h->gen + 1);
 	WRITE_ONCE(h->hub_ready, true);
@@ -2548,6 +2613,10 @@ static int lsh_hub_show(struct seq_file *m, void *v)
 		   cali[0], cali[1], cali[2], cali[3], lsh_als_cali(h),
 		   h->fw_ps_cali[0], h->fw_ps_cali[1], h->fw_ps_cali[2], h->fw_ps_cali[3],
 		   h->fw_als_cali, READ_ONCE(prox_mode), h->cali_err);
+	seq_printf(m, "motion calibration (file, 0 = none): accel=%d %d,%d,%d %d,%d,%d gyro=%d %d,%d,%d mag=%d %d,%d,%d\n",
+		   h->fw_accel_ok, h->fw_accel[0], h->fw_accel[1], h->fw_accel[2], h->fw_accel[3],
+		   h->fw_accel[4], h->fw_accel[5], h->fw_gyro_ok, h->fw_gyro[0], h->fw_gyro[1],
+		   h->fw_gyro[2], h->fw_mag_ok, h->fw_mag[0], h->fw_mag[1], h->fw_mag[2]);
 	seq_printf(m, "start: autostart=%d booted=%d result=%d iio=%s\n", autostart, h->booted,
 		   h->boot_err, h->iio ? dev_name(&h->iio->dev) : "-");
 	seq_printf(m, "crosstalk: ps_xtalk=%d result=%d raw_before=%d\n", READ_ONCE(ps_xtalk),
@@ -2853,8 +2922,14 @@ static int lsh_probe(struct platform_device *pdev)
 			s->rate = rates[i];
 	}
 
-	lsh_cali_load(h, LSH_PS_CALI_FW, h->fw_ps_cali, ARRAY_SIZE(h->fw_ps_cali));
-	lsh_cali_load(h, LSH_ALS_CALI_FW, &h->fw_als_cali, 1);
+	lsh_cali_load(h, LSH_PS_CALI_FW, h->fw_ps_cali, ARRAY_SIZE(h->fw_ps_cali), 1);
+	lsh_cali_load(h, LSH_ALS_CALI_FW, &h->fw_als_cali, 1, 1);
+	/* accel: the bias file alone is all zeros on lisbon, the offset is what counts */
+	h->fw_accel_ok = lsh_cali_load(h, LSH_ACC_CALI_FW, &h->fw_accel[3], 3, 1);
+	if (h->fw_accel_ok)
+		lsh_cali_load(h, LSH_ACC_BIAS_FW, h->fw_accel, 3, LSH_ACCEL_PER_MS2);
+	h->fw_gyro_ok = lsh_cali_load(h, LSH_GYRO_BIAS_FW, h->fw_gyro, 3, LSH_GYRO_PER_RADS);
+	h->fw_mag_ok = lsh_cali_load(h, LSH_MAG_BIAS_FW, h->fw_mag, 3, LSH_MAG_PER_UT);
 
 	if (h->rproc->state == RPROC_ATTACHED)
 		dev_warn(scp->dev, "SCP already running: logger info and init done are missed\n");
