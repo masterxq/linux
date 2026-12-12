@@ -361,6 +361,9 @@ void mtu3_start(struct mtu3 *mtu)
 	mtu3_csr_init(mtu);
 	mtu3_set_speed(mtu, mtu->speed);
 
+	/* drop the interrupt status latched while the controller was stopped */
+	mtu3_intr_status_clear(mtu);
+
 	/* Initialize the default interrupts */
 	mtu3_intr_enable(mtu);
 	mtu->is_active = 1;
@@ -720,13 +723,17 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 	mtu->g.speed = udev_speed;
 	mtu->g.ep0->maxpacket = maxpkt;
 	mtu->ep0_state = MU3D_EP0_STATE_SETUP;
-	mtu->connected = !!(udev_speed != USB_SPEED_UNKNOWN);
 
+	/* the runtime PM reference follows the connection, not the events */
 	if (udev_speed == USB_SPEED_UNKNOWN) {
 		mtu3_gadget_disconnect(mtu);
-		pm_runtime_put(mtu->dev);
+		if (mtu->connected)
+			pm_runtime_put(mtu->dev);
+		mtu->connected = 0;
 	} else {
-		pm_runtime_get(mtu->dev);
+		if (!mtu->connected)
+			pm_runtime_get(mtu->dev);
+		mtu->connected = 1;
 		mtu3_ep0_setup(mtu);
 	}
 
@@ -1038,10 +1045,43 @@ bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
 	return false;
 }
 
+/*
+ * Leave the bus even while a host is attached, the same way as a soft
+ * disconnect followed by a UDC stop does, and stop the device controller.
+ * The gadget driver stays bound and the soft connect request is kept;
+ * mtu3_start() connects again and the host enumerates the gadget anew. As in
+ * mtu3_irq(), bottom halves stay off while the gadget driver's disconnect and
+ * request completions run with the lock held. Returns whether it stopped the
+ * controller.
+ */
+static bool mtu3_dev_leave_bus(struct mtu3 *mtu)
+{
+	unsigned long flags;
+	bool stopped = false;
+
+	local_bh_disable();
+	spin_lock_irqsave(&mtu->lock, flags);
+	if (mtu->is_active) {
+		mtu3_intr_disable(mtu);
+		mtu3_gadget_suspend_bus(mtu);
+		if (mtu->connected) {
+			mtu->connected = 0;
+			pm_runtime_put(mtu->dev);
+		}
+		mtu3_stop(mtu);
+		stopped = true;
+	}
+	spin_unlock_irqrestore(&mtu->lock, flags);
+	local_bh_enable();
+
+	synchronize_irq(mtu->irq);
+
+	return stopped;
+}
+
 int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
 	struct mtu3 *mtu = ssusb->u3d;
-	unsigned long flags;
 
 	if (!mtu->gadget_driver)
 		return 0;
@@ -1055,33 +1095,35 @@ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 		return 0;
 	}
 
-	/*
-	 * System suspend: leave the bus even while a host is attached, the
-	 * same way as a soft disconnect followed by a UDC stop does (dwc3
-	 * also disconnects in system suspend). The gadget driver stays bound
-	 * and the soft connect request is kept; resume starts the controller
-	 * again and the host enumerates the gadget anew. As in mtu3_irq(),
-	 * bottom halves stay off while the gadget driver's disconnect and
-	 * request completions run with the lock held.
-	 */
-	local_bh_disable();
-	spin_lock_irqsave(&mtu->lock, flags);
-	if (mtu->is_active) {
-		mtu3_intr_disable(mtu);
-		mtu3_gadget_suspend_bus(mtu);
-		if (mtu->connected) {
-			mtu->connected = 0;
-			pm_runtime_put(mtu->dev);
-		}
-		mtu3_stop(mtu);
+	/* system suspend: dwc3 also disconnects from the host */
+	if (mtu3_dev_leave_bus(mtu))
 		mtu->suspend_stopped = 1;
-	}
-	spin_unlock_irqrestore(&mtu->lock, flags);
-	local_bh_enable();
-
-	synchronize_irq(mtu->irq);
 
 	return 0;
+}
+
+/*
+ * A role switch reports that the partner of the device role is gone: the
+ * host may not see a disconnect on the bus because the PHY reports VBUS as
+ * always valid, so leave the bus and stop the controller. The controller then
+ * runtime suspends with D+ released and restarts from mtu3_start() for the
+ * next partner, as after a system suspend.
+ */
+void ssusb_gadget_detach(struct ssusb_mtk *ssusb)
+{
+	mtu3_dev_leave_bus(ssusb->u3d);
+}
+
+/* a role switch reports a partner for the device role: start the controller */
+void ssusb_gadget_attach(struct ssusb_mtk *ssusb)
+{
+	struct mtu3 *mtu = ssusb->u3d;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	if (!mtu->is_active)
+		mtu3_start(mtu);
+	spin_unlock_irqrestore(&mtu->lock, flags);
 }
 
 int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)

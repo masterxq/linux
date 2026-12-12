@@ -199,6 +199,17 @@ struct mtu3_gpd_ring {
 	struct qmu_gpd *dequeue;
 };
 
+/*
+ * Partner of the dual-role port as reported by the role switch. Until the
+ * first report (e.g. the port driver is not bound yet) it is unknown and the
+ * device role stays usable as without a role switch.
+ */
+enum ssusb_partner {
+	SSUSB_PARTNER_UNKNOWN = 0,
+	SSUSB_PARTNER_NONE,
+	SSUSB_PARTNER_ATTACHED,
+};
+
 /**
 * struct otg_switch_mtk - OTG/dual-role switch management
 * @vbus: vbus 5V used by host mode
@@ -223,6 +234,9 @@ struct otg_switch_mtk {
 	enum usb_role default_role;
 	struct usb_role_switch *role_sw;
 	bool role_sw_used;
+	enum ssusb_partner partner;	/* as last reported by the role switch */
+	bool partner_held;	/* runtime PM reference for that partner */
+	struct device *host_held; /* xHCI held resumed in the host role */
 	bool is_u3_drd;
 	bool manual_drd_enabled;
 };
