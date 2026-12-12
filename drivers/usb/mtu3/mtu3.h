@@ -223,9 +223,6 @@ struct otg_switch_mtk {
 	enum usb_role default_role;
 	struct usb_role_switch *role_sw;
 	bool role_sw_used;
-	bool partner;		/* the role switch reports an attached partner */
-	bool partner_held;	/* runtime PM reference for that partner */
-	struct device *host_held; /* xHCI held resumed in the host role */
 	bool is_u3_drd;
 	bool manual_drd_enabled;
 };
