@@ -436,6 +436,13 @@ static int panfrost_device_runtime_resume(struct device *dev)
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	int ret;
 
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF) &&
+	    pfdev->pfdevfreq.current_frequency) {
+		ret = dev_pm_opp_set_rate(dev, pfdev->pfdevfreq.current_frequency);
+		if (ret)
+			return ret;
+	}
+
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		ret = reset_control_deassert(pfdev->rstc);
 		if (ret)
@@ -468,6 +475,8 @@ err_bus_clk:
 err_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
 		reset_control_assert(pfdev->rstc);
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF))
+		dev_pm_opp_set_opp(dev, NULL);
 	return ret;
 }
 
@@ -490,6 +499,9 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 		clk_disable(pfdev->clock);
 		reset_control_assert(pfdev->rstc);
 	}
+
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_OPP_OFF))
+		dev_pm_opp_set_opp(dev, NULL);
 
 	return 0;
 }
