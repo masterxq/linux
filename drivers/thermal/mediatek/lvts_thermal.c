@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/thermal.h>
+#include <linux/workqueue.h>
 #include <dt-bindings/thermal/mediatek,lvts-thermal.h>
 
 #include "../thermal_hwmon.h"
@@ -108,6 +109,15 @@
 #define LVTS_MAX_CAL_OFFSETS		3
 #define LVTS_NUM_CAL_OFFSETS_MT7988	3
 #define LVTS_NUM_CAL_OFFSETS_MT8196	2
+
+/*
+ * The offset thresholds (OFFSETH/OFFSETL) are shared by the sensors of a controller. A sensor whose
+ * trip window differs from the programmed one gets no interrupt and is polled by the driver at
+ * LVTS_UNWATCHED_POLL_MS until the windows agree again. Without interrupts (safety gate "on")
+ * every sensor is polled at LVTS_POLL_ONLY_MS.
+ */
+#define LVTS_UNWATCHED_POLL_MS	250
+#define LVTS_POLL_ONLY_MS	1000
 
 static int golden_temp = LVTS_GOLDEN_TEMP_DEFAULT;
 static int golden_temp_offset;
@@ -223,6 +233,9 @@ struct lvts_ctrl {
 	int low_thresh;
 	int high_thresh;
 	struct mutex trip_lock;		/* shared thresholds and interrupt registers */
+	struct delayed_work poll_work;	/* sensors without interrupt coverage */
+	unsigned long unwatched;	/* bitmap of those sensors */
+	unsigned int poll_ms;
 	u32 monctl1;
 	u32 monctl2;
 	u32 msrctl0;
@@ -456,6 +469,12 @@ static int lvts_get_temp(struct thermal_zone_device *tz, int *temp)
 	return 0;
 }
 
+static void lvts_poll_queue(struct lvts_ctrl *lvts_ctrl)
+{
+	queue_delayed_work(system_freezable_power_efficient_wq, &lvts_ctrl->poll_work,
+			   msecs_to_jiffies(lvts_ctrl->poll_ms));
+}
+
 static void lvts_update_irq_mask(struct lvts_ctrl *lvts_ctrl)
 {
 	static const u32 high_offset_inten_masks[] = {
@@ -470,6 +489,7 @@ static void lvts_update_irq_mask(struct lvts_ctrl *lvts_ctrl)
 		LVTS_MONINT_OFFSET_LOW_INTEN_SENSOR2,
 		LVTS_MONINT_OFFSET_LOW_INTEN_SENSOR3,
 	};
+	unsigned long unwatched = 0;
 	u32 value = 0;
 	int i;
 
@@ -491,10 +511,42 @@ static void lvts_update_irq_mask(struct lvts_ctrl *lvts_ctrl)
 				value |= low_offset_inten_masks[i];
 		} else {
 			value &= ~(low_offset_inten_masks[i] | high_offset_inten_masks[i]);
+			if (READ_ONCE(lvts_ctrl->sensors[i].tz))
+				unwatched |= BIT(i);
 		}
 	}
 
 	writel(value, LVTS_MONINT(lvts_ctrl->base));
+
+	WRITE_ONCE(lvts_ctrl->unwatched, unwatched);
+	if (unwatched)
+		lvts_poll_queue(lvts_ctrl);
+}
+
+static void lvts_poll_work(struct work_struct *work)
+{
+	struct lvts_ctrl *lvts_ctrl = container_of(to_delayed_work(work), struct lvts_ctrl,
+						   poll_work);
+	unsigned long unwatched = READ_ONCE(lvts_ctrl->unwatched);
+	int i;
+
+	for_each_set_bit(i, &unwatched, LVTS_SENSOR_MAX) {
+		struct thermal_zone_device *tz = READ_ONCE(lvts_ctrl->sensors[i].tz);
+
+		if (tz)
+			thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
+	}
+
+	if (READ_ONCE(lvts_ctrl->unwatched))
+		lvts_poll_queue(lvts_ctrl);
+}
+
+static void lvts_poll_stop(void *data)
+{
+	struct lvts_ctrl *lvts_ctrl = data;
+
+	WRITE_ONCE(lvts_ctrl->unwatched, 0);
+	cancel_delayed_work_sync(&lvts_ctrl->poll_work);
 }
 
 static bool lvts_should_update_thresh(struct lvts_ctrl *lvts_ctrl, int high)
@@ -708,7 +760,7 @@ static const struct thermal_zone_device_ops lvts_ops = {
 	.set_trips = lvts_set_trips,
 };
 
-/* Safety gate "on": no set_trips, the thermal core polls (polling-delay from DT) */
+/* Safety gate "on": no set_trips, the driver polls every sensor (LVTS_POLL_ONLY_MS) */
 static const struct thermal_zone_device_ops lvts_ops_poll = {
 	.get_temp = lvts_get_temp,
 };
@@ -1069,6 +1121,8 @@ static int lvts_ctrl_init(struct device *dev, struct lvts_domain *lvts_td,
 		lvts_ctrl[i].base = lvts_td->base + lvts_data->lvts_ctrl[i].offset;
 		lvts_ctrl[i].lvts_data = lvts_data;
 		mutex_init(&lvts_ctrl[i].trip_lock);
+		INIT_DELAYED_WORK(&lvts_ctrl[i].poll_work, lvts_poll_work);
+		lvts_ctrl[i].poll_ms = LVTS_UNWATCHED_POLL_MS;
 
 		ret = lvts_sensor_init(dev, &lvts_ctrl[i],
 				       &lvts_data->lvts_ctrl[i]);
@@ -1445,7 +1499,7 @@ static int lvts_ctrl_start(struct device *dev, struct lvts_ctrl *lvts_ctrl,
 	struct lvts_sensor *lvts_sensors = lvts_ctrl->sensors;
 	struct thermal_zone_device *tz;
 	u32 sensor_map = 0;
-	int i;
+	int i, ret;
 	/*
 	 * Bitmaps to enable each sensor on immediate and filtered modes, as
 	 * described in MSRCTL1 and MONCTL0 registers below, respectively.
@@ -1494,6 +1548,11 @@ static int lvts_ctrl_start(struct device *dev, struct lvts_ctrl *lvts_ctrl,
 		 */
 		WRITE_ONCE(lvts_sensors[i].tz, tz);
 
+		/* Stop the driver polling before the zone goes away */
+		ret = devm_add_action_or_reset(dev, lvts_poll_stop, lvts_ctrl);
+		if (ret)
+			return ret;
+
 		/*
 		 * This sensor was correctly associated with a thermal
 		 * zone, let's set the corresponding bit in the sensor
@@ -1501,6 +1560,18 @@ static int lvts_ctrl_start(struct device *dev, struct lvts_ctrl *lvts_ctrl,
 		 * the hardware thermal controller.
 		 */
 		sensor_map |= sensor_bitmap[i];
+	}
+
+	if (ops == &lvts_ops_poll) {
+		unsigned long all = 0;
+
+		lvts_for_each_valid_sensor(i, lvts_ctrl)
+			if (READ_ONCE(lvts_sensors[i].tz))
+				all |= BIT(i);
+		lvts_ctrl->poll_ms = LVTS_POLL_ONLY_MS;
+		WRITE_ONCE(lvts_ctrl->unwatched, all);
+		if (all)
+			lvts_poll_queue(lvts_ctrl);
 	}
 
 	/*
