@@ -64,6 +64,12 @@ properties:
     required:
       - port@0
 
+  dvfsrc-vcore-supply:
+    description: DVFSRC Vcore regulator, voted for while the block runs.
+
+  operating-points-v2:
+    description: Lowest Vcore for the clock rate of the block.
+
 allOf:
   - if:
       properties:

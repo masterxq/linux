@@ -61,6 +61,12 @@ properties:
       - description: Reader frame completion
       - description: Writer memory completion
 
+  dvfsrc-vcore-supply:
+    description: DVFSRC Vcore regulator, voted for while the block runs.
+
+  operating-points-v2:
+    description: Lowest Vcore for the clock rate of the block.
+
 required:
   - compatible
   - reg

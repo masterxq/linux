@@ -57,6 +57,12 @@ properties:
       The vdecsys syscon. The decoder reads its activity status and sets its
       clock enable there.
 
+  dvfsrc-vcore-supply:
+    description: DVFSRC Vcore regulator, voted for while the block runs.
+
+  operating-points-v2:
+    description: Lowest Vcore for the clock rate of the block.
+
 required:
   - compatible
   - reg

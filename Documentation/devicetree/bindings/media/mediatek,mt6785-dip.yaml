@@ -42,6 +42,12 @@ properties:
       The larb5 ports of the DIP (IMGI, IMG2O, IMG3O, VIPI, LCEI, SMXI, SMXO),
       see include/dt-bindings/memory/mediatek,mt6785-memory-port.h.
 
+  dvfsrc-vcore-supply:
+    description: DVFSRC Vcore regulator, voted for while the block runs.
+
+  operating-points-v2:
+    description: Lowest Vcore for the clock rate of the block.
+
 required:
   - compatible
   - reg
