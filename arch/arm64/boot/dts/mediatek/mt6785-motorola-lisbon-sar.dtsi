@@ -65,8 +65,8 @@
 			semtech,close-debounce-samples = <2>;
 			semtech,far-debounce-samples = <2>;
 			semtech,avg-pos-threshold = <35>;
-			semtech,avg-neg-filter-strength = <0>;
-			semtech,avg-pos-filter-strength = <0>;
+			semtech,avg-neg-filter-strength = <7>;
+			semtech,avg-pos-filter-strength = <4>;
 			semtech,use-filter-thresholds = <49 74 (-46)>;
 			semtech,use-filter-factor = <4>;
 			semtech,ref-a-coefficients = <(-40) (-40)>;
@@ -88,8 +88,8 @@
 			semtech,close-debounce-samples = <2>;
 			semtech,far-debounce-samples = <2>;
 			semtech,avg-pos-threshold = <35>;
-			semtech,avg-neg-filter-strength = <0>;
-			semtech,avg-pos-filter-strength = <0>;
+			semtech,avg-neg-filter-strength = <7>;
+			semtech,avg-pos-filter-strength = <4>;
 			semtech,use-filter-thresholds = <25 100 (-64)>;
 			semtech,use-filter-factor = <8>;
 			semtech,ref-b-coefficients = <31 31>;
@@ -111,8 +111,8 @@
 			semtech,close-debounce-samples = <2>;
 			semtech,far-debounce-samples = <2>;
 			semtech,avg-pos-threshold = <35>;
-			semtech,avg-neg-filter-strength = <0>;
-			semtech,avg-pos-filter-strength = <0>;
+			semtech,avg-neg-filter-strength = <7>;
+			semtech,avg-pos-filter-strength = <4>;
 			semtech,use-filter-thresholds = <24 100 (-72)>;
 			semtech,use-filter-factor = <4>;
 			semtech,ref-b-coefficients = <29 29>;
