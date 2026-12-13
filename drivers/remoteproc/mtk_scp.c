@@ -1161,8 +1161,10 @@ static int mt6785_scp_preload_init(struct mtk_scp *scp)
 	scp->rproc->state = RPROC_DETACHED;
 	/* start only on request (sysfs "start"), stop with "detach" */
 	scp->rproc->auto_boot = false;
-	/* keep a crashed SCP for inspection; recovery can be enabled in sysfs */
-	scp->rproc->recovery_disabled = true;
+	/*
+	 * A crash (watchdog) restarts the SCP the same way as detach and
+	 * start; sysfs "recovery" can keep a crashed SCP for inspection.
+	 */
 	rproc_set_feature(scp->rproc, RPROC_FEAT_ATTACH_ON_RECOVERY);
 out:
 	clk_disable_unprepare(scp->clk);
@@ -1181,6 +1183,8 @@ static void mt6785_scp_halt(struct mtk_scp *scp)
 		dev_warn(scp->dev, "SCP not asleep, resetting anyway\n");
 
 	mt8183_scp_reset_assert(scp);
+	/* a watchdog the firmware left running would report the halted core */
+	writel(0, base + MT8183_WDT_CFG);
 	writel(MT8183_SCP_IPC_INT_BIT | MT8183_SCP_WDT_INT_BIT,
 	       base + MT8183_SCP_TO_HOST);
 }
