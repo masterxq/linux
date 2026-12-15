@@ -444,6 +444,13 @@ static int btmtkstp_probe(struct platform_device *pdev)
 	 * (0x0c77) fails with Unknown Command and aborts the init. Do not read page 2.
 	 */
 	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
+	/*
+	 * The consys stays powered in the system sleep and keeps its links: the
+	 * controller holds them in sniff mode on its own and calls the host
+	 * through the BGF wake-up line when it has an event or data. Do not let
+	 * the core disconnect everything and stop the scans before a suspend.
+	 */
+	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
 	for (i = 0; i < nquirks; i++) {
 		if (quirks[i] < 0 || quirks[i] >= __HCI_NUM_QUIRKS) {
 			dev_warn(dev, "quirk %d out of range, ignored\n", quirks[i]);
