@@ -1459,7 +1459,8 @@ wlanoidAbortP2pScan(struct ADAPTER *prAdapter,
  * to (position 0 only). The client list belongs to the main thread, so it is
  * walked here and not by the caller.
  *
- * WLAN_STATUS_INVALID_DATA: no peer at this position.
+ * fgFound tells whether there is a peer at this position; the end of the
+ * list is no failure of the request.
  */
 uint32_t
 wlanoidQueryP2pPeerByIndex(struct ADAPTER *prAdapter,
@@ -1479,10 +1480,11 @@ wlanoidQueryP2pPeerByIndex(struct ADAPTER *prAdapter,
 	if (!prPeer || u4QueryBufferLen < sizeof(*prPeer))
 		return WLAN_STATUS_BUFFER_TOO_SHORT;
 
+	prPeer->fgFound = FALSE;
 	prBssInfo = GET_BSS_INFO_BY_INDEX(prAdapter,
 					  GET_IOCTL_BSSIDX(prAdapter));
 	if (!prBssInfo || !IS_BSS_P2P(prBssInfo) || !IS_BSS_ACTIVE(prBssInfo))
-		return WLAN_STATUS_INVALID_DATA;
+		return WLAN_STATUS_SUCCESS;
 
 	if (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT) {
 		LINK_FOR_EACH_ENTRY(prStaRec, &prBssInfo->rStaRecOfClientList,
@@ -1491,17 +1493,19 @@ wlanoidQueryP2pPeerByIndex(struct ADAPTER *prAdapter,
 				continue;
 			COPY_MAC_ADDR(prPeer->aucMacAddr,
 				      prStaRec->aucMacAddr);
-			return WLAN_STATUS_SUCCESS;
+			prPeer->fgFound = TRUE;
+			break;
 		}
-		return WLAN_STATUS_INVALID_DATA;
+		return WLAN_STATUS_SUCCESS;
 	}
 
 	prStaRec = prBssInfo->prStaRecOfAP;
-	if (prPeer->u4Index || !prStaRec ||
-	    prBssInfo->eConnectionState != MEDIA_STATE_CONNECTED)
-		return WLAN_STATUS_INVALID_DATA;
+	if (prPeer->u4Index == 0 && prStaRec &&
+	    prBssInfo->eConnectionState == MEDIA_STATE_CONNECTED) {
+		COPY_MAC_ADDR(prPeer->aucMacAddr, prStaRec->aucMacAddr);
+		prPeer->fgFound = TRUE;
+	}
 
-	COPY_MAC_ADDR(prPeer->aucMacAddr, prStaRec->aucMacAddr);
 	return WLAN_STATUS_SUCCESS;
 }
 #endif
