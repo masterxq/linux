@@ -253,6 +253,18 @@ wlanoidAbortP2pScan(struct ADAPTER *prAdapter,
 		uint32_t u4QueryBufferLen,
 		uint32_t *pu4QueryInfoLen);
 
+/* One peer of a P2P role BSS, selected by its position */
+struct PARAM_P2P_PEER_BY_INDEX {
+	uint32_t u4Index;
+	uint8_t aucMacAddr[PARAM_MAC_ADDR_LEN];
+};
+
+uint32_t
+wlanoidQueryP2pPeerByIndex(struct ADAPTER *prAdapter,
+		void *pvQueryBuffer,
+		uint32_t u4QueryBufferLen,
+		uint32_t *pu4QueryInfoLen);
+
 /*--------------------------------------------------------------*/
 /* Callbacks for event indication                               */
 /*--------------------------------------------------------------*/
