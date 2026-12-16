@@ -318,7 +318,7 @@ u_int8_t hs20IsGratuitousArp(struct ADAPTER *prAdapter,
 
 	/* IsGratuitousArp */
 	if (!kalMemCmp(pucSenderIP, pucTargetIP, 4)) {
-		kalPrint(
+		DBGLOG(RX, TRACE,
 			"Drop Gratuitous ARP from [" MACSTR "] [%d:%d:%d:%d]\n",
 			MAC2STR(pucSenderMac), *pucTargetIP, *(pucTargetIP + 1),
 			*(pucTargetIP + 2), *(pucTargetIP + 3));

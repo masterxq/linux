@@ -6539,21 +6539,20 @@ void updateLinkStatsApRec(struct ADAPTER *prAdapter, struct BSS_DESC *prBssDesc)
 	if (!prBssDesc->fgIsConnected)
 		return;
 
+	/* The slot of the link this AP is connected on */
 	for (i = 0; i < KAL_AIS_NUM; i++) {
 		prAisFsmInfo = aisFsmGetInstance(prAdapter, i);
 		for (j = 0; j < MLD_LINK_MAX; j++) {
 			prBss = aisGetLinkBssDesc(prAisFsmInfo, j);
 			if (prBss == prBssDesc)
-				break;
+				goto found;
 		}
 	}
 
-	if (i == KAL_AIS_NUM || j == MLD_LINK_MAX) {
-		DBGLOG(REQ, WARN, "AP connected flag set (%u,%u) over limit",
-		       i, j);
-		return;
-	}
+	DBGLOG(REQ, TRACE, "connected AP is no link of an AIS\n");
+	return;
 
+found:
 	prPeerApRec = &prAdapter->rPeerApRec[i][j];
 	COPY_MAC_ADDR(prPeerApRec->mac_addr, prBssDesc->aucBSSID);
 	prPeerApRec->sta_count = prBssDesc->u2StaCnt;

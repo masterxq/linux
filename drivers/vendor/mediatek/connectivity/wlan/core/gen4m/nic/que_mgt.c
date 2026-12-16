@@ -4023,7 +4023,7 @@ struct SW_RFB *qmHandleRxPackets(struct ADAPTER *prAdapter,
 					RX_BAR_DROP_COUNT);
 				break;
 			default:
-				DBGLOG_LIMITED(RX, WARN,
+				DBGLOG_LIMITED(RX, TRACE,
 					"Mark NULL the Packet for non-interesting type\n");
 				RX_INC_CNT(&prAdapter->rRxCtrl,
 					RX_NO_INTEREST_DROP_COUNT);

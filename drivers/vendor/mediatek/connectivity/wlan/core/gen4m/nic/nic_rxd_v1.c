@@ -411,7 +411,7 @@ u_int8_t nic_rxd_v1_sanity_check(
 
 	/* check CLS for MD */
 	if (HAL_RX_STATUS_GET_CLS_BITMAP(prRxStatus) & BITS(6, 9))
-		DBGLOG(RX, WARN, "RX DW3[0x%08x]\n",
+		DBGLOG(RX, TRACE, "RX DW3[0x%08x]\n",
 		       prRxStatus->u4PatternFilterInfo);
 
 end:
