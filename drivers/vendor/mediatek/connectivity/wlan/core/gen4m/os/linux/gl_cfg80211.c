@@ -7989,7 +7989,8 @@ static int mtk_cfg_p2p_peer_by_index(struct GLUE_INFO *prGlueInfo,
 
 	if (kalIoctlByBssIdx(prGlueInfo, wlanoidQueryP2pPeerByIndex, &rPeer,
 			     sizeof(rPeer), &u4BufLen,
-			     ucBssIndex) != WLAN_STATUS_SUCCESS)
+			     ucBssIndex) != WLAN_STATUS_SUCCESS ||
+	    !rPeer.fgFound)
 		return -ENOENT;
 
 	COPY_MAC_ADDR(mac, rPeer.aucMacAddr);
