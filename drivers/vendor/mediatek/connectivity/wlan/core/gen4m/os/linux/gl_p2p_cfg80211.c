@@ -1261,6 +1261,45 @@ int mtk_p2p_cfg80211_set_beacon_key(struct wiphy *wiphy,
 	return 0;
 }
 
+/* Unit of the link speed in the station statistics: 0.5 Mbit/s */
+#define P2P_STA_STATS_SPEED_TO_100KBPS	5
+
+/*
+ * TX rate and signal of one associated client of an AP/GO BSS. Leaves the
+ * fields unset when the firmware has no valid statistics of the station.
+ */
+static int mtk_p2p_client_statistics(struct GLUE_INFO *prGlueInfo,
+				     uint8_t ucBssIdx, const u8 *mac,
+				     struct station_info *sinfo)
+{
+	struct PARAM_GET_STA_STATISTICS *prStats;
+	uint32_t u4BufLen = 0;
+	uint32_t rStatus;
+	int ret = -ENODATA;
+
+	prStats = kzalloc(sizeof(*prStats), GFP_KERNEL);
+	if (!prStats)
+		return -ENOMEM;
+
+	COPY_MAC_ADDR(prStats->aucMacAddr, mac);
+	rStatus = kalIoctlByBssIdx(prGlueInfo, wlanoidQueryStaStatistics,
+				   prStats, sizeof(*prStats), &u4BufLen,
+				   ucBssIdx);
+	if (rStatus == WLAN_STATUS_SUCCESS && prStats->ucRcpi) {
+		sinfo->signal = RCPI_TO_dBm(prStats->ucRcpi);
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
+		if (prStats->u2LinkSpeed) {
+			sinfo->txrate.legacy = prStats->u2LinkSpeed *
+					       P2P_STA_STATS_SPEED_TO_100KBPS;
+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+		}
+		ret = 0;
+	}
+
+	kfree(prStats);
+	return ret;
+}
+
 #if KERNEL_VERSION(3, 16, 0) <= CFG80211_VERSION_CODE
 int mtk_p2p_cfg80211_get_station(struct wiphy *wiphy,
 	struct net_device *ndev,
@@ -1330,6 +1369,18 @@ int mtk_p2p_cfg80211_get_station(struct wiphy *wiphy,
 			!= MEDIA_STATE_CONNECTED) {
 			/* not connected */
 			DBGLOG(P2P, WARN, "not yet connected\n");
+			return 0;
+		}
+
+		/*
+		 * AP/GO: rate and signal of this client from the station
+		 * statistics of the firmware. The link quality below is one
+		 * value for the BSS and holds no signal of a client.
+		 */
+		if (prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT) {
+			if (mtk_p2p_client_statistics(prGlueInfo, ucBssIdx,
+						      mac, sinfo) != 0)
+				DBGLOG(P2P, TRACE, "no client statistics\n");
 			return 0;
 		}
 
