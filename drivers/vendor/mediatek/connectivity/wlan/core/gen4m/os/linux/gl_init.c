@@ -1369,6 +1369,17 @@ static int mtk_cfg71_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return mtk_cfg_get_station(wiphy, ndev, mac, sinfo);
 }
 
+static int mtk_cfg71_dump_station(struct wiphy *wiphy,
+				  struct wireless_dev *wdev, int idx, u8 *mac,
+				  struct station_info *sinfo)
+{
+	struct net_device *ndev = mtk_cfg71_ndev(wdev);
+
+	if (!ndev)
+		return -EOPNOTSUPP;
+	return mtk_cfg_dump_station(wiphy, ndev, idx, mac, sinfo);
+}
+
 #if CFG_SUPPORT_TDLS
 static int mtk_cfg71_change_station(struct wiphy *wiphy,
 				    struct wireless_dev *wdev, const u8 *mac,
@@ -1469,8 +1480,10 @@ static struct cfg80211_ops mtk_cfg_ops = {
 	.set_default_key = mtk_cfg_set_default_key,
 #if KERNEL_VERSION(7, 1, 0) <= CFG80211_VERSION_CODE
 	.get_station = mtk_cfg71_get_station,
+	.dump_station = mtk_cfg71_dump_station,
 #else
 	.get_station = mtk_cfg_get_station,
+	.dump_station = mtk_cfg_dump_station,
 #endif
 #if (CFG_ADVANCED_80211_MLO == 1) || \
 	(KERNEL_VERSION(6, 1, 0) <= CFG80211_VERSION_CODE)

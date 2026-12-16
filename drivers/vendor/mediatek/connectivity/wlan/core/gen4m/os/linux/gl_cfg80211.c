@@ -7972,6 +7972,93 @@ int mtk_cfg_get_station(struct wiphy *wiphy,
 	return mtk_cfg80211_get_station(wiphy, ndev, mac, sinfo);
 }
 
+#if CFG_ENABLE_WIFI_DIRECT && CFG_ENABLE_WIFI_DIRECT_CFG_80211
+/* Address of peer number idx of an AP/GO or P2P client interface */
+static int mtk_cfg_p2p_peer_by_index(struct GLUE_INFO *prGlueInfo,
+				     struct net_device *ndev, int idx, u8 *mac)
+{
+	struct PARAM_P2P_PEER_BY_INDEX rPeer = { .u4Index = idx };
+	uint32_t u4BufLen = 0;
+	uint8_t ucRoleIdx = 0;
+	uint8_t ucBssIndex = 0;
+
+	if (mtk_Netdev_To_RoleIdx(prGlueInfo, ndev, &ucRoleIdx) != 0 ||
+	    p2pFuncRoleToBssIdx(prGlueInfo->prAdapter, ucRoleIdx,
+				&ucBssIndex) != WLAN_STATUS_SUCCESS)
+		return -ENOENT;
+
+	if (kalIoctlByBssIdx(prGlueInfo, wlanoidQueryP2pPeerByIndex, &rPeer,
+			     sizeof(rPeer), &u4BufLen,
+			     ucBssIndex) != WLAN_STATUS_SUCCESS)
+		return -ENOENT;
+
+	COPY_MAC_ADDR(mac, rPeer.aucMacAddr);
+	return 0;
+}
+#endif
+
+/* Address of peer number idx of a station interface: only the AP, as 0 */
+static int mtk_cfg_ais_peer_by_index(struct GLUE_INFO *prGlueInfo,
+				     struct net_device *ndev, int idx, u8 *mac)
+{
+	uint8_t aucBssid[PARAM_MAC_ADDR_LEN] = { 0 };
+	uint32_t u4BufLen = 0;
+	uint8_t ucBssIndex = wlanGetBssIdx(ndev);
+
+	if (idx != 0 || ucBssIndex >= MAX_BSSID_NUM ||
+	    !IS_BSS_INDEX_AIS(prGlueInfo->prAdapter, ucBssIndex) ||
+	    kalGetMediaStateIndicated(prGlueInfo, ucBssIndex) !=
+	    MEDIA_STATE_CONNECTED)
+		return -ENOENT;
+
+	if (kalIoctlByBssIdx(prGlueInfo, wlanoidQueryBssid, aucBssid,
+			     sizeof(aucBssid), &u4BufLen,
+			     ucBssIndex) != WLAN_STATUS_SUCCESS)
+		return -ENOENT;
+
+	COPY_MAC_ADDR(mac, aucBssid);
+	return 0;
+}
+
+/*
+ * Station dump: the peers of an interface one by one, -ENOENT ends the list.
+ * A station interface has one peer, the AP it is connected to; an AP/GO
+ * interface has its associated clients. The values come from the same code as
+ * for a single station (get_station). Without the dump, user space that reads
+ * the link through NL80211_CMD_GET_STATION with NLM_F_DUMP (NetworkManager for
+ * signal strength and bit rate) gets no values at all.
+ */
+int mtk_cfg_dump_station(struct wiphy *wiphy, struct net_device *ndev,
+			 int idx, u8 *mac, struct station_info *sinfo)
+{
+	struct GLUE_INFO *prGlueInfo = NULL;
+	int ret;
+
+	WIPHY_PRIV(wiphy, prGlueInfo);
+
+	if (idx < 0)
+		return -ENOENT;
+
+	if (!wlanIsDriverReady(prGlueInfo, WLAN_DRV_READY_CHECK_WLAN_ON |
+		WLAN_DRV_READY_CHECK_HIF_SUSPEND)) {
+		DBGLOG(REQ, WARN, "driver is not ready\n");
+		return -EFAULT;
+	}
+
+#if CFG_ENABLE_WIFI_DIRECT && CFG_ENABLE_WIFI_DIRECT_CFG_80211
+	if (mtk_IsP2PNetDevice(prGlueInfo, ndev) > 0)
+		ret = mtk_cfg_p2p_peer_by_index(prGlueInfo, ndev, idx, mac);
+	else
+#endif
+		ret = mtk_cfg_ais_peer_by_index(prGlueInfo, ndev, idx, mac);
+	if (ret)
+		return ret;
+
+	/* The peer may have left since its address was read. */
+	ret = mtk_cfg_get_station(wiphy, ndev, mac, sinfo);
+	return ret == -EINVAL ? -ENOENT : ret;
+}
+
 #if CFG_SUPPORT_TDLS
 #if KERNEL_VERSION(3, 16, 0) <= CFG80211_VERSION_CODE
 int mtk_cfg_change_station(struct wiphy *wiphy,

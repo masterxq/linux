@@ -542,6 +542,9 @@ int mtk_cfg_get_station(struct wiphy *wiphy,
 			u8 *mac, struct station_info *sinfo);
 #endif
 
+int mtk_cfg_dump_station(struct wiphy *wiphy, struct net_device *ndev,
+			 int idx, u8 *mac, struct station_info *sinfo);
+
 #if CFG_SUPPORT_TDLS
 #if KERNEL_VERSION(3, 16, 0) <= CFG80211_VERSION_CODE
 int mtk_cfg_change_station(struct wiphy *wiphy,
