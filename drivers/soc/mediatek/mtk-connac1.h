@@ -16,6 +16,7 @@
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <linux/soc/mediatek/mtk-connac1.h>
 
 struct dentry;
 struct pinctrl;
@@ -59,9 +60,6 @@ struct consys_wmt_step {
 	u32 tx, rx, irqs;
 };
 
-struct connac1_bt_ops;
-struct connac1_gps_ops;
-
 struct consys_wmt {
 	void __iomem *btif;
 	struct clk *btif_clk;
@@ -98,6 +96,7 @@ struct consys_wmt {
 	struct mutex stp_lock;
 	struct work_struct rx_work;
 	bool async;			/* start-up done: frames outside a command go to rx_work */
+	bool dead;			/* chip reset: the firmware is gone, do not talk to it */
 	bool asleep;			/* STP power saving: consys told to sleep */
 	bool full;
 	/*
@@ -213,6 +212,8 @@ struct consys_patch {
 };
 
 #define MAX_WRITES	16
+#define CONSYS_RESET_HISTORY	3
+#define CONSYS_RESET_PENDING	0
 #define MAX_STEPS	24
 
 struct consys {
@@ -254,6 +255,29 @@ struct consys {
 	bool probed;
 	bool func_powered;		/* switched on by connac1_wifi/bt/gps_on() */
 	bool gps_vcn33_2;		/* VCN33_2 held for GNSS (vendor GPS_PALDO, co-clock) */
+
+	/*
+	 * Chip reset (connac1_reset()): reset_lock protects the clients and is held around their
+	 * callbacks; resetting is set and cleared under lock.
+	 */
+	struct mutex reset_lock;
+	struct {
+		const struct connac1_reset_ops *ops;
+		void *priv;
+	} reset_client[CONNAC1_FUNC_NUM];
+	struct work_struct reset_work;
+	struct delayed_work reset_release_work;
+	unsigned long reset_flags;	/* CONSYS_RESET_PENDING */
+	bool resetting;			/* from the stop of the functions until their restart */
+	bool reset_held;		/* consys off, restart delayed by the reset limit */
+	char reset_reason[40];
+	const char *reset_phase;
+	u32 resets;			/* completed resets since boot */
+	int reset_err;			/* power-off result of the last reset */
+	ktime_t reset_req, reset_until;	/* boot time: last request, end of the delay */
+	ktime_t reset_at[CONSYS_RESET_HISTORY];	/* boot time of the last restarts, newest first */
+	u32 reset_stop_ms, reset_total_ms;
+
 	struct consys_wmt wmt;
 };
 
@@ -276,6 +300,7 @@ int consys_wmt_gps(struct consys *cs, bool on, const struct connac1_gps_ops *ops
 int consys_wmt_init(struct consys *cs, struct platform_device *pdev);
 int consys_wmt_start(struct consys *cs);
 void consys_wmt_close(struct consys *cs);
+void consys_wmt_dead(struct consys *cs);
 void consys_wmt_step(struct consys *cs, const char *name);
 void consys_wmt_show(struct consys *cs, struct seq_file *s);
 void consys_wmt_debugfs(struct consys *cs);
