@@ -301,7 +301,7 @@ static long cgps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		/* vendor answer when the firmware does not support it */
 		return -EINVAL;
 	case GPS_IOC_LISTEN_RST_EVT:
-		/* no chip reset path: wake up on close, an rfkill block (or a signal) */
+		/* wake up on a chip reset, an rfkill block, close (or a signal) */
 		return wait_event_interruptible(g->close_wq, READ_ONCE(g->closing) ||
 						READ_ONCE(g->dead));
 	case GPS_IOC_GET_MD_STATUS:
@@ -361,6 +361,39 @@ static int cgps_rfkill_set_block(void *data, bool blocked)
 	}
 	mutex_unlock(&g->lock);
 	return 0;
+}
+
+/*
+ * Chip reset: as an rfkill block under the open file. The reader gets -EIO and
+ * GPS_IOC_LISTEN_RST_EVT returns, the engine closes the device and opens it again.
+ */
+static void cgps_reset_stop(void *priv)
+{
+	struct cgps *g = priv;
+
+	mutex_lock(&g->lock);
+	if (g->powered) {
+		cgps_power_off(g);
+		WRITE_ONCE(g->dead, true);
+		wake_up_interruptible(&g->rx_wq);
+		wake_up_interruptible(&g->close_wq);
+		dev_info(g->dev, "off (chip reset)\n");
+	}
+	mutex_unlock(&g->lock);
+}
+
+static void cgps_reset_start(void *priv)
+{
+}
+
+static const struct connac1_reset_ops cgps_reset_ops = {
+	.stop = cgps_reset_stop,
+	.start = cgps_reset_start,
+};
+
+static void cgps_reset_unregister(void *cs)
+{
+	connac1_reset_unregister(cs, CONNAC1_FUNC_GPS);
 }
 
 static const struct rfkill_ops cgps_rfkill_ops = {
@@ -441,6 +474,13 @@ static int cgps_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "rfkill\n");
 	}
 	ret = devm_add_action_or_reset(dev, cgps_rfkill_free, g->rfkill);
+	if (ret)
+		return ret;
+
+	ret = connac1_reset_register(g->cs, CONNAC1_FUNC_GPS, &cgps_reset_ops, g);
+	if (ret)
+		return dev_err_probe(dev, ret, "reset client\n");
+	ret = devm_add_action_or_reset(dev, cgps_reset_unregister, g->cs);
 	if (ret)
 		return ret;
 
