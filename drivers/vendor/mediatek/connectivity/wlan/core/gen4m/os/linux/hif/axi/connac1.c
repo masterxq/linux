@@ -16,6 +16,7 @@
  * wifi_on in sysfs (diagnosis): 1 keeps the function on, 0 releases it again.
  */
 
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/etherdevice.h>
 #include <linux/printk.h>
@@ -31,6 +32,7 @@
 #include <linux/netdevice.h>
 #include <linux/workqueue.h>
 #include <linux/soc/mediatek/mtk-connac1.h>
+#include <net/cfg80211.h>
 
 #include "wmt_exp.h"
 #include "connsys_debug_utility.h"
@@ -162,6 +164,7 @@ static void connac1_glue_func_off(void);
 
 static void connac1_rpm_stop(void);
 static void connac1_first_on_cancel(void);
+static void connac1_reset_exit(void);
 
 INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 {
@@ -170,6 +173,7 @@ INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 	 * way gen4m does it without a caller holding RTNL (it locks RTNL itself where needed). Nothing
 	 * else switches any more, so neither RTNL nor the glue mutex is held here.
 	 */
+	connac1_reset_exit();
 	connac1_first_on_cancel();
 	mutex_lock(&connac1_sysfs_lock);
 	connac1_rpm_stop();
@@ -181,7 +185,7 @@ INT32 mtk_wcn_wmt_wlan_unreg(VOID)
 	return 0;
 }
 
-/* reset/assert notifications: kept, but the consys driver has no chip reset path yet */
+/* reset notifications of wmt_drv: not used, the chip reset goes through connac1_reset_ops */
 INT32 mtk_wcn_wmt_msgcb_reg(ENUM_WMTDRV_TYPE_T eType, PF_WMT_CB pCb)
 {
 	if (eType == WMTDRV_TYPE_WIFI)
@@ -198,7 +202,14 @@ INT32 mtk_wcn_wmt_msgcb_unreg(ENUM_WMTDRV_TYPE_T eType)
 
 MTK_WCN_BOOL mtk_wcn_wmt_assert_keyword(ENUM_WMTDRV_TYPE_T type, PUINT8 keyword)
 {
-	pr_err("connac1: gen4m requests a consys assert (%s); not supported, WLAN needs off/on\n",
+	/*
+	 * gen4m has given the firmware up (glResetTrigger() with one of the reasons in gl_rst.c)
+	 * and waits for the whole chip reset of wmt_drv. Here that is the reset of the consys
+	 * driver, which takes the WLAN function down through connac1_reset_stop().
+	 */
+	if (connac1_cs && connac1_reset(connac1_cs, (const char *)keyword))
+		return MTK_WCN_BOOL_TRUE;
+	pr_err("connac1: no chip reset for %s, WLAN needs off/on\n",
 	       keyword ? (const char *)keyword : "");
 	return MTK_WCN_BOOL_FALSE;
 }
@@ -365,16 +376,16 @@ static void connac1_func_off_rtnl(void)
 	mutex_unlock(&connac1_glue_lock);
 }
 
-/* any of our interfaces up? (they are children of the platform device) */
-static bool connac1_netdev_running(struct device *dev)
+/* one of our interfaces that is up (they are children of the platform device) */
+static struct net_device *connac1_netdev_running(struct device *dev)
 {
 	struct net_device *nd;
 
 	ASSERT_RTNL();
 	for_each_netdev(&init_net, nd)
 		if (nd->dev.parent == dev && netif_running(nd))
-			return true;
-	return false;
+			return nd;
+	return NULL;
 }
 
 /*
@@ -545,6 +556,108 @@ static ssize_t wifi_on_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(wifi_on);
 
+/* ---------------------------------------------------------------- chip reset */
+
+static bool connac1_reset_registered, connac1_reset_blocked, connac1_reset_held;
+static bool connac1_reset_was_up;	/* wlan0 was up when the reset closed it */
+
+/*
+ * The consys firmware is dead. Hold the interfaces down the way a hardware rfkill switch does
+ * (cfg80211 refuses to open them and the user space sees the reason), close them and switch the
+ * function off at once; gen4m skips everything that would need the firmware while its reset flag
+ * is set. Lock order: sysfs lock, then RTNL, as wifi_on.
+ */
+static void connac1_reset_stop(void *priv)
+{
+	struct device *dev;
+	struct net_device *nd;
+	struct wiphy *wiphy;
+	int i;
+
+	mutex_lock(&connac1_sysfs_lock);
+	dev = READ_ONCE(connac1_dev);
+	wiphy = wlanGetWiphy();
+	/* before the first function-on there is no interface and nothing is on */
+	if (!dev || !connac1_rpm || !wiphy)
+		goto out;
+	/* the consys driver may have noticed first: gen4m must not wait for the firmware */
+	glResetUpdateFlag(TRUE);
+	wiphy_rfkill_set_hw_state(wiphy, true);
+	connac1_reset_blocked = true;
+	rtnl_lock();
+	connac1_reset_was_up = gprWdev[0]->netdev && netif_running(gprWdev[0]->netdev);
+	while ((nd = connac1_netdev_running(dev)))
+		dev_close(nd);
+	rtnl_unlock();
+	if (connac1_held) {
+		connac1_held = false;
+		connac1_reset_held = true;
+		pm_runtime_put_noidle(dev);
+	}
+	/* not after the autosuspend delay; -EBUSY while somebody else holds RTNL */
+	for (i = 0; i < 100 && READ_ONCE(connac1_wifi_is_on); i++)
+		if (pm_runtime_suspend(dev) < 0)
+			msleep(50);
+	if (READ_ONCE(connac1_wifi_is_on))
+		dev_err(dev, "chip reset: WLAN function still on\n");
+	else
+		dev_warn(dev, "WLAN off (chip reset)\n");
+out:
+	mutex_unlock(&connac1_sysfs_lock);
+}
+
+/*
+ * The consys may be switched on again. If wlan0 was up, the function comes back first and the
+ * block is lifted only then: the block lasts long enough for the user space to see it, and
+ * whatever it does when the block ends meets a working interface. wlan0 is opened again here
+ * as it was closed here; the other interfaces are their creators' business.
+ */
+static void connac1_reset_start(void *priv)
+{
+	struct device *dev;
+	struct wiphy *wiphy;
+
+	mutex_lock(&connac1_sysfs_lock);
+	dev = READ_ONCE(connac1_dev);
+	wiphy = wlanGetWiphy();
+	rtnl_lock();
+	if (dev && connac1_rpm && (connac1_reset_was_up || connac1_reset_held)) {
+		pm_runtime_get_sync(dev);
+		if (connac1_reset_held)
+			connac1_held = true;
+		else
+			pm_runtime_put_autosuspend(dev);
+	}
+	if (connac1_reset_blocked && wiphy)
+		wiphy_rfkill_set_hw_state(wiphy, false);
+	if (dev && connac1_reset_was_up && connac1_wifi_is_on && gprWdev[0] &&
+	    gprWdev[0]->netdev)
+		dev_open(gprWdev[0]->netdev, NULL);
+	rtnl_unlock();
+	connac1_reset_blocked = false;
+	connac1_reset_held = false;
+	connac1_reset_was_up = false;
+	mutex_unlock(&connac1_sysfs_lock);
+}
+
+static const struct connac1_reset_ops connac1_reset_ops = {
+	.stop = connac1_reset_stop,
+	.start = connac1_reset_start,
+};
+
+/* waits for a running reset; before any lock of this file is taken */
+static void connac1_reset_exit(void)
+{
+	if (!connac1_reset_registered)
+		return;
+	connac1_reset_unregister(connac1_cs, CONNAC1_FUNC_WIFI);
+	connac1_reset_registered = false;
+	/* a reset that was waiting for its restart: gen4m is about to free the wiphy */
+	if (connac1_reset_blocked && wlanGetWiphy())
+		wiphy_rfkill_set_hw_state(wlanGetWiphy(), false);
+	connac1_reset_blocked = false;
+}
+
 /*
  * Called first in mtk_axi_probe(): find the consys (defer until it has probed). Undone by
  * connac1_glue_remove(), also on a later probe error.
@@ -584,6 +697,11 @@ int connac1_glue_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(&pdev->dev, "no netdev notifier (%d): WLAN stays on once switched on\n", ret);
 	INIT_WORK(&connac1_first_on_work, connac1_first_on_fn);
+	ret = connac1_reset_register(cs, CONNAC1_FUNC_WIFI, &connac1_reset_ops, NULL);
+	if (ret)
+		dev_warn(&pdev->dev, "no chip reset handling: %d\n", ret);
+	else
+		connac1_reset_registered = true;
 	return 0;
 }
 
@@ -625,6 +743,7 @@ static void connac1_rpm_stop(void)
 void connac1_glue_remove(struct platform_device *pdev)
 {
 	device_remove_file(&pdev->dev, &dev_attr_wifi_on);
+	connac1_reset_exit();
 	connac1_first_on_cancel();
 	mutex_lock(&connac1_sysfs_lock);
 	connac1_rpm_stop();
