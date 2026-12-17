@@ -189,6 +189,19 @@ static bool fw_vercheck = true;
 module_param(fw_vercheck, bool, 0644);
 MODULE_PARM_DESC(fw_vercheck, "refuse patches whose SW version differs from the chip FW version");
 
+/*
+ * A chip reset takes all functions down, so a firmware that hangs again and again must not
+ * turn into a reset loop: the restart after a reset waits until reset_interval seconds have
+ * passed since the last restart and until fewer than CONSYS_RESET_HISTORY restarts lie within
+ * reset_window seconds. The consys is off while it waits.
+ */
+static unsigned int reset_interval = 600;
+module_param(reset_interval, uint, 0644);
+MODULE_PARM_DESC(reset_interval, "seconds between two restarts after a chip reset (default 600)");
+static unsigned int reset_window = 3600;
+module_param(reset_window, uint, 0644);
+MODULE_PARM_DESC(reset_window, "seconds in which at most three restarts after a chip reset happen (default 3600)");
+
 const char *consys_fw_prefix(void)
 {
 	return fw_prefix;
@@ -873,6 +886,225 @@ static int consys_power_off(struct consys *cs)
 	return 0;
 }
 
+/* ---------------------------------------------------------------- chip reset */
+
+/*
+ * The consys has no reset of its own that would leave the functions alone: its MCU runs
+ * WLAN, Bluetooth and GNSS, and when it hangs all three are gone, as is the WMT link. The
+ * way back is the power cycle. A reset therefore stops every function through its driver,
+ * which switches it off without the firmware, switches the consys off and lets the function
+ * drivers bring up what was on before; the first one powers the consys on again.
+ */
+
+/**
+ * connac1_reset_register() - take part in chip resets
+ * @cs: consys from connac1_get()
+ * @func: the function of the caller
+ * @ops: stop and start callbacks
+ * @priv: passed to @ops
+ */
+int connac1_reset_register(struct consys *cs, enum connac1_func func,
+			   const struct connac1_reset_ops *ops, void *priv)
+{
+	int ret = 0;
+
+	if (func >= CONNAC1_FUNC_NUM || !ops || !ops->stop || !ops->start)
+		return -EINVAL;
+	mutex_lock(&cs->reset_lock);
+	if (cs->reset_client[func].ops) {
+		ret = -EBUSY;
+	} else {
+		cs->reset_client[func].ops = ops;
+		cs->reset_client[func].priv = priv;
+	}
+	mutex_unlock(&cs->reset_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(connac1_reset_register);
+
+/**
+ * connac1_reset_unregister() - no more reset callbacks
+ * @cs: consys from connac1_get()
+ * @func: the function of the caller
+ *
+ * Waits for running callbacks. Must not be called with a lock held that the callbacks take.
+ */
+void connac1_reset_unregister(struct consys *cs, enum connac1_func func)
+{
+	if (func >= CONNAC1_FUNC_NUM)
+		return;
+	mutex_lock(&cs->reset_lock);
+	cs->reset_client[func].ops = NULL;
+	cs->reset_client[func].priv = NULL;
+	mutex_unlock(&cs->reset_lock);
+}
+EXPORT_SYMBOL_GPL(connac1_reset_unregister);
+
+/**
+ * connac1_reset() - ask for a chip reset because the consys firmware does not work any more
+ * @cs: consys from connac1_get()
+ * @reason: short name of the fault, for the log
+ *
+ * Returns at once, from any context; the reset runs in a worker. Requests during a reset
+ * belong to the same fault and are dropped.
+ *
+ * Return: true if a reset is under way.
+ */
+bool connac1_reset(struct consys *cs, const char *reason)
+{
+	if (IS_ERR_OR_NULL(cs) || !READ_ONCE(cs->probed))
+		return false;
+	if (!test_and_set_bit(CONSYS_RESET_PENDING, &cs->reset_flags)) {
+		strscpy(cs->reset_reason, reason && *reason ? reason : "unknown",
+			sizeof(cs->reset_reason));
+		cs->reset_req = ktime_get_boottime();
+		schedule_work(&cs->reset_work);
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(connac1_reset);
+
+/* when the functions may restart: boot time, in the past if nothing holds them back */
+static ktime_t consys_reset_allowed(struct consys *cs)
+{
+	ktime_t t = 0;
+
+	if (cs->reset_at[0])
+		t = ktime_add_ms(cs->reset_at[0], reset_interval * MSEC_PER_SEC);
+	if (cs->reset_at[CONSYS_RESET_HISTORY - 1])
+		t = max(t, ktime_add_ms(cs->reset_at[CONSYS_RESET_HISTORY - 1],
+					(u64)reset_window * MSEC_PER_SEC));
+	return t;
+}
+
+/* reset_lock held: the consys is off, the functions come back */
+static void consys_reset_restart(struct consys *cs)
+{
+	char reason[sizeof(cs->reset_reason) + 16], count[32];
+	char *envp[] = { reason, count, NULL };
+	ktime_t now = ktime_get_boottime();
+	unsigned int i;
+
+	mutex_lock(&cs->lock);
+	cs->resetting = false;
+	cs->reset_held = false;
+	cs->reset_phase = "restart";
+	mutex_unlock(&cs->lock);
+
+	for (i = 0; i < CONNAC1_FUNC_NUM; i++)
+		if (cs->reset_client[i].ops)
+			cs->reset_client[i].ops->start(cs->reset_client[i].priv);
+
+	for (i = CONSYS_RESET_HISTORY - 1; i > 0; i--)
+		cs->reset_at[i] = cs->reset_at[i - 1];
+	cs->reset_at[0] = now;
+	cs->resets++;
+	cs->reset_total_ms = ktime_ms_delta(ktime_get_boottime(), cs->reset_req);
+	cs->reset_phase = "done";
+	dev_warn(cs->dev, "chip reset %u (%s): functions stopped after %u ms, restart after %u ms%s\n",
+		 cs->resets, cs->reset_reason, cs->reset_stop_ms, cs->reset_total_ms,
+		 cs->reset_err ? ", power-off failed" : "");
+	snprintf(reason, sizeof(reason), "CONSYS_RESET=%s", cs->reset_reason);
+	snprintf(count, sizeof(count), "CONSYS_RESET_COUNT=%u", cs->resets);
+	kobject_uevent_env(&cs->dev->kobj, KOBJ_CHANGE, envp);
+	clear_bit(CONSYS_RESET_PENDING, &cs->reset_flags);
+}
+
+static void consys_reset_work(struct work_struct *work)
+{
+	struct consys *cs = container_of(work, struct consys, reset_work);
+	unsigned int i;
+	ktime_t until;
+
+	pm_stay_awake(cs->dev);
+	mutex_lock(&cs->reset_lock);
+	mutex_lock(&cs->lock);
+	cs->resetting = true;
+	cs->reset_phase = "stop";
+	consys_wmt_dead(cs);
+	mutex_unlock(&cs->lock);
+
+	for (i = 0; i < CONNAC1_FUNC_NUM; i++)
+		if (cs->reset_client[i].ops)
+			cs->reset_client[i].ops->stop(cs->reset_client[i].priv);
+
+	mutex_lock(&cs->lock);
+	cs->reset_phase = "power off";
+	if (consys_func_busy(cs))
+		dev_warn(cs->dev, "chip reset: a function still holds the consys (wifi %d bt %d gps %d)\n",
+			 cs->wmt.wifi_users, cs->wmt.bt_on, cs->wmt.gps_on);
+	cs->func_powered = false;
+	consys_gps_vcn33_2(cs, false);
+	if (cs->on)
+		consys_power_off(cs);
+	else
+		consys_wmt_close(cs);
+	cs->reset_err = cs->state == CONSYS_OFF ? 0 : cs->last_err;
+	cs->reset_stop_ms = ktime_ms_delta(ktime_get_boottime(), cs->reset_req);
+	until = consys_reset_allowed(cs);
+	if (ktime_after(until, ktime_get_boottime())) {
+		cs->reset_held = true;
+		cs->reset_until = until;
+		cs->reset_phase = "held";
+	}
+	mutex_unlock(&cs->lock);
+
+	if (cs->reset_held) {
+		s64 ms = ktime_ms_delta(until, ktime_get_boottime());
+
+		dev_warn(cs->dev, "chip reset (%s) too soon after the last one: consys off, functions restart in %lld s\n",
+			 cs->reset_reason, ms / MSEC_PER_SEC);
+		schedule_delayed_work(&cs->reset_release_work, msecs_to_jiffies(ms) + 1);
+	} else {
+		consys_reset_restart(cs);
+	}
+	mutex_unlock(&cs->reset_lock);
+	pm_relax(cs->dev);
+}
+
+/* end of the delay; also run at a system resume, where the timer has not counted the sleep */
+static void consys_reset_release_work(struct work_struct *work)
+{
+	struct consys *cs = container_of(to_delayed_work(work), struct consys,
+					 reset_release_work);
+	s64 ms;
+
+	pm_stay_awake(cs->dev);
+	mutex_lock(&cs->reset_lock);
+	if (cs->reset_held) {
+		/* the limits may have been changed meanwhile */
+		ms = ktime_ms_delta(min(cs->reset_until, consys_reset_allowed(cs)),
+				    ktime_get_boottime());
+		if (ms > 0)
+			schedule_delayed_work(&cs->reset_release_work, msecs_to_jiffies(ms) + 1);
+		else
+			consys_reset_restart(cs);
+	}
+	mutex_unlock(&cs->reset_lock);
+	pm_relax(cs->dev);
+}
+
+static void consys_reset_show(struct consys *cs, struct seq_file *s)
+{
+	ktime_t now = ktime_get_boottime();
+	unsigned int i;
+
+	seq_printf(s, "chip resets: %u, phase %s\n", cs->resets,
+		   cs->reset_phase ? cs->reset_phase : "none");
+	if (!cs->reset_phase)
+		return;
+	seq_printf(s, "  last: %s, requested %lld s ago, functions stopped after %u ms, restart after %u ms, power-off %d\n",
+		   cs->reset_reason, ktime_ms_delta(now, cs->reset_req) / MSEC_PER_SEC,
+		   cs->reset_stop_ms, cs->reset_total_ms, cs->reset_err);
+	if (cs->reset_held)
+		seq_printf(s, "  held: restart in %lld s\n",
+			   ktime_ms_delta(cs->reset_until, now) / MSEC_PER_SEC);
+	seq_puts(s, "  restarts, s ago:");
+	for (i = 0; i < CONSYS_RESET_HISTORY && cs->reset_at[i]; i++)
+		seq_printf(s, " %lld", ktime_ms_delta(now, cs->reset_at[i]) / MSEC_PER_SEC);
+	seq_puts(s, "\n");
+}
+
 /* ---------------------------------------------------------------- sysfs / debugfs */
 
 static ssize_t power_on_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -894,7 +1126,9 @@ static ssize_t power_on_store(struct device *dev, struct device_attribute *attr,
 		return ret;
 
 	mutex_lock(&cs->lock);
-	if (on && cs->state != CONSYS_ON)
+	if (cs->resetting)
+		ret = -EBUSY;
+	else if (on && cs->state != CONSYS_ON)
 		/* after a failed power-off something is still on: do not stack a new power-on */
 		ret = cs->on ? -EBUSY : consys_power_on(cs);
 	else if (!on && consys_func_busy(cs))
@@ -930,7 +1164,9 @@ static ssize_t wmt_store(struct device *dev, struct device_attribute *attr, cons
 		return ret;
 
 	mutex_lock(&cs->lock);
-	if (on && !cs->wmt.ready) {
+	if (cs->resetting) {
+		ret = -EBUSY;
+	} else if (on && !cs->wmt.ready) {
 		if (cs->state != CONSYS_ON)
 			ret = cs->on ? -EBUSY : consys_power_on(cs);
 		if (!ret) {
@@ -1073,6 +1309,7 @@ static int consys_status_show(struct seq_file *s, void *unused)
 				   cs->patch[i].sw_ver, cs->patch[i].emi_off, cs->patch[i].size,
 				   cs->patch[i].crc, cs->patch[i].verified ? "verified" : "-");
 	}
+	consys_reset_show(cs, s);
 	consys_wmt_show(cs, s);
 	consys_emi_summary(cs, s);
 	mutex_unlock(&cs->lock);
@@ -1176,6 +1413,10 @@ int connac1_wifi_on(struct consys *cs, struct connac1_wifi_info *info)
 	int ret = 0;
 
 	mutex_lock(&cs->lock);
+	if (cs->resetting) {
+		mutex_unlock(&cs->lock);
+		return -EBUSY;
+	}
 	if (!w->ready) {
 		if (cs->state != CONSYS_ON)
 			ret = cs->on ? -EBUSY : consys_power_on(cs);
@@ -1246,7 +1487,7 @@ int connac1_bt_on(struct consys *cs, const struct connac1_bt_ops *ops, void *pri
 	int ret = 0;
 
 	mutex_lock(&cs->lock);
-	if (w->bt_on || w->bt_ops) {
+	if (w->bt_on || w->bt_ops || cs->resetting) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -1311,7 +1552,7 @@ int connac1_gps_on(struct consys *cs, const struct connac1_gps_ops *ops, void *p
 	int ret = 0;
 
 	mutex_lock(&cs->lock);
-	if (w->gps_on || w->gps_ops) {
+	if (w->gps_on || w->gps_ops || cs->resetting) {
 		ret = -EBUSY;
 		goto out;
 	}
@@ -1418,6 +1659,9 @@ static int consys_probe(struct platform_device *pdev)
 	cs->dev = dev;
 	cs->genpd = !!dev->pm_domain;
 	mutex_init(&cs->lock);
+	mutex_init(&cs->reset_lock);
+	INIT_WORK(&cs->reset_work, consys_reset_work);
+	INIT_DELAYED_WORK(&cs->reset_release_work, consys_reset_release_work);
 	memcpy(cs->patch, patches, sizeof(patches));
 	platform_set_drvdata(pdev, cs);
 
@@ -1495,6 +1739,9 @@ static void consys_remove(struct platform_device *pdev)
 {
 	struct consys *cs = platform_get_drvdata(pdev);
 
+	WRITE_ONCE(cs->probed, false);
+	cancel_work_sync(&cs->reset_work);
+	cancel_delayed_work_sync(&cs->reset_release_work);
 	debugfs_remove_recursive(cs->debugfs);
 	mutex_lock(&cs->lock);
 	if (cs->on)
@@ -1506,6 +1753,10 @@ static void consys_shutdown(struct platform_device *pdev)
 {
 	struct consys *cs = platform_get_drvdata(pdev);
 
+	/* no chip reset from here on: it would power the consys on again */
+	WRITE_ONCE(cs->probed, false);
+	cancel_work_sync(&cs->reset_work);
+	cancel_delayed_work_sync(&cs->reset_release_work);
 	/* leave the subsystem off for the next kernel (e.g. a warm reboot into the vendor kernel) */
 	mutex_lock(&cs->lock);
 	if (cs->on)
@@ -1541,6 +1792,8 @@ static int consys_resume(struct device *dev)
 
 	mutex_lock(&cs->lock);
 	consys_wmt_resume(cs);
+	if (cs->reset_held)
+		mod_delayed_work(system_wq, &cs->reset_release_work, 0);
 	mutex_unlock(&cs->lock);
 	return 0;
 }

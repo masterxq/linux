@@ -54,6 +54,30 @@ struct connac1_gps_info {
 	bool co_clock;			/* the consys shares the PMIC 26 MHz clock (co-clock) */
 };
 
+/* the functions of the consys, in the order a chip reset stops and restarts them */
+enum connac1_func {
+	CONNAC1_FUNC_WIFI,
+	CONNAC1_FUNC_BT,
+	CONNAC1_FUNC_GPS,
+	CONNAC1_FUNC_NUM
+};
+
+/**
+ * struct connac1_reset_ops - chip reset callbacks of a function driver
+ * @stop: the consys firmware is dead and the consys is about to be switched off: stop using
+ *	it and switch the function off (connac1_*_off(), which no longer talks to the consys).
+ *	connac1_*_on() fails with -EBUSY from now on until @start.
+ * @start: the consys is off and may be switched on again: bring the function back if it was
+ *	on. After a reset that came too soon after earlier ones this is called late.
+ *
+ * Both are called in process context from the reset worker, never concurrently, without a
+ * lock of the consys held.
+ */
+struct connac1_reset_ops {
+	void (*stop)(void *priv);
+	void (*start)(void *priv);
+};
+
 #if IS_ENABLED(CONFIG_MTK_CONNAC1_CONSYS)
 struct consys *connac1_get(struct device *dev);
 void connac1_put(struct consys *cs);
@@ -68,6 +92,10 @@ int connac1_gps_on(struct consys *cs, const struct connac1_gps_ops *ops, void *p
 void connac1_gps_off(struct consys *cs);
 int connac1_gps_send(struct consys *cs, const u8 *data, size_t len);
 size_t connac1_gps_max_payload(void);
+int connac1_reset_register(struct consys *cs, enum connac1_func func,
+			   const struct connac1_reset_ops *ops, void *priv);
+void connac1_reset_unregister(struct consys *cs, enum connac1_func func);
+bool connac1_reset(struct consys *cs, const char *reason);
 #else
 static inline struct consys *connac1_get(struct device *dev)
 {
@@ -105,6 +133,16 @@ static inline int connac1_gps_send(struct consys *cs, const u8 *data, size_t len
 static inline size_t connac1_gps_max_payload(void)
 {
 	return 0;
+}
+static inline int connac1_reset_register(struct consys *cs, enum connac1_func func,
+					 const struct connac1_reset_ops *ops, void *priv)
+{
+	return -ENODEV;
+}
+static inline void connac1_reset_unregister(struct consys *cs, enum connac1_func func) { }
+static inline bool connac1_reset(struct consys *cs, const char *reason)
+{
+	return false;
 }
 #endif
 

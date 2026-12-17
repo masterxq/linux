@@ -883,7 +883,7 @@ void consys_wmt_close(struct consys *cs)
 
 	WRITE_ONCE(w->async, false);
 	/* like the vendor power-off (wmt_lib_ps_disable()): the MCU is awake when the power goes */
-	if (w->irq_on && w->asleep) {
+	if (w->irq_on && w->asleep && !READ_ONCE(w->dead)) {
 		mutex_lock(&w->stp_lock);
 		if (psm_wake_locked(cs))
 			dev_warn(cs->dev, "consys did not wake up before power-off\n");
@@ -924,6 +924,16 @@ void consys_wmt_close(struct consys *cs)
 	w->ready = false;
 	w->asleep = false;
 	w->wifi_users = 0;
+	WRITE_ONCE(w->dead, false);
+}
+
+/*
+ * Chip reset: the firmware does not answer any more. Until the power-off nothing is sent and
+ * nothing waits for an event, so that the functions go off without the event timeouts.
+ */
+void consys_wmt_dead(struct consys *cs)
+{
+	WRITE_ONCE(cs->wmt.dead, true);
 }
 
 /* ---------------------------------------------------------------- STP */
@@ -1053,6 +1063,8 @@ static int stp_retransmit(struct consys_wmt *w)
 	unsigned int seq;
 	int ret;
 
+	if (READ_ONCE(w->dead))
+		return -ESHUTDOWN;
 	if (w->retries >= STP_RETRY_LIMIT)
 		return -ETIMEDOUT;
 	w->retries++;
@@ -1083,6 +1095,13 @@ static int stp_rx_byte(struct consys_wmt *w, u8 *c, unsigned long deadline)
 		int ret;
 
 		ret = btif_rx(w, c, 1, retx ? w->retx_at : deadline);
+		/*
+		 * Nothing came back after the last retransmission either: the link is gone for
+		 * all functions. Whoever notices first asks for the chip reset.
+		 */
+		if (ret == -ETIMEDOUT && w->full && stp_unacked(w) &&
+		    w->retries >= STP_RETRY_LIMIT && READ_ONCE(w->async) && !READ_ONCE(w->dead))
+			connac1_reset(container_of(w, struct consys, wmt), "STP_NO_ACK");
 		if (ret != -ETIMEDOUT || !retx)
 			return ret;
 		ret = stp_retransmit(w);
@@ -1405,6 +1424,8 @@ static int wmt_xfer(struct consys *cs, const char *name, const u8 *cmd, size_t c
 	struct consys_wmt *w = &cs->wmt;
 	int ret;
 
+	if (READ_ONCE(w->dead))
+		return -ESHUTDOWN;
 	w->err_step = name;
 	wmt_trc(w, 'M', name, NULL, 0, 0);
 	/* BT or GNSS data may fill the STP window */
@@ -1903,6 +1924,8 @@ static int psm_wake_locked(struct consys *cs)
 
 	if (!w->asleep)
 		return 0;
+	if (READ_ONCE(w->dead))
+		return -ESHUTDOWN;
 	psm_disarm(w);
 	w->quiet = true;
 	w->err_step = "wakeup";
@@ -2119,7 +2142,7 @@ static int wmt_func_ctrl(struct consys *cs, const struct wmt_func *f, bool on, c
 	/* no more frames to the function driver from here on */
 	wmt_func_receiver(w, f->type, NULL, NULL);
 	ret = 0;
-	if (*state)
+	if (*state && !READ_ONCE(w->dead))
 		ret = WMT(f->off, c_func, e_func, 0, wmt_evt_timeout());
 	*state = false;
 	if (ret)
@@ -2162,7 +2185,7 @@ int connac1_bt_send(struct consys *cs, u8 pkt_type, const u8 *data, size_t len)
 	int ret;
 
 	mutex_lock(&w->stp_lock);
-	if (!READ_ONCE(w->async) || !w->bt_on || !w->full) {
+	if (!READ_ONCE(w->async) || !w->bt_on || !w->full || READ_ONCE(w->dead)) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -2202,7 +2225,7 @@ int connac1_gps_send(struct consys *cs, const u8 *data, size_t len)
 	if (!len || len > CONSYS_STP_PAYLOAD)
 		return -EINVAL;
 	mutex_lock(&w->stp_lock);
-	if (!READ_ONCE(w->async) || !w->gps_on || !w->full) {
+	if (!READ_ONCE(w->async) || !w->gps_on || !w->full || READ_ONCE(w->dead)) {
 		ret = -ENODEV;
 		goto out;
 	}
