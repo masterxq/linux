@@ -54,7 +54,9 @@ struct btmtkstp_dev {
 	struct hci_dev *hdev;
 	struct consys *cs;
 	struct btmtkstp_sco *sco;	/* NULL without the SCO packet interface */
+	struct mutex lock;		/* open, close and chip reset: on, reset */
 	bool on;
+	bool reset;			/* switched off by a chip reset under the open device */
 
 	struct sk_buff_head txq;
 	struct work_struct tx_work;
@@ -221,19 +223,19 @@ static int btmtkstp_open(struct hci_dev *hdev)
 	struct btmtkstp_dev *bdev = hci_get_drvdata(hdev);
 	int ret;
 
+	mutex_lock(&bdev->lock);
 	ret = connac1_bt_on(bdev->cs, &btmtkstp_ops, bdev);
-	if (ret) {
+	if (ret)
 		bt_dev_err(hdev, "BT function on failed: %d", ret);
-		return ret;
-	}
-	bdev->on = true;
-	return 0;
+	else
+		bdev->on = true;
+	mutex_unlock(&bdev->lock);
+	return ret;
 }
 
-static int btmtkstp_close(struct hci_dev *hdev)
+/* bdev->lock held */
+static void btmtkstp_off(struct btmtkstp_dev *bdev)
 {
-	struct btmtkstp_dev *bdev = hci_get_drvdata(hdev);
-
 	/* before BT off: the packet interface is only reachable while the function is on */
 	btmtkstp_sco_stop(bdev->sco);
 	cancel_work_sync(&bdev->tx_work);
@@ -245,8 +247,55 @@ static int btmtkstp_close(struct hci_dev *hdev)
 	/* the receive callback is gone now */
 	kfree_skb(bdev->rx_skb);
 	bdev->rx_skb = NULL;
+}
+
+static int btmtkstp_close(struct hci_dev *hdev)
+{
+	struct btmtkstp_dev *bdev = hci_get_drvdata(hdev);
+
+	mutex_lock(&bdev->lock);
+	btmtkstp_off(bdev);
+	bdev->reset = false;
+	mutex_unlock(&bdev->lock);
 	return 0;
 }
+
+/*
+ * Chip reset: the controller is gone with all its state. The function goes off here; the HCI
+ * device stays open until the consys may be switched on again, then the core closes and
+ * reopens it as after a hardware error of the controller, which runs the setup again and
+ * tells the user space that the adapter was off.
+ */
+static void btmtkstp_reset_stop(void *priv)
+{
+	struct btmtkstp_dev *bdev = priv;
+
+	mutex_lock(&bdev->lock);
+	if (bdev->on) {
+		btmtkstp_off(bdev);
+		bdev->reset = true;
+		bt_dev_warn(bdev->hdev, "off (chip reset)");
+	}
+	mutex_unlock(&bdev->lock);
+}
+
+static void btmtkstp_reset_start(void *priv)
+{
+	struct btmtkstp_dev *bdev = priv;
+	bool reset;
+
+	mutex_lock(&bdev->lock);
+	reset = bdev->reset;
+	bdev->reset = false;
+	mutex_unlock(&bdev->lock);
+	if (reset)
+		hci_reset_dev(bdev->hdev);
+}
+
+static const struct connac1_reset_ops btmtkstp_reset_ops = {
+	.stop = btmtkstp_reset_stop,
+	.start = btmtkstp_reset_start,
+};
 
 static int btmtkstp_flush(struct hci_dev *hdev)
 {
@@ -414,6 +463,7 @@ static int btmtkstp_probe(struct platform_device *pdev)
 	if (!bdev)
 		return -ENOMEM;
 	bdev->dev = dev;
+	mutex_init(&bdev->lock);
 	skb_queue_head_init(&bdev->txq);
 	INIT_WORK(&bdev->tx_work, btmtkstp_tx_work);
 
@@ -478,6 +528,9 @@ static int btmtkstp_probe(struct platform_device *pdev)
 		dev_err(dev, "registering the HCI device failed: %d\n", ret);
 		goto err_free;
 	}
+	ret = connac1_reset_register(bdev->cs, CONNAC1_FUNC_BT, &btmtkstp_reset_ops, bdev);
+	if (ret)
+		dev_warn(dev, "no chip reset handling: %d\n", ret);
 	dev_info(dev, "MediaTek CONNAC1 Bluetooth over STP, %s\n", hdev->name);
 	return 0;
 
@@ -492,6 +545,7 @@ static void btmtkstp_remove(struct platform_device *pdev)
 {
 	struct btmtkstp_dev *bdev = platform_get_drvdata(pdev);
 
+	connac1_reset_unregister(bdev->cs, CONNAC1_FUNC_BT);
 	/* closes the device (BT off) if it is open */
 	hci_unregister_dev(bdev->hdev);
 	hci_free_dev(bdev->hdev);
