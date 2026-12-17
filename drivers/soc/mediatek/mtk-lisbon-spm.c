@@ -501,8 +501,13 @@ static u32 mt6785_spm_wake_events(struct seq_file *s)
 
 /*
  * PCM timer ticks until the next alarm of the RTC behind the alarm timers, 0 without one. The RTC
- * counts whole seconds and the alarm fires when the seconds counter reaches it, so the result is
- * never before the alarm and at most one second after it.
+ * counts whole seconds. The alarm is programmed with the seconds of its expiry and the MT6359
+ * raises the interrupt at the end of that second, when the counter moves on; the time read here
+ * lacks the fraction of the running second. Counting whole seconds from the time read to the
+ * second after the alarm second ends the sleep never before the alarm interrupt and less than one
+ * second after it. Counting to the expiry itself ended it up to a second early whenever the
+ * RTC moved on between the alarm timers programming the alarm and this function: a wake-up
+ * without an interrupt of any device, ahead of the alarm.
  */
 static u64 mt6785_spm_rtc_alarm_ticks(void)
 {
@@ -510,7 +515,7 @@ static u64 mt6785_spm_rtc_alarm_ticks(void)
 	struct timerqueue_node *next;
 	struct rtc_time tm;
 	ktime_t expires = 0;
-	s64 ms;
+	s64 secs;
 
 	if (!rtc)
 		return 0;
@@ -523,11 +528,11 @@ static u64 mt6785_spm_rtc_alarm_ticks(void)
 	if (!expires || rtc_read_time(rtc, &tm))
 		return 0;
 
-	ms = ktime_ms_delta(expires, rtc_tm_to_ktime(tm));
-	if (ms <= 0)
+	secs = ktime_divns(expires, NSEC_PER_SEC) + 1 - rtc_tm_to_time64(&tm);
+	if (secs <= 0)
 		return 1;
 
-	return mul_u64_u32_div(ms, PCM_32K_HZ, MSEC_PER_SEC);
+	return secs * PCM_32K_HZ;
 }
 
 static int mt6785_spm_begin(suspend_state_t state)
@@ -750,6 +755,17 @@ static void mt6785_spm_finish(void)
 		last.req_sta[2], last.req_sta[3], last.req_sta[4], last.sspm_suspend,
 		last.sspm_resume);
 	pr_info("power status at entry 0x%08x 0x%08x\n", last.pwr_status, last.pwr_status_2nd);
+	/*
+	 * The sleep ended at the RTC alarm without the interrupt of the RTC: with the 26 MHz clock
+	 * off the interrupt of the PMIC reaches the SoC late. Whoever asks what woke the system
+	 * finds the RTC, as with the interrupt.
+	 */
+	if (last.rtc_alarm) {
+		struct rtc_device *rtc = alarmtimer_get_rtcdev();
+
+		if (rtc && rtc->dev.parent)
+			pm_wakeup_event(rtc->dev.parent, 0);
+	}
 	if (last.gap_min)
 		pm_pr_dbg("shortest wake-up to sleep %llu us\n",
 			  div_u64(last.gap_min * USEC_PER_SEC, arch_timer_get_rate()));
