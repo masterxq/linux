@@ -893,6 +893,16 @@ config CHARGER_SGM41542
 	help
 	  Say Y to enable support for the SGM41542 battery charger.
 
+config CHARGER_SC8551
+	tristate "Southchip SC8551A charge pump driver"
+	depends on I2C
+	depends on THERMAL || !THERMAL
+	select REGMAP_I2C
+	help
+	  Say Y to enable support for the Southchip SC8551A 2:1 charge pump.
+	  One or two pumps charge a battery directly from a USB PD source with
+	  a programmable supply (PPS), next to a conventional charger.
+
 config CHARGER_SMB347
 	tristate "Summit Microelectronics SMB3XX Battery Charger"
 	depends on I2C

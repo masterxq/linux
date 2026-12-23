@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/southchip,sc8551a.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Southchip SC8551A charge pump
+
+maintainers:
+  - masterxq <masterxq@users.noreply.github.com>
+
+description:
+  The SC8551A halves its input voltage and doubles the current to charge a
+  single cell battery. It does not regulate the current, the input voltage has
+  to follow the battery. It is therefore used with a USB PD source that offers
+  a programmable supply (PPS), next to a conventional charger. Two pumps can
+  share the current; the primary one senses the battery voltage and describes
+  how the battery is charged.
+
+properties:
+  compatible:
+    const: southchip,sc8551a
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  southchip,secondary:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Pump that shares the current with this one.
+
+  southchip,pps-source:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      USB Type-C port controller of the port that feeds the pumps. Marks the
+      primary pump.
+
+  southchip,main-charger:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Conventional charger of the same battery and port.
+
+  southchip,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Fuel gauge of the battery.
+
+  southchip,voltage-current-limits:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    minItems: 1
+    maxItems: 6
+    items:
+      items:
+        - description: battery voltage up to which the current is allowed, in uV
+        - description: battery current in uA
+    description:
+      Charge current by battery voltage under load, ascending. The last
+      voltage is the constant charge voltage.
+
+  southchip,temperature-current-limits:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    minItems: 1
+    maxItems: 6
+    items:
+      items:
+        - description: battery temperature up to which the current is allowed, in degC
+        - description: battery current in uA, 0 for no direct charging
+    description:
+      Charge current by battery temperature, ascending. There is no direct
+      charging above the last temperature.
+
+  "#cooling-cells":
+    const: 2
+    description: The primary pump lowers the battery current in steps of 500 mA.
+
+required:
+  - compatible
+  - reg
+
+dependentRequired:
+  southchip,pps-source:
+    - southchip,main-charger
+    - southchip,fuel-gauge
+    - southchip,voltage-current-limits
+    - southchip,temperature-current-limits
+  southchip,secondary:
+    - southchip,pps-source
+
+allOf:
+  - $ref: /schemas/thermal/thermal-cooling-devices.yaml#
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        charge-pump@65 {
+            compatible = "southchip,sc8551a";
+            reg = <0x65>;
+            interrupts-extended = <&pio 34 IRQ_TYPE_EDGE_FALLING>;
+            southchip,secondary = <&pump2>;
+            southchip,pps-source = <&tcpc>;
+            southchip,main-charger = <&charger>;
+            southchip,fuel-gauge = <&gauge>;
+            southchip,voltage-current-limits = <4360000 6000000>, <4430000 4000000>;
+            southchip,temperature-current-limits = <10 0>, <40 6000000>, <45 3000000>;
+            #cooling-cells = <2>;
+        };
+
+        pump2: charge-pump@66 {
+            compatible = "southchip,sc8551a";
+            reg = <0x66>;
+            interrupts-extended = <&pio 30 IRQ_TYPE_EDGE_FALLING>;
+        };
+    };
+...
