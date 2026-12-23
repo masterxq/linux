@@ -208,6 +208,11 @@ struct mt6360_chg_info {
 	u32 mivr_def;
 	u32 src_ua;
 	u32 src_uv;
+	/* one log line once the input has settled */
+	struct delayed_work report_work;
+	atomic_t report_changes;
+	unsigned long report_last;
+	bool report_on;
 };
 
 enum mt6360_iinlmtsel {
@@ -876,6 +881,7 @@ static const struct regulator_desc mt6360_otg_rdesc = {
 };
 
 static void mt6360_chg_src_set(struct mt6360_chg_info *mci, u32 src_ua, u32 src_uv, bool force);
+static void mt6360_chg_report(struct mt6360_chg_info *mci);
 static u32 mt6360_chg_bc12_aicr(struct mt6360_chg_info *mci);
 
 static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
@@ -930,9 +936,6 @@ static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
 		/* without a Type-C current the input limit follows the BC1.2 result */
 		mutex_lock(&mci->lim_lock);
 		mt6360_chg_src_set(mci, mci->src_ua, mci->src_uv, true);
-		if (!mci->src_ua)
-			dev_info(mci->dev, "BC1.2 type %d: input current limit %u uA\n",
-				 mci->psy_usb_type, mt6360_chg_bc12_aicr(mci));
 		mutex_unlock(&mci->lim_lock);
 		power_supply_changed(mci->psy);
 	}
@@ -954,7 +957,9 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
 		dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy is same(%d)\n", pwr_rdy);
 		goto out;
 	}
-	mci->pwr_rdy = pwr_rdy;
+	WRITE_ONCE(mci->pwr_rdy, pwr_rdy);
+	atomic_inc(&mci->report_changes);
+	mt6360_chg_report(mci);
 	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
 	if (!pwr_rdy) {
 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
@@ -1376,6 +1381,9 @@ static int mt6360_chg_cool_set_cur(struct thermal_cooling_device *cdev, unsigned
 	if (state != mci->cool_state) {
 		WRITE_ONCE(mci->cool_state, state);
 		ret = mt6360_chg_write_limits(mci);
+		if (!ret)
+			dev_info_ratelimited(mci->dev, "cooling step %lu: charge current up to %u mA\n",
+					     state, mt6360_chg_eff_ichg(mci) / 1000);
 	}
 	mutex_unlock(&mci->lim_lock);
 	return ret;
@@ -1531,6 +1539,68 @@ static u32 mt6360_chg_bc12_aicr(struct mt6360_chg_info *mci)
 	}
 }
 
+/* time for the BC1.2 detection and the PD contract */
+#define MT6360_REPORT_SETTLE_MS		2000
+/* a loose contact gets one line per interval */
+#define MT6360_REPORT_INTERVAL_MS	30000
+
+static void mt6360_chg_report(struct mt6360_chg_info *mci)
+{
+	unsigned int delay = MT6360_REPORT_SETTLE_MS;
+
+	if (mci->report_last &&
+	    time_before(jiffies, mci->report_last + msecs_to_jiffies(3 * MT6360_REPORT_SETTLE_MS)))
+		delay = MT6360_REPORT_INTERVAL_MS;
+	/* not restarted by further changes */
+	queue_delayed_work(system_freezable_wq, &mci->report_work, msecs_to_jiffies(delay));
+}
+
+static const char *mt6360_chg_src_name(struct mt6360_chg_info *mci)
+{
+	if (mci->src_ua)
+		return mci->src_uv > MT6360_SRC_HV_MIN_UV ? "USB PD" : "USB Type-C";
+	switch (mci->psy_usb_type) {
+	case POWER_SUPPLY_USB_TYPE_DCP:
+		return "dedicated charging port";
+	case POWER_SUPPLY_USB_TYPE_CDP:
+		return "charging downstream port";
+	case POWER_SUPPLY_USB_TYPE_SDP:
+		return "USB host";
+	default:
+		return "unknown source";
+	}
+}
+
+static void mt6360_chg_report_work(struct work_struct *work)
+{
+	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
+						   struct mt6360_chg_info, report_work);
+	union power_supply_propval aicr = {}, mivr = {};
+	char offer[32] = "";
+	int changes;
+	bool on;
+
+	guard(mutex)(&mci->lim_lock);
+	changes = atomic_xchg(&mci->report_changes, 0);
+	on = (READ_ONCE(mci->pwr_rdy) || mci->src_ua) && !READ_ONCE(mci->otg_on);
+	if (!on && !mci->report_on && changes < 2)
+		return;
+	mci->report_on = on;
+	mci->report_last = jiffies;
+	if (!on) {
+		dev_info(mci->dev, "charger removed (input switched %d times)\n", changes);
+		return;
+	}
+	mt6360_charger_get_aicr(mci, &aicr);
+	mt6360_charger_get_mivr(mci, &mivr);
+	/* only a Type-C port or a PD contract tell what the source supplies */
+	if (mci->src_ua)
+		snprintf(offer, sizeof(offer), " %u mV, %u mA", mci->src_uv / 1000,
+			 mci->src_ua / 1000);
+	dev_info(mci->dev, "charger: %s%s; input limit %d mA, at least %d mV (input switched %d times)\n",
+		 mt6360_chg_src_name(mci), offer, aicr.intval / 1000, mivr.intval / 1000, changes);
+}
+
 /*
  * Input current limit and MIVR for the current limit and voltage of the input
  * source (0 = not known): AICR follows the source, MIVR sits 1.2 V below a
@@ -1541,6 +1611,7 @@ static u32 mt6360_chg_bc12_aicr(struct mt6360_chg_info *mci)
 static void mt6360_chg_src_set(struct mt6360_chg_info *mci, u32 src_ua, u32 src_uv, bool force)
 {
 	union power_supply_propval aicr, mivr;
+	bool report;
 	int ret;
 
 	lockdep_assert_held(&mci->lim_lock);
@@ -1561,11 +1632,15 @@ static void mt6360_chg_src_set(struct mt6360_chg_info *mci, u32 src_ua, u32 src_
 		return;
 	}
 
-	if (src_ua != mci->src_ua || src_uv != mci->src_uv)
-		dev_info(mci->dev, "input source %u uV, %u uA: AICR %d uA, MIVR %d uV\n",
-			 src_uv, src_ua, aicr.intval, mivr.intval);
+	dev_dbg(mci->dev, "input source %u uV, %u uA: AICR %d uA, MIVR %d uV\n",
+		src_uv, src_ua, aicr.intval, mivr.intval);
+	/* not every voltage step of a programmable supply */
+	report = force || src_ua != mci->src_ua ||
+		 (src_uv > MT6360_SRC_HV_MIN_UV) != (mci->src_uv > MT6360_SRC_HV_MIN_UV);
 	mci->src_ua = src_ua;
 	mci->src_uv = src_uv;
+	if (report)
+		mt6360_chg_report(mci);
 }
 
 static void mt6360_chg_src_work(struct work_struct *work)
@@ -1684,6 +1759,9 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	mutex_init(&mci->chgdet_lock);
 	mutex_init(&mci->lim_lock);
 	platform_set_drvdata(pdev, mci);
+	ret = devm_delayed_work_autocancel(&pdev->dev, &mci->report_work, mt6360_chg_report_work);
+	if (ret)
+		return ret;
 	ret = devm_work_autocancel(&pdev->dev, &mci->chrdet_work, mt6360_chrdet_work);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to set delayed work\n");

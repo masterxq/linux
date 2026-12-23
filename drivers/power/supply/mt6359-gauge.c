@@ -192,6 +192,11 @@ struct mt6359_gauge {
 	int thr_start;
 	int thr_end;
 	bool thr_hold;			/* charging held off by the thresholds */
+	/* start of the time on external power, for the summary at its end */
+	bool ext_on;
+	s32 ext_car;
+	int ext_cap;
+	ktime_t ext_t;
 	int sleep_cv_uv;		/* charge voltage to restore after sleep */
 	struct dentry *debugfs;
 };
@@ -694,12 +699,33 @@ static void mt6359_gauge_apply_hold(struct mt6359_gauge *g, bool hold)
 	power_supply_put(chg);
 }
 
+/* One line when external power comes and one when it goes. Lock held. */
+static void mt6359_gauge_report_supply(struct mt6359_gauge *g, s32 car, int cap, bool supplied)
+{
+	s64 s;
+
+	if (supplied == g->ext_on)
+		return;
+	g->ext_on = supplied;
+	if (supplied) {
+		g->ext_car = car;
+		g->ext_cap = cap;
+		g->ext_t = ktime_get_boottime();
+		dev_info(g->dev, "on external power at %d %%\n", cap);
+		return;
+	}
+	s = ktime_ms_delta(ktime_get_boottime(), g->ext_t) / MSEC_PER_SEC;
+	dev_info(g->dev, "on battery: %lld mAh charged in %lld:%02lld min, %d -> %d %%\n",
+		 div_s64(mt6359_gauge_uah(g, mt6359_gauge_car_delta(car, g->ext_car)), 1000),
+		 s / 60, s % 60, g->ext_cap, cap);
+}
+
 static void mt6359_gauge_work(struct work_struct *work)
 {
 	struct mt6359_gauge *g = container_of(to_delayed_work(work),
 					      struct mt6359_gauge, work);
 	struct mt6359_gauge_sample s;
-	bool changed = false, thr_used = false, hold = false;
+	bool changed = false, thr_used = false, thr_old, hold = false;
 	int status, cap, full_uah;
 	ktime_t t;
 	s64 ms;
@@ -738,13 +764,17 @@ static void mt6359_gauge_work(struct work_struct *work)
 			mt6359_gauge_check_full(g, &s);
 		mt6359_gauge_check_low(g, &s);
 
-		hold = g->thr_hold;
+		thr_old = g->thr_hold;
 		mt6359_gauge_check_thresholds(g, mt6359_gauge_cap_clamped(g, s.car),
 					      status != POWER_SUPPLY_STATUS_DISCHARGING);
-		thr_used = hold || g->thr_hold;
+		thr_used = thr_old || g->thr_hold;
 		hold = g->thr_hold;
 
 		cap = mt6359_gauge_ui_cap(g, s.car);
+		mt6359_gauge_report_supply(g, s.car, cap, status != POWER_SUPPLY_STATUS_DISCHARGING);
+		if (thr_used && hold != thr_old)
+			dev_info(g->dev, "charge threshold: charging %s at %d %%\n",
+				 hold ? "held" : "released", cap);
 		if (cap != g->last_cap || full_uah != g->full_uah) {
 			g->last_cap = cap;
 			changed = true;
