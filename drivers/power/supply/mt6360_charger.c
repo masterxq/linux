@@ -1474,6 +1474,7 @@ static int mt6360_chg_guard_init(struct mt6360_chg_info *mci)
 #define MT6360_SRC_HV_MIN_UV	5500000
 /* MIVR below the contract voltage, vendor PD_VBUS_IR_DROP_THRESHOLD */
 #define MT6360_SRC_IR_DROP_UV	1200000
+#define MT6360_SRC_UV_STEP	500000
 /* highest MIVR taken over from the boot loader, vendor min_charger_voltage */
 #define MT6360_MIVR_DEF_MAX	4600000
 
@@ -1553,6 +1554,12 @@ static void mt6360_chg_src_work(struct work_struct *work)
 			if (!power_supply_get_property(src, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) &&
 			    val.intval > 0)
 				src_uv = val.intval;
+			/*
+			 * A programmable supply moves in steps of 20 mV: MIVR
+			 * does not need to follow each of them.
+			 */
+			if (src_uv > MT6360_SRC_HV_MIN_UV)
+				src_uv = rounddown(src_uv, MT6360_SRC_UV_STEP);
 		}
 		power_supply_put(src);
 	}
