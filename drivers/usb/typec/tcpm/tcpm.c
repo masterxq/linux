@@ -1117,6 +1117,14 @@ static void tcpm_ams_finish(struct tcpm_port *port)
 {
 	tcpm_log(port, "AMS %s finished", tcpm_ams_str[port->ams]);
 
+	/*
+	 * tcpm_pd_transmit() drops the port lock, so the partner may be gone by
+	 * the time the AMS ends. The CC lines then belong to the connection
+	 * detection: driving Rp here would stop DRP toggling for good.
+	 */
+	if (!port->attached)
+		goto done;
+
 	if (port->pd_capable && port->pwr_role == TYPEC_SOURCE) {
 		if (port->negotiated_rev >= PD_REV30)
 			tcpm_set_cc(port, SINK_TX_OK);
@@ -1126,6 +1134,7 @@ static void tcpm_ams_finish(struct tcpm_port *port)
 		tcpm_set_cc(port, tcpm_rp_cc(port));
 	}
 
+done:
 	port->in_ams = false;
 	port->ams = NONE_AMS;
 }
