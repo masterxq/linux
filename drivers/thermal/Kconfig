@@ -477,6 +477,17 @@ source "drivers/thermal/spacemit/Kconfig"
 
 source "drivers/thermal/tegra/Kconfig"
 
+config MT6359_BATTERY_THERMAL
+	tristate "MediaTek MT6359 battery thermistor"
+	depends on MFD_MT6397
+	depends on MEDIATEK_MT6359_AUXADC || COMPILE_TEST
+	depends on IIO && POWER_SUPPLY && THERMAL_OF
+	help
+	  Battery temperature from the thermistor input of the MT6359 PMIC. The
+	  PMIC compares it with the trip points of the thermal zone on its own
+	  and wakes the system from sleep when one is crossed while a charger
+	  is connected.
+
 config GENERIC_ADC_THERMAL
 	tristate "Generic ADC based thermal sensor"
 	depends on IIO
