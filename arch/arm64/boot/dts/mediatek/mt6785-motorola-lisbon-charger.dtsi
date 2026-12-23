@@ -89,22 +89,6 @@
 			<3459563 0>;
 	};
 
-	battery_ntc: thermal-sensor-battery {
-		compatible = "generic-adc-thermal";
-		#thermal-sensor-cells = <0>;
-		#io-channel-cells = <0>;
-		io-channels = <&pmic_adc MT6359_AUXADC_BAT_TEMP>;
-		io-channel-names = "sensor-channel";
-		/* mC, mV: V = 2800 mV * R / (R + 24 kOhm), R from the NTC table */
-		temperature-lookup-table = <
-			(-40000) 2494  (-35000) 2410  (-30000) 2311  (-25000) 2198
-			(-20000) 2071  (-15000) 1935  (-10000) 1790  (-5000) 1639
-			0 1488  5000 1340  10000 1197  15000 1062
-			20000 938  25000 824  30000 720  35000 629
-			40000 548  45000 476  50000 414  55000 359
-			60000 312  65000 273  70000 238>;
-	};
-
 	thermal-zones {
 		battery_thermal: battery-thermal {
 			polling-delay = <10000>;
@@ -112,6 +96,35 @@
 			thermal-sensors = <&battery_ntc>;
 
 			trips {
+				/*
+				 * Borders of the charging zones with the hysteresis of the
+				 * charger driver. The PMIC watches them and wakes the system
+				 * while charging.
+				 */
+				battery-cold {
+					temperature = <2000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				battery-cool {
+					temperature = <12000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				battery-warm {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				battery-charge-stop {
+					temperature = <52000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
 				/* Notification only, no shutdown */
 				battery-hot {
 					temperature = <60000>;
@@ -197,6 +210,22 @@
 };
 
 &pmic {
+	battery_ntc: battery-thermal-sensor {
+		compatible = "mediatek,mt6359-battery-thermal";
+		#thermal-sensor-cells = <0>;
+		#io-channel-cells = <0>;
+		io-channels = <&pmic_adc MT6359_AUXADC_BAT_TEMP>;
+		io-channel-names = "sensor-channel";
+		/* mC, mV: V = 2800 mV * R / (R + 24 kOhm), R from the NTC table */
+		temperature-lookup-table = <
+			(-40000) 2494  (-35000) 2410  (-30000) 2311  (-25000) 2198
+			(-20000) 2071  (-15000) 1935  (-10000) 1790  (-5000) 1639
+			0 1488  5000 1340  10000 1197  15000 1062
+			20000 938  25000 824  30000 720  35000 629
+			40000 548  45000 476  50000 414  55000 359
+			60000 312  65000 273  70000 238>;
+	};
+
 	fuel_gauge: fuel-gauge {
 		compatible = "mediatek,mt6359-gauge";
 		io-channels = <&pmic_adc MT6359_AUXADC_BATADC>, <&battery_ntc>;
