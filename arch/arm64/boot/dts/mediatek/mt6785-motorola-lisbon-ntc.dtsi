@@ -134,6 +134,12 @@
 			thermal-sensors = <&ntc_bts>;
 
 			trips {
+				ntc_bts_charge: ntc-bts-charge {
+					temperature = <43000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				ntc_bts_flash: ntc-bts-flash {
 					temperature = <54000>;
 					hysteresis = <2000>;
@@ -148,6 +154,12 @@
 			};
 
 			cooling-maps {
+				map-bts-charge {
+					trip = <&ntc_bts_charge>;
+					cooling-device = <&mt6360_chg THERMAL_NO_LIMIT
+							  THERMAL_NO_LIMIT>;
+				};
+
 				map-bts-flash {
 					trip = <&ntc_bts_flash>;
 					cooling-device = <&flash_led 0 12>;

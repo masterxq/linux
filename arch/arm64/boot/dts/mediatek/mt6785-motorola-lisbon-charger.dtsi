@@ -8,6 +8,8 @@
  *  - Charge current by battery temperature: no charging below 0 degC, 2.4 A from 0 to 10 degC, 3 A
  *    from 10 to 45 degC, 2 A up to 4.2 V from 45 to 52 degC, no charging above 52 degC (enforced by
  *    the charger driver with 2 K hysteresis).
+ *  - Above 43 degC at the board NTC (BTS) the charge current is stepped down by 500 mA at a time,
+ *    down to 500 mA (the vendor regulates the same sensor to 44 degC).
  *  - Battery SB18C77775, Qmax 4815 mAh, OCV table at 25 degC.
  *  - NTC 10 kOhm, pull-up 24 kOhm to VBIF28 (2.8 V); VBIF28 must stay on.
  * Not described: MT6360 regulators (BUCK1/2 and LDO6/7 supply the DRAM, LDO2 the touch controller),
@@ -186,6 +188,10 @@
 			/* 45..52 degC */
 			mediatek,warm-charge-current-microamp = <2000000>;
 			mediatek,warm-charge-voltage-microvolt = <4200000>;
+			/* VBUS/5 and IBUS */
+			io-channels = <&mt6360_adc 1>, <&mt6360_adc 5>;
+			io-channel-names = "vbus", "ibus";
+			#cooling-cells = <2>;
 		};
 	};
 };
