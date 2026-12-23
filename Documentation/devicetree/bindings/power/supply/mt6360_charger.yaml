@@ -81,6 +81,21 @@ properties:
       as the USB Type-C port controller. The input current limit follows its
       current_max, and above 5.5 V MIVR is set 1.2 V below its voltage_now.
 
+  io-channels:
+    items:
+      - description: voltage at the charger input
+      - description: current into the charger input
+
+  io-channel-names:
+    items:
+      - const: vbus
+      - const: ibus
+
+  "#cooling-cells":
+    const: 2
+    description: The charger is a cooling device that lowers the charge
+      current in steps of 500 mA, down to 500 mA.
+
   usb-otg-vbus-regulator:
     type: object
     description: OTG boost regulator.
@@ -89,6 +104,9 @@ properties:
 
 required:
   - compatible
+
+allOf:
+  - $ref: /schemas/thermal/thermal-cooling-devices.yaml#
 
 additionalProperties: false
 

@@ -4,6 +4,7 @@
  */
 
 #include <linux/devm-helpers.h>
+#include <linux/iio/consumer.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -192,6 +193,13 @@ struct mt6360_chg_info {
 	u32 cv_req;
 	struct mt6360_chg_limit zone_lim[MT6360_ZONE_CNT];
 	enum mt6360_chg_zone zone;
+	/* charge_behaviour inhibit-charge */
+	bool host_inhibit;
+	/* thermal cooling device: state n takes n steps off the charge current */
+	unsigned long cool_state;
+	/* optional measurement of the charger input */
+	struct iio_channel *vbus;
+	struct iio_channel *ibus;
 	/* optional input source (USB Type-C port) */
 	struct fwnode_handle *src_fwnode;
 	struct notifier_block psy_nb;
@@ -519,12 +527,23 @@ static int mt6360_charger_set_ieoc(struct mt6360_chg_info *mci,
 				  sel << MT6360_IEOC_SHFT);
 }
 
-/* ICHG and CV in effect: the request, capped by the zone (off zones keep it) */
+#define MT6360_COOL_STEP_UA	500000
+#define MT6360_COOL_MIN_UA	500000
+
+/*
+ * ICHG and CV in effect: the request, capped by the zone (off zones keep it)
+ * and by the thermal cooling state
+ */
 static u32 mt6360_chg_eff_ichg(struct mt6360_chg_info *mci)
 {
 	u32 lim = mci->zone_lim[mci->zone].ichg;
+	u32 ichg = lim ? min(mci->ichg_req, lim) : mci->ichg_req;
+	u32 off = mci->cool_state * MT6360_COOL_STEP_UA;
 
-	return lim ? min(mci->ichg_req, lim) : mci->ichg_req;
+	if (!off)
+		return ichg;
+	/* cool_state is at most (ichg_max - MIN) / STEP, so this stays above MIN */
+	return min(ichg, mci->ichg_max - off);
 }
 
 static u32 mt6360_chg_eff_cv(struct mt6360_chg_info *mci)
@@ -594,6 +613,44 @@ static int mt6360_chg_request_aicr(struct mt6360_chg_info *mci,
 	return ret;
 }
 
+static int mt6360_chg_enforce(struct mt6360_chg_info *mci, bool zone_changed);
+
+/* Charging can be held off while the input keeps supplying the system */
+static int mt6360_chg_set_behaviour(struct mt6360_chg_info *mci, int behaviour)
+{
+	bool inhibit;
+	int ret = 0;
+
+	switch (behaviour) {
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+		inhibit = false;
+		break;
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		inhibit = true;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	mutex_lock(&mci->lim_lock);
+	if (inhibit == mci->host_inhibit) {
+		mutex_unlock(&mci->lim_lock);
+		return 0;
+	}
+	mci->host_inhibit = inhibit;
+	ret = mt6360_chg_enforce(mci, true);
+	mutex_unlock(&mci->lim_lock);
+	power_supply_changed(mci->psy);
+	return ret;
+}
+
+static int mt6360_chg_read_input(struct iio_channel *chan, union power_supply_propval *val)
+{
+	int ret = iio_read_channel_processed(chan, &val->intval);
+
+	return ret < 0 ? ret : 0;
+}
+
 static int mt6360_charger_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -638,6 +695,17 @@ static int mt6360_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		val->intval = mci->psy_usb_type;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = READ_ONCE(mci->host_inhibit) ?
+			      POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+			      POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		ret = mt6360_chg_read_input(mci->vbus, val);
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		ret = mt6360_chg_read_input(mci->ibus, val);
+		break;
 	default:
 		ret = -ENODATA;
 	}
@@ -673,6 +741,9 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
 		ret = mt6360_charger_set_ieoc(mci, val);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		ret = mt6360_chg_set_behaviour(mci, val->intval);
+		break;
 	default:
 		ret = -EINVAL;
 	}
@@ -690,6 +761,7 @@ static int mt6360_charger_property_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return 1;
 	default:
 		return 0;
@@ -709,7 +781,13 @@ static enum power_supply_property mt6360_charger_properties[] = {
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	/* the last MT6360_NUM_INPUT_PROPS need the ADC channels of the input */
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
 };
+
+#define MT6360_NUM_INPUT_PROPS	2
 
 static const struct power_supply_desc mt6360_charger_desc = {
 	.type			= POWER_SUPPLY_TYPE_USB,
@@ -718,6 +796,8 @@ static const struct power_supply_desc mt6360_charger_desc = {
 	.get_property		= mt6360_charger_get_property,
 	.set_property		= mt6360_charger_set_property,
 	.property_is_writeable	= mt6360_charger_property_is_writeable,
+	.charge_behaviours	= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+				  BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.usb_types		= BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 				  BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 				  BIT(POWER_SUPPLY_USB_TYPE_DCP) |
@@ -1121,7 +1201,7 @@ static u32 mt6360_chg_sel(int range, u32 val)
  */
 static int mt6360_chg_enforce(struct mt6360_chg_info *mci, bool zone_changed)
 {
-	bool en = mci->zone_lim[mci->zone].ichg;
+	bool en = mci->zone_lim[mci->zone].ichg && !mci->host_inhibit;
 	unsigned int ctrl2, ctrl4, ctrl7;
 	int ret;
 
@@ -1217,7 +1297,7 @@ static void mt6360_chg_guard_work(struct work_struct *work)
 	if (changed && !ret) {
 		if (mci->zone == MT6360_ZONE_UNKNOWN)
 			dev_warn(mci->dev, "battery temperature unknown: charging disabled\n");
-		else if (mci->chg_inhibit)
+		else if (!mci->zone_lim[zone].ichg)
 			dev_warn(mci->dev, "battery %d mC: %s zone, charging disabled\n",
 				 temp, mt6360_chg_zone_name[zone]);
 		else
@@ -1233,6 +1313,58 @@ static void mt6360_chg_guard_work(struct work_struct *work)
 	/* freezable: the I2C controller rejects transfers during system sleep */
 	queue_delayed_work(system_freezable_wq, &mci->guard_work,
 			   msecs_to_jiffies(MT6360_GUARD_PERIOD_MS));
+}
+
+static int mt6360_chg_cool_get_max(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	struct mt6360_chg_info *mci = cdev->devdata;
+
+	*state = (mci->ichg_max - min_t(u32, mci->ichg_max, MT6360_COOL_MIN_UA)) / MT6360_COOL_STEP_UA;
+	return 0;
+}
+
+static int mt6360_chg_cool_get_cur(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	struct mt6360_chg_info *mci = cdev->devdata;
+
+	*state = READ_ONCE(mci->cool_state);
+	return 0;
+}
+
+static int mt6360_chg_cool_set_cur(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	struct mt6360_chg_info *mci = cdev->devdata;
+	unsigned long max;
+	int ret = 0;
+
+	mt6360_chg_cool_get_max(cdev, &max);
+	if (state > max)
+		return -EINVAL;
+
+	mutex_lock(&mci->lim_lock);
+	if (state != mci->cool_state) {
+		WRITE_ONCE(mci->cool_state, state);
+		ret = mt6360_chg_write_limits(mci);
+	}
+	mutex_unlock(&mci->lim_lock);
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops mt6360_chg_cool_ops = {
+	.get_max_state = mt6360_chg_cool_get_max,
+	.get_cur_state = mt6360_chg_cool_get_cur,
+	.set_cur_state = mt6360_chg_cool_set_cur,
+};
+
+static int mt6360_chg_cool_init(struct mt6360_chg_info *mci)
+{
+	struct thermal_cooling_device *cdev;
+
+	if (!device_property_present(mci->dev, "#cooling-cells"))
+		return 0;
+	cdev = devm_thermal_of_cooling_device_register(mci->dev, 0, "mt6360-chg", mci,
+						       &mt6360_chg_cool_ops);
+	return PTR_ERR_OR_ZERO(cdev);
 }
 
 /*
@@ -1346,19 +1478,22 @@ static int mt6360_chg_guard_init(struct mt6360_chg_info *mci)
 #define MT6360_MIVR_DEF_MAX	4600000
 
 /*
- * Input current limit for a dedicated or charging downstream port found by
- * BC1.2 when the Type-C port reports no current: below the 1.5 A that BC1.2
- * allows for both (vendor: 2 A for an AC adapter, 1.5 A for a charging host).
- * A standard downstream port or an unknown source keeps the default.
+ * Input current limits (vendor values) for the port found by BC1.2 when the
+ * Type-C port reports no current. BC1.2 lets a dedicated charging port supply
+ * more than 1.5 A as long as it keeps its voltage up; an adapter that cannot
+ * is held at MIVR. A standard downstream port or an unknown source keeps the
+ * default.
  */
-#define MT6360_AICR_BC12_UA	1200000
+#define MT6360_AICR_DCP_UA	2000000
+#define MT6360_AICR_CDP_UA	1500000
 
 static u32 mt6360_chg_bc12_aicr(struct mt6360_chg_info *mci)
 {
 	switch (mci->psy_usb_type) {
 	case POWER_SUPPLY_USB_TYPE_DCP:
+		return max_t(u32, mci->aicr_def, MT6360_AICR_DCP_UA);
 	case POWER_SUPPLY_USB_TYPE_CDP:
-		return max_t(u32, mci->aicr_def, MT6360_AICR_BC12_UA);
+		return max_t(u32, mci->aicr_def, MT6360_AICR_CDP_UA);
 	default:
 		return mci->aicr_def;
 	}
@@ -1480,6 +1615,20 @@ static int mt6360_chg_src_init(struct mt6360_chg_info *mci)
 	return 0;
 }
 
+/* Input voltage and current are reported if the charger node names both channels */
+static int mt6360_chg_get_input_channels(struct mt6360_chg_info *mci)
+{
+	if (!device_property_present(mci->dev, "io-channels"))
+		return 0;
+	mci->vbus = devm_iio_channel_get(mci->dev, "vbus");
+	if (IS_ERR(mci->vbus))
+		return dev_err_probe(mci->dev, PTR_ERR(mci->vbus), "vbus channel\n");
+	mci->ibus = devm_iio_channel_get(mci->dev, "ibus");
+	if (IS_ERR(mci->ibus))
+		return dev_err_probe(mci->dev, PTR_ERR(mci->ibus), "ibus channel\n");
+	return 0;
+}
+
 static int mt6360_charger_probe(struct platform_device *pdev)
 {
 	struct mt6360_chg_info *mci;
@@ -1510,6 +1659,10 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, -ENODEV, "Failed to get parent regmap\n");
 
 	ret = mt6360_chg_guard_get_zone(mci);
+	if (ret)
+		return ret;
+
+	ret = mt6360_chg_get_input_channels(mci);
 	if (ret)
 		return ret;
 
@@ -1545,6 +1698,8 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 
 	memcpy(&mci->psy_desc, &mt6360_charger_desc, sizeof(mci->psy_desc));
 	mci->psy_desc.name = dev_name(&pdev->dev);
+	if (!mci->vbus)
+		mci->psy_desc.num_properties -= MT6360_NUM_INPUT_PROPS;
 	charger_cfg.drv_data = mci;
 	charger_cfg.fwnode = dev_fwnode(&pdev->dev);
 	mci->psy = devm_power_supply_register(&pdev->dev,
@@ -1570,6 +1725,10 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	ret = mt6360_chg_apply_limits(mci);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to apply charge limits\n");
+
+	ret = mt6360_chg_cool_init(mci);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "Failed to register the cooling device\n");
 
 	ret = mt6360_chg_irq_register(pdev);
 	if (ret)
