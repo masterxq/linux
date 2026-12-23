@@ -1153,6 +1153,7 @@ static void mt6360_chg_dump(struct mt6360_chg_info *mci, const char *when)
 
 #define MT6360_GUARD_PERIOD_MS	10000
 #define MT6360_GUARD_HYST_MC	2000
+#define MT6360_GUARD_SLEEP_MARGIN_MC	1000
 
 /* Zone of a battery temperature (mC); COOL and WARM include their outer boundary */
 static enum mt6360_chg_zone mt6360_chg_temp_zone(struct mt6360_chg_info *mci, int temp)
@@ -1259,16 +1260,35 @@ fail:
 }
 
 /*
+ * Before system sleep a temperature close to a border counts as the zone that
+ * allows less. Otherwise the thermal zone may already have seen the border
+ * crossed while the guard has not, and the next wakeup is the border after it.
+ */
+static int mt6360_chg_sleep_temp(struct mt6360_chg_info *mci, int temp)
+{
+	const struct mt6360_chg_limit *z = mci->zone_lim;
+	enum mt6360_chg_zone here = mt6360_chg_temp_zone(mci, temp);
+	int i;
+
+	for (i = -1; i <= 1; i += 2) {
+		int near = temp + i * MT6360_GUARD_SLEEP_MARGIN_MC;
+		enum mt6360_chg_zone zone = mt6360_chg_temp_zone(mci, near);
+
+		if (z[zone].ichg < z[here].ichg || z[zone].cv < z[here].cv)
+			return near;
+	}
+	return temp;
+}
+
+/*
  * Battery temperature guard: charging (CHG_EN) only within the
  * operating-range-celsius of the monitored battery, with the reduced limits
  * of the charger node inside its alert-celsius margins. The temperature comes
  * from the thermal zone named by mediatek,battery-thermal-zone; a failed read
  * stops charging.
  */
-static void mt6360_chg_guard_work(struct work_struct *work)
+static int mt6360_chg_guard_check(struct mt6360_chg_info *mci, bool sleep)
 {
-	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
-						   struct mt6360_chg_info, guard_work);
 	enum mt6360_chg_zone zone;
 	bool changed = false;
 	int temp, ret;
@@ -1284,6 +1304,8 @@ static void mt6360_chg_guard_work(struct work_struct *work)
 		zone = MT6360_ZONE_UNKNOWN;
 	} else {
 		mci->tz_failed = false;
+		if (sleep)
+			temp = mt6360_chg_sleep_temp(mci, temp);
 		zone = mt6360_chg_temp_zone(mci, temp);
 		if (zone != mci->zone && !mt6360_chg_zone_ok(mci, zone, temp))
 			zone = mci->zone;
@@ -1309,6 +1331,15 @@ static void mt6360_chg_guard_work(struct work_struct *work)
 
 	if (changed)
 		power_supply_changed(mci->psy);
+	return ret;
+}
+
+static void mt6360_chg_guard_work(struct work_struct *work)
+{
+	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
+						   struct mt6360_chg_info, guard_work);
+
+	mt6360_chg_guard_check(mci, false);
 
 	/* freezable: the I2C controller rejects transfers during system sleep */
 	queue_delayed_work(system_freezable_wq, &mci->guard_work,
@@ -1370,7 +1401,7 @@ static int mt6360_chg_cool_init(struct mt6360_chg_info *mci)
 /*
  * Look up the battery thermal zone before the probe touches any register or
  * registers the power supply: the zone usually appears later than the
- * charger (it needs the PMIC AUXADC and generic-adc-thermal), and a deferral
+ * charger (it needs the PMIC AUXADC and its thermal driver), and a deferral
  * after that point repeated the initial setting and the register dump.
  */
 static int mt6360_chg_guard_get_zone(struct mt6360_chg_info *mci)
@@ -1761,6 +1792,30 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * The guard is frozen during system sleep. The sensor wakes the system when the
+ * temperature reaches the next border; until then the limits set here apply.
+ */
+static int mt6360_charger_prepare(struct device *dev)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+
+	return mci->bat_tz ? mt6360_chg_guard_check(mci, true) : 0;
+}
+
+static void mt6360_charger_complete(struct device *dev)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+
+	if (mci->bat_tz)
+		mod_delayed_work(system_freezable_wq, &mci->guard_work, 0);
+}
+
+static const struct dev_pm_ops mt6360_charger_pm_ops = {
+	.prepare = pm_sleep_ptr(mt6360_charger_prepare),
+	.complete = pm_sleep_ptr(mt6360_charger_complete),
+};
+
 static const struct of_device_id __maybe_unused mt6360_charger_of_id[] = {
 	{ .compatible = "mediatek,mt6360-chg", },
 	{},
@@ -1777,6 +1832,7 @@ static struct platform_driver mt6360_charger_driver = {
 	.driver = {
 		.name = "mt6360-chg",
 		.of_match_table = mt6360_charger_of_id,
+		.pm = pm_sleep_ptr(&mt6360_charger_pm_ops),
 	},
 	.probe = mt6360_charger_probe,
 	.id_table = mt6360_charger_id,
