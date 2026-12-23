@@ -2,7 +2,8 @@
 /*
  * Motorola Moto G60s (lisbon): USB Type-C on the MT6360 port controller (I2C5 0x4e).
  *  - sink with USB PD, fixed 5 V / 3 A or 9 V / 2.22 A (about 20 W); the charger input current and
- *    MIVR follow the contract (mediatek,input-source)
+ *    MIVR follow the contract (mediatek,input-source). A programmable supply (PPS) is only used by
+ *    the charge pumps (pump.dtsi).
  *  - source 5 V / 1.5 A from the MT6360 OTG boost, USB host through the MTU3 role switch (device
  *    role whenever nothing else is attached)
  * The port driver (tcpci_mt6360) is a module; without it the MTU3 stays in the device role and the
@@ -50,8 +51,10 @@
 			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
 						      PDO_FIXED_DATA_SWAP |
 						      PDO_FIXED_USB_COMM)
-				     PDO_FIXED(9000, 2220, 0)>;
-			op-sink-microwatt = <15000000>;
+				     PDO_FIXED(9000, 2220, 0)
+				     PDO_PPS_APDO(5000, 10000, 3000)>;
+			/* also the least that can be requested from a programmable supply */
+			op-sink-microwatt = <7500000>;
 
 			port {
 				typec_con_hs: endpoint {

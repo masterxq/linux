@@ -3,7 +3,7 @@
  * Motorola Moto G60s (lisbon): NFC controller NXP PN557 on I2C3 @ 0x28.
  *
  *  - I2C3 pinmux = function 1 on GPIO55 (SCL3) / GPIO56 (SDA3), 400 kHz; the charge pumps on the
- *    same bus (0x65/0x66) are not described here
+ *    same bus (0x65/0x66) are described in mt6785-motorola-lisbon-pump.dtsi
  *  - IRQ GPIO31 (active high), VEN GPIO127, firmware download GPIO6; IRQ and CLK_REQ with
  *    pull-down
  *  - the 26 MHz reference clock comes from the clock output of the MT6382 bridge; the controller

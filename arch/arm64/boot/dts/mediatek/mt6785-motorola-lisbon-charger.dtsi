@@ -13,8 +13,8 @@
  *  - Battery SB18C77775, Qmax 4815 mAh, OCV table at 25 degC.
  *  - NTC 10 kOhm, pull-up 24 kOhm to VBIF28 (2.8 V); VBIF28 must stay on.
  * Not described: MT6360 regulators (BUCK1/2 and LDO6/7 supply the DRAM, LDO2 the touch controller),
- * MT6360 LEDs, BQ2597x charge pumps (I2C3 0x65/0x66). Type-C/PD and OTG are described in
- * mt6785-motorola-lisbon-typec.dtsi.
+ * MT6360 LEDs. Type-C/PD and OTG are described in mt6785-motorola-lisbon-typec.dtsi, the charge
+ * pumps in mt6785-motorola-lisbon-pump.dtsi.
  */
 
 #include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
@@ -197,7 +197,7 @@
 };
 
 &pmic {
-	fuel-gauge {
+	fuel_gauge: fuel-gauge {
 		compatible = "mediatek,mt6359-gauge";
 		io-channels = <&pmic_adc MT6359_AUXADC_BATADC>, <&battery_ntc>;
 		io-channel-names = "voltage", "temperature";

@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Motorola Moto G60s (lisbon): two SC8551A charge pumps on I2C3, 0x65 (primary) and 0x66.
+ *
+ *  - Interrupts on GPIO34 (primary) and GPIO30 (secondary), falling edge, pull-up.
+ *  - The battery sense input is only connected at the primary pump, the battery shunt at none.
+ *  - The pumps charge directly from a USB PD source with a programmable supply (PPS) of up to 10 V
+ *    and 3 A, which gives the battery at most 6 A. Without PPS the MT6360 charges alone.
+ *  - Charge current by battery voltage: 6 A (about 1.25 C) up to 4.36 V, 4 A up to 4.43 V; the
+ *    MT6360 charges the rest up to 4.45 V. The vendor allows 9.8 A up to 4.17 V and 8 A up to
+ *    4.27 V, which a cable without e-marker cannot supply.
+ *  - Charge current by battery temperature: none below 10 degC, 4.5 A up to 15 degC, 6 A up to 40
+ *    degC, then down to 3 A at 45 degC. Above that only the MT6360 charges.
+ *  - Above 43 degC at the board NTC (BTS) the current is stepped down, together with the MT6360.
+ */
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/mediatek,mt6785-pinfunc.h>
+
+&pio {
+	pump_pins: pump-pins {
+		pins-irq {
+			pinmux = <PINMUX_GPIO30__FUNC_GPIO30>,
+				 <PINMUX_GPIO34__FUNC_GPIO34>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+};
+
+&i2c3 {
+	cp_primary: charge-pump@65 {
+		compatible = "southchip,sc8551a";
+		reg = <0x65>;
+		interrupts-extended = <&pio 34 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pump_pins>;
+		southchip,secondary = <&cp_secondary>;
+		southchip,pps-source = <&mt6360_tcpc>;
+		southchip,main-charger = <&mt6360_chg>;
+		southchip,fuel-gauge = <&fuel_gauge>;
+		southchip,voltage-current-limits = <4360000 6000000>, <4430000 4000000>;
+		southchip,temperature-current-limits =
+			<10 0>, <15 4500000>, <40 6000000>, <42 4500000>, <45 3000000>;
+		#cooling-cells = <2>;
+	};
+
+	cp_secondary: charge-pump@66 {
+		compatible = "southchip,sc8551a";
+		reg = <0x66>;
+		interrupts-extended = <&pio 30 IRQ_TYPE_EDGE_FALLING>;
+	};
+};

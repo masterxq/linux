@@ -157,6 +157,8 @@
 				map-bts-charge {
 					trip = <&ntc_bts_charge>;
 					cooling-device = <&mt6360_chg THERMAL_NO_LIMIT
+							  THERMAL_NO_LIMIT>,
+							 <&cp_primary THERMAL_NO_LIMIT
 							  THERMAL_NO_LIMIT>;
 				};
 
