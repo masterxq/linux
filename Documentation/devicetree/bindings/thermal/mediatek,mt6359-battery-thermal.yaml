@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/mediatek,mt6359-battery-thermal.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6359 battery thermistor
+
+maintainers:
+  - Matthias Brugger <matthias.bgg@gmail.com>
+
+description:
+  The MT6359 PMIC measures the battery thermistor (NTC with a pull-up) with its
+  AUXADC. It can also do this periodically on its own and raise an interrupt
+  when the voltage leaves a window. This node is a child of the PMIC.
+
+$ref: thermal-sensor.yaml#
+
+properties:
+  compatible:
+    const: mediatek,mt6359-battery-thermal
+
+  '#thermal-sensor-cells':
+    const: 0
+
+  '#io-channel-cells':
+    const: 0
+    description: The sensor also provides its temperature as an IIO channel.
+
+  io-channels:
+    maxItems: 1
+
+  io-channel-names:
+    const: sensor-channel
+
+  temperature-lookup-table:
+    description:
+      Voltage at the thermistor input by battery temperature, ascending in
+      temperature and descending in voltage.
+    $ref: /schemas/types.yaml#/definitions/int32-matrix
+    minItems: 2
+    items:
+      items:
+        - description: Temperature in milliCelsius
+        - description: Voltage in millivolt
+
+required:
+  - compatible
+  - '#thermal-sensor-cells'
+  - io-channels
+  - io-channel-names
+  - temperature-lookup-table
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
+
+    battery-thermal-sensor {
+        compatible = "mediatek,mt6359-battery-thermal";
+        #thermal-sensor-cells = <0>;
+        io-channels = <&pmic_adc MT6359_AUXADC_BAT_TEMP>;
+        io-channel-names = "sensor-channel";
+        temperature-lookup-table = <
+              (-20000) 2071
+              0 1488
+              25000 824
+              45000 476
+              60000 312>;
+    };
+...

@@ -143,6 +143,11 @@ properties:
     $ref: /schemas/power/supply/mediatek,mt6359-gauge.yaml#
     unevaluatedProperties: false
 
+  battery-thermal-sensor:
+    type: object
+    $ref: /schemas/thermal/mediatek,mt6359-battery-thermal.yaml#
+    unevaluatedProperties: false
+
   accdet:
     type: object
     description:
