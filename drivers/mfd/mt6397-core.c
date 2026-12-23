@@ -232,6 +232,11 @@ static const struct mfd_cell mt6358_devs[] = {
 	},
 };
 
+static const struct resource mt6359_battery_thermal_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6359_IRQ_BAT_TEMP_H, "hot"),
+	DEFINE_RES_IRQ_NAMED(MT6359_IRQ_BAT_TEMP_L, "cold"),
+};
+
 static const struct mfd_cell mt6359_devs[] = {
 	{
 		.name = "mt6359-auxadc",
@@ -264,6 +269,12 @@ static const struct mfd_cell mt6359_devs[] = {
 		.of_compatible = "mediatek,mt6359-accdet",
 		.num_resources = ARRAY_SIZE(mt6359_accdet_resources),
 		.resources = mt6359_accdet_resources,
+	},
+	{
+		.name = "mt6359-battery-thermal",
+		.of_compatible = "mediatek,mt6359-battery-thermal",
+		.num_resources = ARRAY_SIZE(mt6359_battery_thermal_resources),
+		.resources = mt6359_battery_thermal_resources,
 	},
 };
 

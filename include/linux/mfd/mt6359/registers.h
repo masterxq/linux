@@ -81,6 +81,10 @@
 #define MT6359_BM_TOP_INT_STATUS1            0xc4c
 #define MT6359_HK_TOP_INT_CON0               0xf92
 #define MT6359_HK_TOP_INT_STATUS0            0xf9e
+#define MT6359_AUXADC_BAT_TEMP_0             0x1226
+#define MT6359_AUXADC_BAT_TEMP_2             0x122a
+#define MT6359_AUXADC_BAT_TEMP_3             0x122c
+#define MT6359_AUXADC_BAT_TEMP_4             0x122e
 #define MT6359_BUCK_TOP_INT_CON0             0x1418
 #define MT6359_BUCK_TOP_INT_STATUS0          0x1424
 #define MT6359_BUCK_VPU_CON0                 0x1488
