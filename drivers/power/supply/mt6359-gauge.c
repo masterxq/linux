@@ -133,6 +133,12 @@
 #define FG_RESET_MARGIN_S		120
 /* largest accepted difference of a stored reference to the OCV estimate */
 #define FG_REF_MAX_DIFF			2000		/* 0.01 % */
+/*
+ * After charging the voltage takes hours to come down to the open circuit
+ * voltage: an estimate above the stored reference by less than this is no
+ * reason to drop the reference
+ */
+#define FG_REF_MAX_RELAX_UV		200000
 /* low battery correction: voltage estimate below, counter above it by */
 #define FG_LOW_CAP			1000		/* 0.01 % */
 #define FG_LOW_DIFF			500		/* 0.01 % */
@@ -454,6 +460,22 @@ static void mt6359_gauge_anchor(struct mt6359_gauge *g, s32 car, int cap)
 	mt6359_gauge_store_ref(g);
 }
 
+/* Compare the stored reference with the OCV estimate, both in 0.01 % */
+static bool mt6359_gauge_ref_plausible(struct mt6359_gauge *g, s64 ref_cap, int ocv_cap)
+{
+	int ref_uv, est_uv;
+
+	if (ref_cap < -FG_REF_MAX_DIFF || ref_cap > 10000 + FG_REF_MAX_DIFF)
+		return false;
+	if (ocv_cap < 0 || abs(ref_cap - ocv_cap) <= FG_REF_MAX_DIFF)
+		return true;
+	if (ocv_cap < ref_cap)
+		return false;
+	ref_uv = mt6359_gauge_cap_to_ocv(g->info, clamp_t(s64, ref_cap, 0, 10000) / 100);
+	est_uv = mt6359_gauge_cap_to_ocv(g->info, ocv_cap / 100);
+	return ref_uv > 0 && est_uv > 0 && est_uv - ref_uv <= FG_REF_MAX_RELAX_UV;
+}
+
 /* initial reference at probe; lock held */
 static int mt6359_gauge_init_ref(struct mt6359_gauge *g)
 {
@@ -478,8 +500,7 @@ static int mt6359_gauge_init_ref(struct mt6359_gauge *g)
 		why = "no stored reference";
 	} else {
 		ref_cap = mt6359_gauge_cap(g, s.car);
-		if (ref_cap < -FG_REF_MAX_DIFF || ref_cap > 10000 + FG_REF_MAX_DIFF ||
-		    (ocv_cap >= 0 && abs(ref_cap - ocv_cap) > FG_REF_MAX_DIFF)) {
+		if (!mt6359_gauge_ref_plausible(g, ref_cap, ocv_cap)) {
 			dev_info(g->dev, "stored reference gives %lld %%, OCV %d %%\n",
 				 ref_cap / 100, ocv_cap / 100);
 			why = "stored reference implausible";
