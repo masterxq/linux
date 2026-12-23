@@ -1230,7 +1230,9 @@ static void mt6360_chg_guard_work(struct work_struct *work)
 	if (changed)
 		power_supply_changed(mci->psy);
 
-	schedule_delayed_work(&mci->guard_work, msecs_to_jiffies(MT6360_GUARD_PERIOD_MS));
+	/* freezable: the I2C controller rejects transfers during system sleep */
+	queue_delayed_work(system_freezable_wq, &mci->guard_work,
+			   msecs_to_jiffies(MT6360_GUARD_PERIOD_MS));
 }
 
 /*
@@ -1587,7 +1589,7 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 
 	schedule_work(&mci->chrdet_work);
 	if (mci->bat_tz)
-		schedule_delayed_work(&mci->guard_work, 0);
+		queue_delayed_work(system_freezable_wq, &mci->guard_work, 0);
 
 	mt6360_chg_dump(mci, "configured");
 	return 0;
