@@ -138,6 +138,7 @@
 #define FG_LOW_DIFF			500		/* 0.01 % */
 /* "full" from the charger needs at least this from the voltage estimate */
 #define FG_FULL_CAP			9000		/* 0.01 % */
+#define FG_THR_HYST			5		/* % */
 #define FG_LEARN_MIN_TEMP		150		/* 0.1 C */
 #define FG_LEARN_MAX_TEMP		400		/* 0.1 C */
 
@@ -181,6 +182,11 @@ struct mt6359_gauge {
 	u32 sleep_nter;
 	ktime_t sleep_t;
 	bool sleep_valid;
+	/* charge thresholds in %, applied to the charger that supplies us */
+	int thr_start;
+	int thr_end;
+	bool thr_hold;			/* charging held off by the thresholds */
+	int sleep_cv_uv;		/* charge voltage to restore after sleep */
 	struct dentry *debugfs;
 };
 
@@ -330,6 +336,20 @@ static int mt6359_gauge_ocv_to_cap(const struct power_supply_battery_info *info,
 	return fixp_linear_interpolate(info->ocv_temp[lower] * 10, lower_cap * 100,
 				       info->ocv_temp[upper] * 10, upper_cap * 100,
 				       temp);
+}
+
+/* open circuit voltage in uV at a capacity in %, from the first OCV curve */
+static int mt6359_gauge_cap_to_ocv(const struct power_supply_battery_info *info, int cap)
+{
+	const struct power_supply_battery_ocv_table *t = info->ocv_table[0];
+	int i;
+
+	/* the curve is sorted by falling capacity */
+	for (i = 1; i < info->ocv_table_size[0]; i++)
+		if (t[i].capacity <= cap)
+			return fixp_linear_interpolate(t[i].capacity, t[i].ocv,
+						       t[i - 1].capacity, t[i - 1].ocv, cap);
+	return -EINVAL;
 }
 
 /* capacity in 0.01 % from the open circuit voltage estimate now */
@@ -606,12 +626,59 @@ static void mt6359_gauge_check_full(struct mt6359_gauge *g,
 	}
 }
 
+/*
+ * Charge thresholds: charging stops at the end threshold and starts again
+ * below the start threshold, or FG_THR_HYST below the end if none is set. A
+ * charger that is plugged in between the two does not start charging. At the
+ * default end of 100 % the charger terminates on its own. Lock held.
+ */
+static void mt6359_gauge_check_thresholds(struct mt6359_gauge *g, int cap, bool supplied)
+{
+	int start = g->thr_start ?: max(g->thr_end - FG_THR_HYST, 1);
+
+	if (g->thr_end >= 100)
+		g->thr_hold = false;
+	else if (cap >= g->thr_end * 100)
+		g->thr_hold = true;
+	else if (cap < start * 100)
+		g->thr_hold = false;
+	else if (!supplied)
+		g->thr_hold = g->thr_start;
+}
+
+static struct power_supply *mt6359_gauge_get_charger(struct mt6359_gauge *g)
+{
+	struct power_supply *chg = power_supply_get_by_reference(dev_fwnode(g->dev),
+								 "power-supplies");
+
+	return IS_ERR(chg) ? NULL : chg;
+}
+
+/* Bring the charger in line; it ignores a behaviour that is already set */
+static void mt6359_gauge_apply_hold(struct mt6359_gauge *g, bool hold)
+{
+	union power_supply_propval val = {
+		.intval = hold ? POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+				 POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO,
+	};
+	struct power_supply *chg = mt6359_gauge_get_charger(g);
+	int ret;
+
+	if (!chg)
+		return;
+	ret = power_supply_set_property(chg, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &val);
+	if (ret)
+		dev_warn_ratelimited(g->dev, "cannot %s charging: %d\n",
+				     hold ? "hold" : "release", ret);
+	power_supply_put(chg);
+}
+
 static void mt6359_gauge_work(struct work_struct *work)
 {
 	struct mt6359_gauge *g = container_of(to_delayed_work(work),
 					      struct mt6359_gauge, work);
 	struct mt6359_gauge_sample s;
-	bool changed = false;
+	bool changed = false, thr_used = false, hold = false;
 	int status, cap, full_uah;
 	ktime_t t;
 	s64 ms;
@@ -650,6 +717,12 @@ static void mt6359_gauge_work(struct work_struct *work)
 			mt6359_gauge_check_full(g, &s);
 		mt6359_gauge_check_low(g, &s);
 
+		hold = g->thr_hold;
+		mt6359_gauge_check_thresholds(g, mt6359_gauge_cap_clamped(g, s.car),
+					      status != POWER_SUPPLY_STATUS_DISCHARGING);
+		thr_used = hold || g->thr_hold;
+		hold = g->thr_hold;
+
 		cap = mt6359_gauge_ui_cap(g, s.car);
 		if (cap != g->last_cap || full_uah != g->full_uah) {
 			g->last_cap = cap;
@@ -657,6 +730,10 @@ static void mt6359_gauge_work(struct work_struct *work)
 		}
 	}
 	mutex_unlock(&g->lock);
+
+	/* a charger the thresholds never held is left to user space */
+	if (thr_used)
+		mt6359_gauge_apply_hold(g, hold);
 
 	if (changed)
 		power_supply_changed(g->psy);
@@ -700,6 +777,8 @@ static const enum power_supply_property mt6359_gauge_props[] = {
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 /* Estimate energy using the mean voltage of the rated discharge curve. */
@@ -742,6 +821,12 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		return power_supply_battery_info_get_prop(g->info, psp, val);
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = READ_ONCE(g->thr_start);
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = READ_ONCE(g->thr_end);
+		return 0;
 	default:
 		break;
 	}
@@ -801,12 +886,64 @@ out:
 	return ret;
 }
 
+/*
+ * User space sets the two thresholds one after the other in either order. A
+ * value that crosses the other threshold therefore resets that one to its
+ * default (start 0, end 100) instead of failing.
+ */
+static int mt6359_gauge_set_property(struct power_supply *psy,
+				     enum power_supply_property psp,
+				     const union power_supply_propval *val)
+{
+	struct mt6359_gauge *g = power_supply_get_drvdata(psy);
+	int ret = 0;
+
+	if (!smp_load_acquire(&g->ready))
+		return -EAGAIN;
+
+	mutex_lock(&g->lock);
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		if (val->intval < 0 || val->intval >= 100)
+			ret = -EINVAL;
+		else
+			WRITE_ONCE(g->thr_start, val->intval);
+		if (!ret && g->thr_end <= g->thr_start)
+			WRITE_ONCE(g->thr_end, 100);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (val->intval < 1 || val->intval > 100)
+			ret = -EINVAL;
+		else
+			WRITE_ONCE(g->thr_end, val->intval);
+		if (!ret && g->thr_start >= g->thr_end)
+			WRITE_ONCE(g->thr_start, 0);
+		break;
+	default:
+		ret = -EINVAL;
+	}
+	mutex_unlock(&g->lock);
+
+	if (!ret)
+		mod_delayed_work(system_freezable_power_efficient_wq, &g->work, 0);
+	return ret;
+}
+
+static int mt6359_gauge_property_is_writeable(struct power_supply *psy,
+					      enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+}
+
 static const struct power_supply_desc mt6359_gauge_desc = {
 	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = mt6359_gauge_props,
 	.num_properties = ARRAY_SIZE(mt6359_gauge_props),
 	.get_property = mt6359_gauge_get_property,
+	.set_property = mt6359_gauge_set_property,
+	.property_is_writeable = mt6359_gauge_property_is_writeable,
 	.external_power_changed = mt6359_gauge_external_power_changed,
 };
 
@@ -856,6 +993,7 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV, "no PMIC regmap\n");
 	g->status = POWER_SUPPLY_STATUS_UNKNOWN;
 	g->last_cap = -1;
+	g->thr_end = 100;
 	ret = devm_mutex_init(dev, &g->lock);
 	if (ret)
 		return ret;
@@ -930,6 +1068,56 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * Nothing watches the end threshold while the system sleeps. Until it wakes
+ * up the charger gets the open circuit voltage of the threshold as charge
+ * voltage, which it cannot charge past.
+ */
+static int mt6359_gauge_suspend(struct device *dev)
+{
+	struct mt6359_gauge *g = dev_get_drvdata(dev);
+	union power_supply_propval cv, val;
+	struct power_supply *chg;
+	int ocv;
+
+	g->sleep_cv_uv = 0;
+	if (g->thr_end >= 100 || !g->fg_on)
+		return 0;
+	ocv = mt6359_gauge_cap_to_ocv(g->info, g->thr_end);
+	chg = mt6359_gauge_get_charger(g);
+	if (!chg)
+		return 0;
+	if (ocv > 0 &&
+	    !power_supply_get_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &cv) &&
+	    cv.intval > ocv) {
+		val.intval = ocv;
+		if (power_supply_set_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+					      &val))
+			dev_warn(dev, "cannot limit the charge voltage for sleep\n");
+		else
+			g->sleep_cv_uv = g->info->constant_charge_voltage_max_uv;
+	}
+	power_supply_put(chg);
+	return 0;
+}
+
+static int mt6359_gauge_resume(struct device *dev)
+{
+	struct mt6359_gauge *g = dev_get_drvdata(dev);
+	union power_supply_propval val = { .intval = g->sleep_cv_uv };
+	struct power_supply *chg;
+
+	if (!g->sleep_cv_uv)
+		return 0;
+	chg = mt6359_gauge_get_charger(g);
+	if (!chg)
+		return 0;
+	if (power_supply_set_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &val))
+		dev_warn(dev, "cannot restore the charge voltage\n");
+	power_supply_put(chg);
+	return 0;
+}
+
 /* charge drawn while the system sleeps, between the noirq phases */
 static int mt6359_gauge_suspend_noirq(struct device *dev)
 {
@@ -997,6 +1185,7 @@ static int mt6359_gauge_resume_noirq(struct device *dev)
 }
 
 static const struct dev_pm_ops mt6359_gauge_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(mt6359_gauge_suspend, mt6359_gauge_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(mt6359_gauge_suspend_noirq,
 				  mt6359_gauge_resume_noirq)
 };

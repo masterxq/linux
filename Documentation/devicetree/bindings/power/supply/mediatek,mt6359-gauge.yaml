@@ -14,7 +14,9 @@ description:
   current over an external sense resistor and integrates it in a coulomb
   counter. Together with the battery voltage and temperature from IIO
   channels and the data of the monitored battery it forms the battery
-  power supply. The node is a child of the MT6359 PMIC node.
+  power supply. The charger named by power-supplies is held off when the
+  battery reaches the charge threshold set by user space. The node is a
+  child of the MT6359 PMIC node.
 
 allOf:
   - $ref: power-supply.yaml#
