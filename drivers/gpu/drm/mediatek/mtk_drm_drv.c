@@ -28,6 +28,8 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
+#include <dt-bindings/clock/mediatek,mt6785-clk.h>
+
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
@@ -332,6 +334,17 @@ static const struct mtk_mmsys_driver_data mt8365_mmsys_driver_data = {
 	.mmsys_dev_num = 1,
 };
 
+/* The bootloader scans out through the resizer between OVL0_2L and OVL0. */
+static const unsigned int mt6785_boot_clk_ids[] = {
+	CLK_MM_DISP_RSZ,
+};
+
+static const struct mtk_mmsys_driver_data mt6785_mmsys_driver_data = {
+	.mmsys_dev_num = 1,
+	.boot_clk_ids = mt6785_boot_clk_ids,
+	.num_boot_clk_ids = ARRAY_SIZE(mt6785_boot_clk_ids),
+};
+
 static const struct of_device_id mtk_drm_of_ids[] = {
 	{ .compatible = "mediatek,mt2701-mmsys",
 	  .data = &mt2701_mmsys_driver_data},
@@ -340,7 +353,7 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	{ .compatible = "mediatek,mt2712-mmsys",
 	  .data = &mt2712_mmsys_driver_data},
 	{ .compatible = "mediatek,mt6785-mmsys",
-	  .data = &mt8365_mmsys_driver_data},
+	  .data = &mt6785_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8167-mmsys",
 	  .data = &mt8167_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8173-mmsys",
@@ -1069,7 +1082,8 @@ static int mtk_drm_of_ddp_path_build(struct device *dev, struct device_node *nod
  * output of the main path inherits the boot state, keep these clocks on from
  * probe until that first enable. A DSI output keeps its engine and digital
  * clocks only; the D-PHY PLL ("hs") stays with the PHY, its rate is set at
- * the first enable.
+ * the first enable. Blocks that only the path of the bootloader runs through
+ * have no component here; their clocks come from the platform data.
  */
 static int mtk_drm_hold_boot_path(struct device *dev, struct mtk_drm_private *private)
 {
@@ -1096,6 +1110,7 @@ static int mtk_drm_hold_boot_path(struct device *dev, struct mtk_drm_private *pr
 		if (ret > 0)
 			max += ret;
 	}
+	max += private->data->num_boot_clk_ids;
 
 	private->boot_clks = devm_kcalloc(dev, max, sizeof(*private->boot_clks), GFP_KERNEL);
 	if (!private->boot_clks)
@@ -1127,6 +1142,26 @@ static int mtk_drm_hold_boot_path(struct device *dev, struct mtk_drm_private *pr
 			}
 			private->boot_clks[private->num_boot_clks++] = clk;
 		}
+	}
+
+	for (i = 0; i < private->data->num_boot_clk_ids; i++) {
+		struct of_phandle_args spec = {
+			.np = dev->parent->of_node,
+			.args_count = 1,
+			.args = { private->data->boot_clk_ids[i] },
+		};
+
+		clk = of_clk_get_from_provider(&spec);
+		if (IS_ERR(clk)) {
+			ret = PTR_ERR(clk);
+			goto err_put;
+		}
+		ret = clk_prepare_enable(clk);
+		if (ret) {
+			clk_put(clk);
+			goto err_put;
+		}
+		private->boot_clks[private->num_boot_clks++] = clk;
 	}
 	dev_info(dev, "keeping %u clocks of the boot display path on until its takeover\n",
 		 private->num_boot_clks);

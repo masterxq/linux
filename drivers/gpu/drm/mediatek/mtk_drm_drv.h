@@ -42,6 +42,9 @@ struct mtk_mmsys_driver_data {
 	unsigned int third_len;
 	const struct mtk_drm_route *conn_routes;
 	unsigned int num_conn_routes;
+	/* mmsys clocks only the path of the bootloader needs, held until its takeover */
+	const unsigned int *boot_clk_ids;
+	unsigned int num_boot_clk_ids;
 
 	bool shadow_register;
 	unsigned int mmsys_id;
