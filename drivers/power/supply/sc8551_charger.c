@@ -194,6 +194,7 @@ struct sc8551 {
 	int req_ua;
 	int src_max_uv;
 	int src_max_ua;
+	int term_ua;			/* of the main charger, to restore */
 	unsigned long req_time;
 	struct dentry *debugfs;
 };
@@ -516,6 +517,10 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 	if (dc_get(cp->chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX, &val) ||
 	    dc_set(cp->chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, val))
 		dev_err(cp->dev, "cannot restore the current of the main charger\n");
+	if (cp->term_ua > 0 &&
+	    dc_set(cp->chg, POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT, cp->term_ua))
+		dev_err(cp->dev, "cannot restore the termination of the main charger\n");
+	cp->term_ua = 0;
 
 	if (failed)
 		cp->failures++;
@@ -576,7 +581,16 @@ static int dc_start(struct sc8551 *cp)
 		dc_stop(cp, "pump setup failed", true);
 		return ret;
 	}
-	ret = dc_set(cp->chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, DC_MAIN_UA);
+	/*
+	 * The pumps raise the battery to where the main charger regulates its
+	 * voltage. Its current falls below the termination current long before
+	 * the battery is full, so the end is up to dc_regulate() alone.
+	 */
+	ret = dc_get(cp->chg, POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT, &cp->term_ua);
+	if (!ret)
+		ret = dc_set(cp->chg, POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT, 0);
+	if (!ret)
+		ret = dc_set(cp->chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, DC_MAIN_UA);
 	if (!ret)
 		ret = dc_get(cp->bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat);
 	if (ret) {

@@ -439,6 +439,13 @@ static int mt6360_charger_get_ieoc(struct mt6360_chg_info *mci,
 	int ret;
 	u32 sel, value;
 
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL2, &value);
+	if (ret < 0)
+		return ret;
+	if (!(value & MT6360_TE_EN_MASK)) {
+		val->intval = 0;
+		return 0;
+	}
 	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL9, &sel);
 	if (ret < 0)
 		return ret;
@@ -520,16 +527,25 @@ static int mt6360_charger_set_iprechg(struct mt6360_chg_info *mci,
 				  sel << MT6360_IPREC_SHFT);
 }
 
+/* 0 turns the termination off: another charger works in parallel and decides on the end */
 static int mt6360_charger_set_ieoc(struct mt6360_chg_info *mci,
 				   const union power_supply_propval *val)
 {
 	u32 sel;
+	int ret;
+
+	if (val->intval <= 0)
+		return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2, MT6360_TE_EN_MASK, 0);
 
 	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_IEOC], val->intval, &sel);
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL9,
-				  MT6360_IEOC_MASK,
-				  sel << MT6360_IEOC_SHFT);
+	ret = regmap_update_bits(mci->regmap,
+				 MT6360_PMU_CHG_CTRL9,
+				 MT6360_IEOC_MASK,
+				 sel << MT6360_IEOC_SHFT);
+	if (ret)
+		return ret;
+	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
+				  MT6360_TE_EN_MASK, MT6360_TE_EN_MASK);
 }
 
 #define MT6360_COOL_STEP_UA	500000
@@ -1104,9 +1120,6 @@ static int mt6360_chg_apply_limits(struct mt6360_chg_info *mci)
 		if (info->charge_term_current_ua > 0) {
 			val.intval = info->charge_term_current_ua;
 			ret = mt6360_charger_set_ieoc(mci, &val);
-			if (!ret)
-				ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
-							 MT6360_TE_EN_MASK, MT6360_TE_EN_MASK);
 			if (ret)
 				return ret;
 		}
