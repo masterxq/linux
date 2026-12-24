@@ -15,7 +15,12 @@
 #include <linux/rtc.h>
 #include <linux/reboot-mode.h>
 
+struct sys_off_data;
+
 #define RTC_BBPU               0x0000
+#define RTC_BBPU_PWREN         BIT(0)
+#define RTC_BBPU_CLR           BIT(1)
+#define RTC_BBPU_RELOAD        BIT(5)
 #define RTC_BBPU_CBUSY         BIT(6)
 #define RTC_BBPU_KEY            (0x43 << 8)
 
@@ -83,6 +88,7 @@
 struct mtk_rtc_data {
 	u32                     wrtgr;
 	u32                     prot;	/* 0: no write interface protection known */
+	int (*power_off)(struct sys_off_data *data);
 };
 
 struct mt6397_rtc {

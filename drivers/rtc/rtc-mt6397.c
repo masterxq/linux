@@ -5,12 +5,15 @@
 */
 
 #include <linux/err.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/mt6359/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 #include <linux/string.h>
@@ -105,6 +108,54 @@ static bool mtk_rtc_has_reboot_modes(const struct device_node *np)
 			return true;
 
 	return false;
+}
+
+/*
+ * Release the power hold of the MT6359. Runs after the devices are shut down and
+ * may still sleep, as the register access through the PMIC wrapper needs. The
+ * supplies drop a moment later; when they do not, the firmware is asked next.
+ */
+static int mtk_rtc_mt6359_power_off(struct sys_off_data *data)
+{
+	struct mt6397_rtc *rtc = data->cb_data;
+	u32 bbpu;
+	int ret;
+
+	mutex_lock(&rtc->lock);
+	ret = mtk_rtc_unlock_writeif(rtc);
+	/* an event left over from a past alarm would switch on again */
+	if (!ret)
+		ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_BBPU,
+				   RTC_BBPU_KEY | RTC_BBPU_CLR | RTC_BBPU_PWREN);
+	if (!ret)
+		ret = regmap_write(rtc->regmap, rtc->addr_base + RTC_AL_MASK, RTC_AL_MASK_DOW);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	if (!ret)
+		ret = regmap_read_poll_timeout(rtc->regmap, rtc->addr_base + RTC_BBPU, bbpu,
+					       !(bbpu & RTC_BBPU_CLR), MTK_RTC_POLL_DELAY_US,
+					       500 * USEC_PER_MSEC);
+	if (!ret)
+		ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_BBPU,
+					 RTC_BBPU_KEY | RTC_BBPU_RELOAD,
+					 RTC_BBPU_KEY | RTC_BBPU_RELOAD);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		dev_warn(data->dev, "cannot clear the alarm events: %d\n", ret);
+
+	/* delay the shutdown, the sequence of the supplies needs it */
+	regmap_write(rtc->regmap, MT6359_TOP_TMA_KEY, MT6359_TMA_KEY_UNLOCK);
+	regmap_clear_bits(rtc->regmap, MT6359_PSEQ_ELR1, MT6359_RG_SDN_DLY_ENB);
+	regmap_write(rtc->regmap, MT6359_TOP_TMA_KEY, 0);
+
+	dev_info(data->dev, "power off\n");
+	ret = regmap_clear_bits(rtc->regmap, MT6359_PPCCTL0, MT6359_RG_PWRHOLD);
+	msleep(1000);
+	dev_err(data->dev, "still powered: %d\n", ret);
+
+	return NOTIFY_DONE;
 }
 
 static irqreturn_t mtk_rtc_irq_handler_thread(int irq, void *data)
@@ -391,6 +442,13 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 				 "failed to register reboot mode: %d\n", ret);
 	}
 
+	if (rtc->data->power_off && of_device_is_system_power_controller(pdev->dev.of_node)) {
+		ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
+						    SYS_OFF_PRIO_LOW, rtc->data->power_off, rtc);
+		if (ret)
+			dev_warn(&pdev->dev, "failed to register power off: %d\n", ret);
+	}
+
 	return 0;
 }
 
@@ -424,6 +482,12 @@ static const struct mtk_rtc_data mt6358_rtc_data = {
 	.prot = RTC_PROT_MT6358,
 };
 
+static const struct mtk_rtc_data mt6359_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6358,
+	.prot = RTC_PROT_MT6358,
+	.power_off = mtk_rtc_mt6359_power_off,
+};
+
 static const struct mtk_rtc_data mt6397_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6397,
 };
@@ -432,6 +496,7 @@ static const struct of_device_id mt6397_rtc_of_match[] = {
 	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
 	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
+	{ .compatible = "mediatek,mt6359-rtc", .data = &mt6359_rtc_data },
 	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },
 	{ }
 };

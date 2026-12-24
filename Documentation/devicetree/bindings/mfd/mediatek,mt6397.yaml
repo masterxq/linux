@@ -88,6 +88,11 @@ properties:
 
       start-year: true
 
+      system-power-controller:
+        description: |
+          The PMIC holds the supplies until the kernel releases them (MT6359
+          only). Needed when the firmware does not do that on power off.
+
       mediatek,year-base-1968:
         type: boolean
         description: |

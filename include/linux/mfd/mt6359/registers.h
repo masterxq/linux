@@ -17,6 +17,8 @@
 #define MT6359_SCK_TOP_INT_STATUS0           0x534
 #define MT6359_EOSC_CALI_CON0                0x53a
 #define MT6359_EOSC_CALI_CON1                0x53c
+#define MT6359_TOP_TMA_KEY                   0x3a8
+#define MT6359_TMA_KEY_UNLOCK                0x9ca7
 #define MT6359_RTC_MIX_CON0                  0x53e
 #define MT6359_RTC_MIX_CON1                  0x540
 #define MT6359_RTC_MIX_CON2                  0x542
@@ -75,6 +77,10 @@
 #define MT6359_RTC_SEC_WRTGR                 0x618
 #define MT6359_PSC_TOP_INT_CON0              0x910
 #define MT6359_PSC_TOP_INT_STATUS0           0x91c
+#define MT6359_PPCCTL0                       0xa08
+#define MT6359_RG_PWRHOLD                    BIT(0)
+#define MT6359_PSEQ_ELR1                     0xa56
+#define MT6359_RG_SDN_DLY_ENB                BIT(8)
 #define MT6359_BM_TOP_INT_CON0               0xc32
 #define MT6359_BM_TOP_INT_CON1               0xc38
 #define MT6359_BM_TOP_INT_STATUS0            0xc4a

@@ -99,4 +99,6 @@
 	mode-bootloader = <0x2000>;
 	/* The bootloader and the vendor kernel count the year register from 1968. */
 	mediatek,year-base-1968;
+	/* SYSTEM_OFF of the firmware leaves the PMIC on: dark, and deaf to a charger and the power key */
+	system-power-controller;
 };
