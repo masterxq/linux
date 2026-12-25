@@ -11,7 +11,8 @@
  *    4.27 V, which a cable without e-marker cannot supply.
  *  - Charge current by battery temperature: none below 10 degC, 4.5 A up to 15 degC, 6 A up to 40
  *    degC, then down to 3 A at 45 degC. Above that only the MT6360 charges.
- *  - Above 43 degC at the board NTC (BTS) the current is stepped down, together with the MT6360.
+ *  - By the board NTC (BTS): 5 A from 39 degC, 4 A from 41 degC; above 43 degC the current is
+ *    stepped down, together with the MT6360.
  */
 
 #include <dt-bindings/interrupt-controller/irq.h>

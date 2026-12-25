@@ -18,7 +18,7 @@
  * already hot.
  *
  * Because the flash NTC barely sees the LED, the board NTC (BTS) limits it as well: from 54 C the
- * torch is stepped down (cooling states 1-12, at most one step per 2 s poll while the board warms
+ * torch is stepped down (cooling states 1-12, at most one step per 5 s poll while the board warms
  * up), released below 52 C. This trip never switches the LED off: at 25 mA it adds little heat to
  * the board, and the off state stays with the flash NTC (60 C) next to the LED. The cooling device
  * takes the higher request of both zones.
@@ -130,10 +130,23 @@
 	thermal-zones {
 		ntc-bts-thermal {
 			polling-delay = <10000>;
-			polling-delay-passive = <2000>;
+			/* the board takes minutes to follow the charge current */
+			polling-delay-passive = <5000>;
 			thermal-sensors = <&ntc_bts>;
 
 			trips {
+				ntc_bts_pump0: ntc-bts-pump0 {
+					temperature = <39000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				ntc_bts_pump1: ntc-bts-pump1 {
+					temperature = <41000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
 				ntc_bts_charge: ntc-bts-charge {
 					temperature = <43000>;
 					hysteresis = <2000>;
@@ -154,6 +167,17 @@
 			};
 
 			cooling-maps {
+				/* direct charging: 5 A from 39 degC on, 4 A from 41 degC on */
+				map-bts-pump0 {
+					trip = <&ntc_bts_pump0>;
+					cooling-device = <&cp_primary 2 2>;
+				};
+
+				map-bts-pump1 {
+					trip = <&ntc_bts_pump1>;
+					cooling-device = <&cp_primary 4 4>;
+				};
+
 				map-bts-charge {
 					trip = <&ntc_bts_charge>;
 					cooling-device = <&mt6360_chg THERMAL_NO_LIMIT
