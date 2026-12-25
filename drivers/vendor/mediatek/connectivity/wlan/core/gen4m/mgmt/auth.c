@@ -846,6 +846,31 @@ authComposeDeauthFrameHeaderAndFF(uint8_t *pucBuffer,
 	/* NOTE(Kevin): Optimized for ARM */
 }			/* end of authComposeDeauthFrameHeaderAndFF() */
 
+#if CFG_SUPPORT_802_11W
+/*
+ * A robust Deauthentication frame can only be protected with a pairwise key.
+ * As an AP, fgApplyPmf is set with the association already, before the 4-way
+ * handshake: until the key is there the frame has to go out unprotected, or
+ * the station drops it and waits for its own timeout.
+ */
+static u_int8_t authIsDeauthProtected(struct ADAPTER *prAdapter,
+				      struct STA_RECORD *prStaRec)
+{
+	/* also covers a missing station record */
+	if (!rsnCheckBipKeyInstalled(prAdapter, prStaRec))
+		return FALSE;
+
+	if (IS_BSS_INDEX_AIS(prAdapter, prStaRec->ucBssIndex))
+		return TRUE;
+
+	/* PMF certification 4.3.3.1, 4.3.3.2: the answer to an unprotected
+	 * deauth (reason 6/7) is unprotected as well
+	 */
+	return prStaRec->fgTransmitKeyExist &&
+	       !prStaRec->rPmfCfg.fgRxDeauthResp;
+}
+#endif
+
 /*----------------------------------------------------------------------------*/
 /*!
  * @brief This function will send the Deauthenticiation frame
@@ -879,6 +904,9 @@ authSendDeauthFrame(struct ADAPTER *prAdapter,
 	uint8_t ucStaRecIdx = STA_REC_INDEX_NOT_FOUND;
 	uint8_t ucBssIndex = prAdapter->ucSwBssIdNum;
 	uint8_t aucBMC[] = BC_MAC_ADDR;
+#if CFG_SUPPORT_802_11W
+	u_int8_t fgIsProtected;
+#endif
 
 	/* NOTE(Kevin): The best way to reply the Deauth is according to
 	 * the incoming data frame
@@ -1034,41 +1062,26 @@ authSendDeauthFrame(struct ADAPTER *prAdapter,
 
 #if CFG_SUPPORT_802_11W
 	/* AP PMF */
-	if (rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
-		uint8_t ucBssIndex = prStaRec->ucBssIndex;
-		struct BSS_INFO *prBssInfo =
-			GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIndex);
+	fgIsProtected = authIsDeauthProtected(prAdapter, prStaRec);
+	if (fgIsProtected) {
+		struct WLAN_DEAUTH_FRAME *prDeauthFrame;
 
-		if (!prBssInfo) {
-			DBGLOG(SAA, ERROR, "prBssInfo is null\n");
-			return WLAN_STATUS_INVALID_DATA;
-		}
-		/* PMF certification 4.3.3.1, 4.3.3.2 send unprotected
-		 * deauth reason 6/7
-		 * if (AP mode & not for PMF reply case) OR (STA PMF)
-		 */
-		if (((prBssInfo->eCurrentOPMode == OP_MODE_ACCESS_POINT)
-		     && (prStaRec->rPmfCfg.fgRxDeauthResp != TRUE)) ||
-		    (prBssInfo->eNetworkType == NETWORK_TYPE_AIS)) {
-			struct WLAN_DEAUTH_FRAME *prDeauthFrame;
+		prDeauthFrame = (struct WLAN_DEAUTH_FRAME *)
+			((uintptr_t)prMsduInfo->prPacket +
+			 MAC_TX_RESERVED_FIELD);
 
-			prDeauthFrame = (struct WLAN_DEAUTH_FRAME *)(uint8_t *)
-			    ((uintptr_t)(prMsduInfo->prPacket)
-			     + MAC_TX_RESERVED_FIELD);
+		prDeauthFrame->u2FrameCtrl |= MASK_FC_PROTECTED_FRAME;
+		if (IS_BSS_INDEX_AIS(prAdapter, prStaRec->ucBssIndex))
+			aisGetAisFsmInfo(prAdapter, prStaRec->ucBssIndex)
+				->encryptedDeauthIsInProcess = TRUE;
 
-			prDeauthFrame->u2FrameCtrl |= MASK_FC_PROTECTED_FRAME;
-			if (prBssInfo->eNetworkType == NETWORK_TYPE_AIS) {
-				aisGetAisFsmInfo(prAdapter, ucBssIndex)
-					->encryptedDeauthIsInProcess = TRUE;
-			}
-			DBGLOG(SAA, INFO,
-			       "Reason=%d, DestAddr=" MACSTR
-			       " srcAddr=" MACSTR " BSSID=" MACSTR "\n",
-			       prDeauthFrame->u2ReasonCode,
-			       MAC2STR(prDeauthFrame->aucDestAddr),
-			       MAC2STR(prDeauthFrame->aucSrcAddr),
-			       MAC2STR(prDeauthFrame->aucBSSID));
-		}
+		DBGLOG(SAA, INFO,
+		       "Reason=%d, DestAddr=" MACSTR
+		       " srcAddr=" MACSTR " BSSID=" MACSTR "\n",
+		       prDeauthFrame->u2ReasonCode,
+		       MAC2STR(prDeauthFrame->aucDestAddr),
+		       MAC2STR(prDeauthFrame->aucSrcAddr),
+		       MAC2STR(prDeauthFrame->aucBSSID));
 	}
 #endif
 	nicTxSetForceRts(prMsduInfo, TRUE);
@@ -1088,18 +1101,15 @@ authSendDeauthFrame(struct ADAPTER *prAdapter,
 
 #if CFG_SUPPORT_802_11W
 	/* AP PMF */
-	/* caution: access prStaRec only if true */
-	if (rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
-		/* 4.3.3.1 send unprotected deauth reason 6/7 */
-		if (prStaRec->rPmfCfg.fgRxDeauthResp != TRUE) {
-			DBGLOG(RSN, TRACE,
-			       "Deauth Set MSDU_OPT_PROTECTED_FRAME\n");
-			nicTxConfigPktOption(prMsduInfo,
-					     MSDU_OPT_PROTECTED_FRAME, TRUE);
-		}
-
-		prStaRec->rPmfCfg.fgRxDeauthResp = FALSE;
+	if (fgIsProtected) {
+		DBGLOG(RSN, TRACE, "Deauth Set MSDU_OPT_PROTECTED_FRAME\n");
+		nicTxConfigPktOption(prMsduInfo, MSDU_OPT_PROTECTED_FRAME,
+				     TRUE);
 	}
+
+	/* caution: prStaRec might be null */
+	if (prStaRec)
+		prStaRec->rPmfCfg.fgRxDeauthResp = FALSE;
 #endif
 	DBGLOG(SAA, INFO, "ucTxSeqNum=%d ucStaRecIndex=%d u2ReasonCode=%d\n",
 	       prMsduInfo->ucTxSeqNum, prMsduInfo->ucStaRecIndex, u2ReasonCode);
