@@ -140,6 +140,13 @@ properties:
     description: Support role switch.
     type: boolean
 
+  power-supplies:
+    maxItems: 1
+    description:
+      Charger that detects the kind of port (BC1.2) on the D+ and D- lines of
+      this controller. In the device role the controller connects only after
+      that detection, and not to a dedicated charging port.
+
   role-switch-default-mode:
     enum: [host, peripheral]
     default: host
@@ -230,6 +237,7 @@ patternProperties:
 dependencies:
   connector: [ usb-role-switch ]
   port: [ usb-role-switch ]
+  power-supplies: [ usb-role-switch ]
   role-switch-default-mode: [ usb-role-switch ]
   wakeup-source: [ 'mediatek,syscon-wakeup' ]
 
