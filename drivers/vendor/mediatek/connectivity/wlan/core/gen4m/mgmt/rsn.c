@@ -2540,6 +2540,25 @@ void rsnParserCheckForRSNCCMPPSK(struct ADAPTER *prAdapter,
 	kalMemZero(&rRsnIe, sizeof(struct RSN_INFO));
 
 	if (rsnParseRsnIE(prAdapter, prIe, &rRsnIe)) {
+#if CFG_SUPPORT_802_11W
+		/* AP PMF */
+		/* 1st check: if already PMF connection, reject assoc req:
+		 * error 30 ASSOC_REJECTED_TEMPORARILY
+		 * Before any check that refuses the station and frees its
+		 * record: the request is not protected and may be forged.
+		 */
+
+		if (prBssInfo->u4RsnSelectedAKMSuite ==
+			RSN_AKM_SUITE_OWE)
+			DBGLOG(RSN, INFO, "[OWE] Ignore PMF check\n");
+		else if (rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
+			DBGLOG(AAA, INFO,
+				"Drop RxAssoc\n");
+			*pu2StatusCode = STATUS_CODE_ASSOC_REJECTED_TEMPORARILY;
+			return;
+		}
+#endif
+
 		/* When softap's conf support both TKIP&CCMP,
 		 * the Group Cipher Suite would be TKIP
 		 * If we check the Group Cipher Suite == CCMP
@@ -2594,21 +2613,6 @@ void rsnParserCheckForRSNCCMPPSK(struct ADAPTER *prAdapter,
 		*pu2StatusCode = WLAN_STATUS_SUCCESS;
 
 #if CFG_SUPPORT_802_11W
-		/* AP PMF */
-		/* 1st check: if already PMF connection, reject assoc req:
-		 * error 30 ASSOC_REJECTED_TEMPORARILY
-		 */
-
-		if (prBssInfo->u4RsnSelectedAKMSuite ==
-			RSN_AKM_SUITE_OWE)
-			DBGLOG(RSN, INFO, "[OWE] Ignore PMF check\n");
-		else if (rsnCheckBipKeyInstalled(prAdapter, prStaRec)) {
-			DBGLOG(AAA, INFO,
-				"Drop RxAssoc\n");
-			*pu2StatusCode = STATUS_CODE_ASSOC_REJECTED_TEMPORARILY;
-			return;
-		}
-
 		/* if RSN capability not exist, just return */
 		if (!rRsnIe.fgRsnCapPresent) {
 			*pu2StatusCode = WLAN_STATUS_SUCCESS;
