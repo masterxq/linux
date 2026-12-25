@@ -140,6 +140,7 @@
 #define DC_ERROR_COUNT		3
 #define DC_MAX_FAILURES		3	/* per connected source */
 #define DC_SRC_GONE_MS		5000	/* a hard reset is over in about 2 s */
+#define DC_STABLE_MS		300000	/* a source that lasts this long is not a weak one */
 
 #define DC_MAX_STEPS		6
 
@@ -192,6 +193,7 @@ struct sc8551 {
 	int failures;
 	bool src_gone;
 	ktime_t src_gone_since;
+	ktime_t started;
 	int errors;
 	int taper;
 	int req_uv;
@@ -674,6 +676,7 @@ static int dc_start(struct sc8551 *cp)
 		return ret;
 	}
 	cp->running = true;
+	cp->started = ktime_get_boottime();
 	dev_info(cp->dev, "direct charging: source up to %d mV, %d mA; start at %d mV\n",
 		 cp->src_max_uv / 1000, cp->src_max_ua / 1000, cp->req_uv / 1000);
 	power_supply_changed(cp->psy);
@@ -696,8 +699,14 @@ static unsigned int dc_regulate(struct sc8551 *cp)
 		dc_stop(cp, "pump fault", true);
 		return 0;
 	}
-	/* unplugged, or a reset of the source: only the latter leaves the failure behind */
+	/*
+	 * Unplugged, reset or negotiated anew. Only a source that does so soon
+	 * after the start is a weak one; one with several ports also does when
+	 * something is plugged into another port.
+	 */
 	if (dc_src_online(cp) != DC_SRC_PPS) {
+		if (ktime_ms_delta(ktime_get_boottime(), cp->started) >= DC_STABLE_MS)
+			cp->failures = 0;
 		dc_stop(cp, "source gone", true);
 		return 0;
 	}
@@ -798,8 +807,11 @@ static void dc_work(struct work_struct *work)
 			dc_put_supplies(cp);
 	} else if (cp->running) {
 		next = dc_regulate(cp);
-		if (!cp->running)
+		if (!cp->running) {
 			dc_put_supplies(cp);
+			/* look for the source again: its events were ignored */
+			next = DC_POLL_MS;
+		}
 	}
 	/* the main charger still has to get its termination back */
 	if (!cp->running && cp->term_ua > 0)
