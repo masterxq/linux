@@ -501,6 +501,19 @@ static int dc_request(struct sc8551 *cp, int uv, int ua)
 	return 0;
 }
 
+/* Give the end of the charge back to the main charger */
+static int dc_restore_term(struct sc8551 *cp)
+{
+	int ret;
+
+	if (cp->term_ua <= 0)
+		return 0;
+	ret = dc_set(cp->chg, POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT, cp->term_ua);
+	if (!ret)
+		cp->term_ua = 0;
+	return ret;
+}
+
 static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 {
 	int val;
@@ -517,10 +530,9 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 	if (dc_get(cp->chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX, &val) ||
 	    dc_set(cp->chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, val))
 		dev_err(cp->dev, "cannot restore the current of the main charger\n");
-	if (cp->term_ua > 0 &&
-	    dc_set(cp->chg, POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT, cp->term_ua))
+	/* kept after an error: the next pass of the work tries again */
+	if (dc_restore_term(cp))
 		dev_err(cp->dev, "cannot restore the termination of the main charger\n");
-	cp->term_ua = 0;
 
 	if (failed)
 		cp->failures++;
@@ -752,17 +764,20 @@ static void dc_work(struct work_struct *work)
 
 	mutex_lock(&cp->lock);
 	if (!cp->running && !dc_get_supplies(cp)) {
-		if (dc_wanted(cp))
+		if (!dc_restore_term(cp) && dc_wanted(cp))
 			dc_start(cp);
-		if (!cp->running)
-			dc_put_supplies(cp);
-		else
+		if (cp->running)
 			next = DC_POLL_RAMP_MS;
+		else
+			dc_put_supplies(cp);
 	} else if (cp->running) {
 		next = dc_regulate(cp);
 		if (!cp->running)
 			dc_put_supplies(cp);
 	}
+	/* the main charger still has to get its termination back */
+	if (!cp->running && cp->term_ua > 0)
+		next = DC_KEEPALIVE_MS;
 	mutex_unlock(&cp->lock);
 
 	if (next)
