@@ -141,7 +141,8 @@
 #define DC_MAX_FAILURES		3	/* per connected source */
 #define DC_SRC_GONE_MS		5000	/* a hard reset is over in about 2 s */
 #define DC_DROP_GONE_MS		60000	/* ... but an overloaded source may take longer */
-#define DC_STABLE_MS		300000	/* a source that lasts this long is not a weak one */
+#define DC_STABLE_MS		120000	/* a source that lasts this long is not a weak one */
+#define DC_READY_MS		3000	/* for the first contract with the source */
 
 #define DC_MAX_STEPS		6
 
@@ -543,6 +544,15 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 		dev_err(cp->dev, "cannot restore the termination of the main charger\n");
 
 	if (failed) {
+		/*
+		 * Unplugging looks like a fault of the pump or the source, and
+		 * a source with several ports negotiates anew when something
+		 * is plugged into another one. Add up only what follows soon
+		 * after the start.
+		 */
+		if (cp->running &&
+		    ktime_ms_delta(ktime_get_boottime(), cp->started) >= DC_STABLE_MS)
+			cp->failures = 0;
 		cp->failures++;
 		cp->dropped |= cp->running;
 	}
@@ -608,6 +618,20 @@ static bool dc_wanted(struct sc8551 *cp)
 	return dc_limit(cp, vbat, temp) >= DC_ENTRY_UA;
 }
 
+/* Right after plugging in, the source port is still busy with the first contract */
+static int dc_activate_pps(struct sc8551 *cp)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(DC_READY_MS);
+	int ret;
+
+	for (;;) {
+		ret = dc_set(cp->src, POWER_SUPPLY_PROP_ONLINE, DC_SRC_PPS);
+		if (ret != -EAGAIN || time_after(jiffies, timeout))
+			return ret;
+		msleep(100);
+	}
+}
+
 static int dc_start(struct sc8551 *cp)
 {
 	const struct sc8551_limit *last = &cp->vsteps[cp->nvsteps - 1];
@@ -643,7 +667,7 @@ static int dc_start(struct sc8551 *cp)
 		dc_stop(cp, "main charger or battery does not respond", true);
 		return ret;
 	}
-	ret = dc_set(cp->src, POWER_SUPPLY_PROP_ONLINE, DC_SRC_PPS);
+	ret = dc_activate_pps(cp);
 	if (!ret)
 		ret = dc_get(cp->src, POWER_SUPPLY_PROP_VOLTAGE_MAX, &cp->src_max_uv);
 	if (!ret)
@@ -706,14 +730,8 @@ static unsigned int dc_regulate(struct sc8551 *cp)
 		dc_stop(cp, "pump fault", true);
 		return 0;
 	}
-	/*
-	 * Unplugged, reset or negotiated anew. Only a source that does so soon
-	 * after the start is a weak one; one with several ports also does when
-	 * something is plugged into another port.
-	 */
+	/* unplugged, reset or negotiated anew */
 	if (dc_src_online(cp) != DC_SRC_PPS) {
-		if (ktime_ms_delta(ktime_get_boottime(), cp->started) >= DC_STABLE_MS)
-			cp->failures = 0;
 		dc_stop(cp, "source gone", true);
 		return 0;
 	}
