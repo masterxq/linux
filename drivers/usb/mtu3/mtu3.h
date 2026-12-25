@@ -237,6 +237,11 @@ struct otg_switch_mtk {
 	enum ssusb_partner partner;	/* as last reported by the role switch */
 	bool partner_held;	/* runtime PM reference for that partner */
 	struct device *host_held; /* xHCI held resumed in the host role */
+	struct fwnode_handle *charger;	/* detects the port on D+ and D- */
+	struct notifier_block charger_nb;
+	struct delayed_work det_work;	/* the detection takes too long */
+	unsigned long det_timeout;
+	bool det_wait;		/* the start waits for the charger detection */
 	bool is_u3_drd;
 	bool manual_drd_enabled;
 };

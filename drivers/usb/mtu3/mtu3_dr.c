@@ -8,6 +8,7 @@
  */
 
 #include <linux/pm_runtime.h>
+#include <linux/power_supply.h>
 #include <linux/string_choices.h>
 #include "mtu3.h"
 #include "mtu3_dr.h"
@@ -15,6 +16,9 @@
 
 #define USB2_PORT 2
 #define USB3_PORT 3
+
+/* a slow plug included, the detection takes less than 1 s */
+#define SSUSB_DET_TIMEOUT_MS	2000
 
 static inline struct ssusb_mtk *otg_sx_to_ssusb(struct otg_switch_mtk *otg_sx)
 {
@@ -153,6 +157,121 @@ static void ssusb_host_hold(struct ssusb_mtk *ssusb, bool hold)
 	}
 }
 
+/* the kind of port the charger found, unknown without a result (yet) */
+static int ssusb_charger_usb_type(struct ssusb_mtk *ssusb)
+{
+	union power_supply_propval online, type;
+	struct power_supply *psy;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_POWER_SUPPLY))
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+
+	psy = power_supply_get_by_reference(dev_fwnode(ssusb->dev), "power-supplies");
+	/* not registered yet */
+	if (IS_ERR_OR_NULL(psy))
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online);
+	if (!ret)
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &type);
+	power_supply_put(psy);
+
+	return ret || !online.intval ? POWER_SUPPLY_USB_TYPE_UNKNOWN : type.intval;
+}
+
+/*
+ * The charger detection (BC1.2) measures on D+ and D-: a pullup on D+ makes a
+ * dedicated charging port with both lines shorted look like a host. Connect
+ * only after the detection, or after a timeout without a result, and not at
+ * all to a dedicated charging port: there is no host, and a loose contact
+ * starts the detection again.
+ */
+static bool ssusb_hold_off_connect(struct otg_switch_mtk *otg_sx)
+{
+	struct ssusb_mtk *ssusb = otg_sx_to_ssusb(otg_sx);
+
+	if (!otg_sx->charger || ssusb->u3d->is_active)
+		return false;
+
+	switch (ssusb_charger_usb_type(ssusb)) {
+	case POWER_SUPPLY_USB_TYPE_DCP:
+		/* a new detection gets the full time again */
+		otg_sx->det_wait = false;
+		return true;
+	case POWER_SUPPLY_USB_TYPE_UNKNOWN:
+		break;
+	default:
+		return false;
+	}
+
+	if (!otg_sx->det_wait) {
+		otg_sx->det_wait = true;
+		otg_sx->det_timeout = jiffies + msecs_to_jiffies(SSUSB_DET_TIMEOUT_MS);
+		mod_delayed_work(system_freezable_wq, &otg_sx->det_work,
+				 msecs_to_jiffies(SSUSB_DET_TIMEOUT_MS));
+		return true;
+	}
+
+	return time_before(jiffies, otg_sx->det_timeout);
+}
+
+static void ssusb_det_work(struct work_struct *work)
+{
+	struct otg_switch_mtk *otg_sx =
+		container_of(to_delayed_work(work), struct otg_switch_mtk, det_work);
+
+	queue_work(system_freezable_wq, &otg_sx->dr_work);
+}
+
+static int ssusb_charger_notifier(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct otg_switch_mtk *otg_sx =
+		container_of(nb, struct otg_switch_mtk, charger_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && psy->dev.parent &&
+	    dev_fwnode(psy->dev.parent) == otg_sx->charger)
+		queue_work(system_freezable_wq, &otg_sx->dr_work);
+
+	return NOTIFY_OK;
+}
+
+static int ssusb_charger_init(struct otg_switch_mtk *otg_sx)
+{
+	struct ssusb_mtk *ssusb = otg_sx_to_ssusb(otg_sx);
+	struct fwnode_handle *charger;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_POWER_SUPPLY) || !ssusb_tracks_partner(ssusb))
+		return 0;
+
+	/* the charger is optional */
+	charger = fwnode_find_reference(dev_fwnode(ssusb->dev), "power-supplies", 0);
+	if (IS_ERR(charger))
+		return PTR_ERR(charger) == -ENOENT ? 0 : PTR_ERR(charger);
+
+	otg_sx->charger = charger;
+	otg_sx->charger_nb.notifier_call = ssusb_charger_notifier;
+	ret = power_supply_reg_notifier(&otg_sx->charger_nb);
+	if (ret) {
+		otg_sx->charger = NULL;
+		fwnode_handle_put(charger);
+	}
+
+	return ret;
+}
+
+/* no more work is queued for the charger, a running one may still use it */
+static void ssusb_charger_stop(struct otg_switch_mtk *otg_sx)
+{
+	if (!otg_sx->charger)
+		return;
+
+	power_supply_unreg_notifier(&otg_sx->charger_nb);
+	disable_delayed_work_sync(&otg_sx->det_work);
+}
+
 static void ssusb_mode_sw_work(struct work_struct *work)
 {
 	struct otg_switch_mtk *otg_sx =
@@ -205,8 +324,8 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 		ssusb->is_host = false;
 		ssusb_set_vbus(otg_sx, 0);
 		switch_port_to_device(ssusb);
-		/* without a partner the device controller stays stopped */
-		if (!tracked || partner)
+		/* otherwise started below, once a partner is attached */
+		if (!tracked)
 			mtu3_start(mtu);
 		break;
 	case USB_ROLE_NONE:
@@ -223,10 +342,14 @@ out:
 	 * stopped (D+ released) before the controller runtime suspends and
 	 * started again for the next partner.
 	 */
-	if (tracked && !ssusb->is_host) {
-		if (partner)
+	if (tracked && !ssusb->is_host && partner) {
+		if (!ssusb_hold_off_connect(otg_sx)) {
+			otg_sx->det_wait = false;
 			ssusb_gadget_attach(ssusb);
-		else
+		}
+	} else {
+		otg_sx->det_wait = false;
+		if (tracked && !ssusb->is_host)
 			ssusb_gadget_detach(ssusb);
 	}
 
@@ -374,9 +497,14 @@ static int ssusb_role_sw_register(struct otg_switch_mtk *otg_sx)
 int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 {
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
-	int ret = 0;
+	int ret;
 
 	INIT_WORK(&otg_sx->dr_work, ssusb_mode_sw_work);
+	INIT_DELAYED_WORK(&otg_sx->det_work, ssusb_det_work);
+
+	ret = ssusb_charger_init(otg_sx);
+	if (ret)
+		return ret;
 
 	if (otg_sx->manual_drd_enabled)
 		ssusb_dr_debugfs_init(ssusb);
@@ -384,6 +512,11 @@ int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 		ret = ssusb_role_sw_register(otg_sx);
 	else
 		ret = ssusb_extcon_register(otg_sx);
+	if (ret) {
+		ssusb_charger_stop(otg_sx);
+		disable_work_sync(&otg_sx->dr_work);
+		fwnode_handle_put(otg_sx->charger);
+	}
 
 	return ret;
 }
@@ -392,7 +525,9 @@ void ssusb_otg_switch_exit(struct ssusb_mtk *ssusb)
 {
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
 
+	ssusb_charger_stop(otg_sx);
 	disable_work_sync(&otg_sx->dr_work);
+	fwnode_handle_put(otg_sx->charger);
 	usb_role_switch_unregister(otg_sx->role_sw);
 	ssusb_host_hold(ssusb, false);
 	if (otg_sx->partner_held) {
