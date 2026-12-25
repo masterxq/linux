@@ -2439,8 +2439,13 @@ static u_int8_t rsnParserCheckForPmkid(struct ADAPTER *prAdapter,
 #endif
 
 	if (IS_FEATURE_DISABLED(prAdapter->rWifiVar.fgSapCheckPmkidInDriver) ||
-	    !rsnKeyMgmtSae(prBssInfo->u4RsnSelectedAKMSuite) ||
 	    prRsnInfo->u2PmkidCount <= 0)
+		return TRUE;
+
+	/* Only SAE stations have an entry. In transition mode a PSK station
+	 * must not be refused for a PMKID, it has no SAE to fall back to.
+	 */
+	if (!rsnKeyMgmtSae(prRsnInfo->au4AuthKeyMgtSuite[0]))
 		return TRUE;
 
 	/* Straight after SAE the PMKID is that of the new PMKSA. hostapd

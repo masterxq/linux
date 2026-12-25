@@ -406,10 +406,9 @@ bow_proc:
 
 		/*
 		 * lisbon: SAE authentication runs in hostapd. The AP keeps one
-		 * selected AKM, and in WPA2/WPA3 transition mode (PSK,
-		 * PSK-SHA256, SAE; NetworkManager hotspot) that is PSK-SHA256,
-		 * so SAE frames were answered here as open system and SAE
-		 * stations never connected. Forward every SAE frame.
+		 * selected AKM, SAE in WPA2/WPA3 transition mode: hostapd then
+		 * answers all stations, those with PSK (open system) as well.
+		 * SAE frames never get an open system answer from here.
 		 */
 		if (rsnKeyMgmtSae(prBssInfo->u4RsnSelectedAKMSuite) ||
 		    prAuthFrame->u2AuthAlgNum == AUTH_ALGORITHM_NUM_SAE ||

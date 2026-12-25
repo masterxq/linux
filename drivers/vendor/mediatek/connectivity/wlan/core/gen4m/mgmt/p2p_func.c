@@ -4351,8 +4351,12 @@ p2pFuncValidateAuth(struct ADAPTER *prAdapter,
 			(prP2pBssInfo->u4RsnSelectedAKMSuite ==
 			RSN_AKM_SUITE_OWE))
 			DBGLOG(P2P, INFO, "[OWE] Fall through PMF check\n");
+		/* fgSaeRequireMfp: this station is associated with SAE. In
+		 * transition mode stations with PSK keep their connection.
+		 */
 		else if (fgPmfConn &&
 			(!rsnKeyMgmtSae(prP2pBssInfo->u4RsnSelectedAKMSuite) ||
+			!prStaRec->rPmfCfg.fgSaeRequireMfp ||
 			(prAdapter->rWifiVar.fgSapAuthPolicy ==
 			P2P_AUTH_POLICY_IGNORE))) {
 			DBGLOG(P2P, WARN, "PMF Connction, return false\n");
@@ -5399,12 +5403,21 @@ p2pFuncParseBeaconContent(struct ADAPTER *prAdapter,
 					prP2pBssInfo
 					->u4RsnSelectedAKMSuite
 					= rRsnIe.au4AuthKeyMgtSuite[i];
+			}
 
-				if (i < P2P_MAX_AKM_SUITES) {
+			/* In transition mode SAE wins over the PSK AKMs,
+			 * wherever it is in the list: the PMKID check and the
+			 * authentication of returning stations depend on it.
+			 */
+			for (i = 0; i < rRsnIe.u4AuthKeyMgtSuiteCount; i++) {
+				uint32_t u4Akm = rRsnIe.au4AuthKeyMgtSuite[i];
+
+				if (rsnKeyMgmtSae(u4Akm))
+					prP2pBssInfo->u4RsnSelectedAKMSuite =
+						u4Akm;
+				if (i < P2P_MAX_AKM_SUITES)
 					prP2pSpecificBssInfo
-					->au4KeyMgtSuite[i]
-					= rRsnIe.au4AuthKeyMgtSuite[i];
-				}
+						->au4KeyMgtSuite[i] = u4Akm;
 			}
 			DBGLOG(RSN, ERROR,
 				"bcn mfpc:%d, mfpr:%d, sha256:%d, 0x%04x\n",
