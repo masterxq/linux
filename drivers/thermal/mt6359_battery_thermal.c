@@ -343,13 +343,20 @@ static int mt6359_bat_thermal_probe(struct platform_device *pdev)
 static int mt6359_bat_thermal_prepare(struct device *dev)
 {
 	struct mt6359_bat_thermal *bt = dev_get_drvdata(dev);
+	int ret;
 
 	if (device_may_wakeup(dev) && power_supply_is_system_supplied() > 0)
 		return 0;
 
 	guard(mutex)(&bt->lock);
 	bt->suspended = true;
-	return mt6359_bat_stop(bt);
+	ret = mt6359_bat_stop(bt);
+	/* complete() is not called for a device that failed to prepare */
+	if (ret) {
+		bt->suspended = false;
+		mt6359_bat_start(bt);
+	}
+	return ret;
 }
 
 static void mt6359_bat_thermal_complete(struct device *dev)
