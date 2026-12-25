@@ -147,9 +147,9 @@
 #define DC_SRC_FIXED		1
 #define DC_SRC_PPS		2
 
-static bool direct_charge;
+static bool direct_charge = true;
 module_param(direct_charge, bool, 0644);
-MODULE_PARM_DESC(direct_charge, "charge through the pumps from USB PD PPS sources (default: off)");
+MODULE_PARM_DESC(direct_charge, "charge through the pumps from USB PD PPS sources (default: on)");
 
 struct sc8551_limit {
 	u32 at;		/* upper end of the range: uV or C */
