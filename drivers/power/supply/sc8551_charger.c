@@ -140,6 +140,7 @@
 #define DC_ERROR_COUNT		3
 #define DC_MAX_FAILURES		3	/* per connected source */
 #define DC_SRC_GONE_MS		5000	/* a hard reset is over in about 2 s */
+#define DC_DROP_GONE_MS		60000	/* ... but an overloaded source may take longer */
 #define DC_STABLE_MS		300000	/* a source that lasts this long is not a weak one */
 
 #define DC_MAX_STEPS		6
@@ -192,6 +193,7 @@ struct sc8551 {
 	bool done;			/* finished, the main charger tops up */
 	int failures;
 	bool src_gone;
+	bool dropped;			/* a failure ended direct charging */
 	ktime_t src_gone_since;
 	ktime_t started;
 	int errors;
@@ -540,8 +542,10 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 	if (dc_restore_term(cp))
 		dev_err(cp->dev, "cannot restore the termination of the main charger\n");
 
-	if (failed)
+	if (failed) {
 		cp->failures++;
+		cp->dropped |= cp->running;
+	}
 	if (cp->running)
 		dev_info(cp->dev, "direct charging ended: %s\n", why);
 	else
@@ -553,8 +557,9 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 
 /*
  * The online property of the source, 0 without one. A source that comes back
- * soon has only gone through a hard reset; only after a longer absence it
- * counts as a new one, which starts afresh.
+ * soon has only gone through a hard reset, or switched off for a while under
+ * the load of direct charging; only after a longer absence it counts as a new
+ * one, which starts afresh.
  */
 static int dc_src_online(struct sc8551 *cp)
 {
@@ -567,8 +572,10 @@ static int dc_src_online(struct sc8551 *cp)
 		return 0;
 	}
 	if (cp->src_gone &&
-	    ktime_ms_delta(ktime_get_boottime(), cp->src_gone_since) >= DC_SRC_GONE_MS) {
+	    ktime_ms_delta(ktime_get_boottime(), cp->src_gone_since) >=
+	    (cp->dropped ? DC_DROP_GONE_MS : DC_SRC_GONE_MS)) {
 		cp->failures = 0;
+		cp->dropped = false;
 		cp->done = false;
 	}
 	cp->src_gone = false;
@@ -687,7 +694,7 @@ static int dc_start(struct sc8551 *cp)
 static unsigned int dc_regulate(struct sc8551 *cp)
 {
 	const struct sc8551_limit *last = &cp->vsteps[cp->nvsteps - 1];
-	int status, temp, vbat, ibat, ibus, gauge_ua, uv, ret;
+	int status, temp, vbat, ibat, ibus, main_ua, gauge_ua, uv, old_uv, ret;
 	struct sc8551_reading a = {}, b = {};
 	u32 lim;
 
@@ -726,6 +733,9 @@ static unsigned int dc_regulate(struct sc8551 *cp)
 		dc_stop(cp, "measurement failed", true);
 		return 0;
 	}
+	/* the main charger is connected to the same input */
+	if (dc_get(cp->chg, POWER_SUPPLY_PROP_CURRENT_NOW, &main_ua) || main_ua <= 0)
+		main_ua = DC_MAIN_UA;
 	if (status != POWER_SUPPLY_STATUS_CHARGING) {
 		cp->done = status == POWER_SUPPLY_STATUS_FULL;
 		dc_stop(cp, "main charger stopped charging", false);
@@ -767,14 +777,15 @@ static unsigned int dc_regulate(struct sc8551 *cp)
 	}
 
 	uv = cp->req_uv;
-	if (vbat >= (int)last->at || ibat > (int)lim + 100000)
+	old_uv = uv;
+	if (vbat >= (int)last->at || ibat > (int)lim + 100000 || ibus + main_ua > cp->src_max_ua)
 		uv -= ibat > (int)lim + 500000 ? 3 * DC_VSTEP_UV : DC_VSTEP_UV;
-	else if (ibat < (int)lim - 150000 && ibus < cp->src_max_ua - 100000)
+	else if (ibat < (int)lim - 150000 && ibus + main_ua < cp->src_max_ua - 150000)
 		uv += DC_VSTEP_UV;
 	uv = min3(uv, cp->src_max_uv, 2 * vbat + DC_MAX_OVER_UV);
 
 	/* the current limit of the source follows as a second bound */
-	ret = dc_request(cp, uv, (int)lim / 2 + 250000);
+	ret = dc_request(cp, uv, (int)lim / 2 + DC_MAIN_UA + 250000);
 	if (ret) {
 		if (++cp->errors >= DC_ERROR_COUNT) {
 			dc_stop(cp, "source does not answer", true);
@@ -789,7 +800,8 @@ static unsigned int dc_regulate(struct sc8551 *cp)
 		vbat / 1000, ibat / 1000, lim / 1000, a.vbus_uv / 1000, cp->req_uv / 1000,
 		a.ibus_ua / 1000, b.ibus_ua / 1000, temp, a.tdie_mc / 1000, b.tdie_mc / 1000);
 
-	return abs(ibat - (int)lim) > 300000 ? DC_POLL_RAMP_MS : DC_POLL_MS;
+	/* slow again once the source is at its limit */
+	return uv != old_uv && abs(ibat - (int)lim) > 300000 ? DC_POLL_RAMP_MS : DC_POLL_MS;
 }
 
 static void dc_work(struct work_struct *work)
@@ -1135,7 +1147,7 @@ static int sc8551_probe(struct i2c_client *client)
 	return devm_add_action_or_reset(dev, sc8551_debugfs_remove, cp->debugfs);
 }
 
-static int sc8551_suspend(struct device *dev)
+static int sc8551_prepare(struct device *dev)
 {
 	struct sc8551 *cp = dev_get_drvdata(dev);
 
@@ -1143,7 +1155,10 @@ static int sc8551_suspend(struct device *dev)
 	return READ_ONCE(cp->running) ? -EBUSY : 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(sc8551_pm_ops, sc8551_suspend, NULL);
+/* before any device is suspended for nothing */
+static const struct dev_pm_ops sc8551_pm_ops = {
+	.prepare = sc8551_prepare,
+};
 
 static void sc8551_shutdown(struct i2c_client *client)
 {
