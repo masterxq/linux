@@ -18,6 +18,7 @@
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
@@ -138,6 +139,7 @@
 #define DC_TAPER_COUNT		5
 #define DC_ERROR_COUNT		3
 #define DC_MAX_FAILURES		3	/* per connected source */
+#define DC_SRC_GONE_MS		5000	/* a hard reset is over in about 2 s */
 
 #define DC_MAX_STEPS		6
 
@@ -188,6 +190,8 @@ struct sc8551 {
 	bool running;
 	bool done;			/* finished, the main charger tops up */
 	int failures;
+	bool src_gone;
+	ktime_t src_gone_since;
 	int errors;
 	int taper;
 	int req_uv;
@@ -545,16 +549,37 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 	power_supply_changed(cp->psy);
 }
 
+/*
+ * The online property of the source, 0 without one. A source that comes back
+ * soon has only gone through a hard reset; only after a longer absence it
+ * counts as a new one, which starts afresh.
+ */
+static int dc_src_online(struct sc8551 *cp)
+{
+	int online;
+
+	if (dc_get(cp->src, POWER_SUPPLY_PROP_ONLINE, &online) || online <= 0) {
+		if (!cp->src_gone)
+			cp->src_gone_since = ktime_get_boottime();
+		cp->src_gone = true;
+		return 0;
+	}
+	if (cp->src_gone &&
+	    ktime_ms_delta(ktime_get_boottime(), cp->src_gone_since) >= DC_SRC_GONE_MS) {
+		cp->failures = 0;
+		cp->done = false;
+	}
+	cp->src_gone = false;
+	return online;
+}
+
 static bool dc_wanted(struct sc8551 *cp)
 {
 	int online, type, status, cap, vbat, temp;
 
-	if (dc_get(cp->src, POWER_SUPPLY_PROP_ONLINE, &online) || online <= 0) {
-		/* the next source starts afresh */
-		cp->failures = 0;
-		cp->done = false;
+	online = dc_src_online(cp);
+	if (!online)
 		return false;
-	}
 	if (!READ_ONCE(direct_charge) || cp->done || cp->failures >= DC_MAX_FAILURES)
 		return false;
 	if (online != DC_SRC_FIXED ||
@@ -659,7 +684,7 @@ static int dc_start(struct sc8551 *cp)
 static unsigned int dc_regulate(struct sc8551 *cp)
 {
 	const struct sc8551_limit *last = &cp->vsteps[cp->nvsteps - 1];
-	int online, status, temp, vbat, ibat, ibus, gauge_ua, uv, ret;
+	int status, temp, vbat, ibat, ibus, gauge_ua, uv, ret;
 	struct sc8551_reading a = {}, b = {};
 	u32 lim;
 
@@ -671,8 +696,9 @@ static unsigned int dc_regulate(struct sc8551 *cp)
 		dc_stop(cp, "pump fault", true);
 		return 0;
 	}
-	if (dc_get(cp->src, POWER_SUPPLY_PROP_ONLINE, &online) || online != DC_SRC_PPS) {
-		dc_stop(cp, "source gone", false);
+	/* unplugged, or a reset of the source: only the latter leaves the failure behind */
+	if (dc_src_online(cp) != DC_SRC_PPS) {
+		dc_stop(cp, "source gone", true);
 		return 0;
 	}
 
