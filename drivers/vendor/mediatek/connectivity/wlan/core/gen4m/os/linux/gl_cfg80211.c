@@ -2066,6 +2066,41 @@ int mtk_cfg80211_connect(struct wiphy *wiphy,
 }
 
 #if CFG_SUPPORT_WPA3
+#if (KERNEL_VERSION(5, 1, 0) <= CFG80211_VERSION_CODE)
+/*
+ * hostapd reports each completed SAE authentication of a station together
+ * with the PMKID. Keep it: the association request of a station that comes
+ * back with a cached PMKSA is checked against this list. The OID runs in the
+ * main thread like that check, which walks the list without a lock.
+ */
+static void mtk_cfg80211_store_sta_pmkid(struct GLUE_INFO *prGlueInfo,
+					 uint8_t ucBssIndex,
+					 const uint8_t *pucStaAddr,
+					 const uint8_t *pucPmkid)
+{
+	struct BSS_INFO *prBssInfo;
+	struct PARAM_PMKID rPmkid = {0};
+	uint32_t rStatus;
+	uint32_t u4BufLen;
+
+	if (!IS_BSS_INDEX_VALID(ucBssIndex))
+		return;
+
+	prBssInfo = GET_BSS_INFO_BY_INDEX(prGlueInfo->prAdapter, ucBssIndex);
+	if (!prBssInfo || !IS_BSS_APGO(prBssInfo))
+		return;
+
+	COPY_MAC_ADDR(rPmkid.arBSSID, pucStaAddr);
+	kalMemCopy(rPmkid.arPMKID, pucPmkid, IW_PMKID_LEN);
+	rPmkid.ucBssIdx = ucBssIndex;
+
+	rStatus = kalIoctl(prGlueInfo, wlanoidSetPmkid, &rPmkid,
+			   sizeof(rPmkid), &u4BufLen);
+	if (rStatus != WLAN_STATUS_SUCCESS)
+		DBGLOG(REQ, WARN, "store station PMKID error:%x\n", rStatus);
+}
+#endif
+
 int mtk_cfg80211_external_auth(struct wiphy *wiphy,
 			 struct net_device *ndev,
 			 struct cfg80211_external_auth_params *params)
@@ -2116,9 +2151,15 @@ int mtk_cfg80211_external_auth(struct wiphy *wiphy,
 			params->pmkid[14], params->pmkid[15]);
 #endif
 
+	auth.ucBssIdx = wlanGetBssIdx(ndev);
+#if (KERNEL_VERSION(5, 1, 0) <= CFG80211_VERSION_CODE)
+	if (params->pmkid && params->status == STATUS_CODE_SUCCESSFUL)
+		mtk_cfg80211_store_sta_pmkid(prGlueInfo, auth.ucBssIdx,
+					     params->bssid, params->pmkid);
+#endif
+
 	COPY_MAC_ADDR(auth.bssid, params->bssid);
 	auth.status = params->status;
-	auth.ucBssIdx = wlanGetBssIdx(ndev);
 	rStatus = kalIoctl(prGlueInfo, wlanoidExternalAuthDone, (void *)&auth,
 			   sizeof(auth), &u4BufLen);
 	if (rStatus != WLAN_STATUS_SUCCESS)

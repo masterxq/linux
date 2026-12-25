@@ -2443,6 +2443,12 @@ static u_int8_t rsnParserCheckForPmkid(struct ADAPTER *prAdapter,
 	    prRsnInfo->u2PmkidCount <= 0)
 		return TRUE;
 
+	/* Straight after SAE the PMKID is that of the new PMKSA. hostapd
+	 * checks it itself, and may report it later than this request arrives.
+	 */
+	if (prStaRec->ucAuthAlgNum == AUTH_ALGORITHM_NUM_SAE)
+		return TRUE;
+
 	entry = rsnSearchPmkidEntry(prAdapter,
 		cnmStaRecAuthAddr(prAdapter, prStaRec),
 		prStaRec->ucBssIndex);
