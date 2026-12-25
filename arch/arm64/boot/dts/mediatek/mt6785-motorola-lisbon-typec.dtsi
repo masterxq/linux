@@ -80,6 +80,7 @@
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
+	power-supplies = <&mt6360_chg>;
 
 	port {
 		mtu3_hs_role_sw: endpoint {
