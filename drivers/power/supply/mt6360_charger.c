@@ -11,6 +11,8 @@
 #include <linux/linear_range.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/phy/phy.h>
+#include <linux/phy/phy-mtk-tphy.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -156,6 +158,15 @@ static const char * const mt6360_chg_zone_name[MT6360_ZONE_CNT] = {
 };
 
 /* Charge limits of a zone; ichg 0 means charging is disabled (CHG_EN off) */
+/* Quick Charge, protected by chgdet_lock */
+enum mt6360_qc_state {
+	MT6360_QC_OFF = 0,
+	MT6360_QC_WAIT,		/* D+ at 0.6 V by BC1.2 until the source has seen it */
+	MT6360_QC_REQUEST,	/* 9 V requested */
+	MT6360_QC_ON,		/* source at 9 V */
+	MT6360_QC_FAILED,	/* not until the source is plugged in again */
+};
+
 struct mt6360_chg_limit {
 	u32 ichg;
 	u32 cv;
@@ -208,6 +219,19 @@ struct mt6360_chg_info {
 	u32 mivr_def;
 	u32 src_ua;
 	u32 src_uv;
+	/* optional USB PHY on the same data lines, protected by chgdet_lock */
+	struct phy *phy;
+	bool lines_taken;
+	struct delayed_work lines_work;
+	struct delayed_work bc12_work;
+	bool bc12_checked;
+	/* Quick Charge */
+	bool qc_supported;
+	struct delayed_work qc_work;
+	enum mt6360_qc_state qc_state;
+	unsigned int qc_polls;
+	unsigned int qc_retries;
+	bool qc_mivr_low;
 	/* one log line once the input has settled */
 	struct delayed_work report_work;
 	atomic_t report_changes;
@@ -825,6 +849,8 @@ static const struct power_supply_desc mt6360_charger_desc = {
 				  BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 };
 
+static void mt6360_qc_stop(struct mt6360_chg_info *mci, enum mt6360_qc_state state);
+
 /*
  * OTG boost: no BC1.2 detection on the own output, the D+/D- lines belong to
  * the USB host then. The VBUS interrupt arms the detection again once the
@@ -836,6 +862,7 @@ static int mt6360_chg_otg_enable(struct regulator_dev *rdev)
 	int ret;
 
 	mutex_lock(&mci->chgdet_lock);
+	mt6360_qc_stop(mci, MT6360_QC_OFF);
 	ret = regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE, MT6360_USBCHGEN_MASK, 0);
 	if (!ret) {
 		mci->bc12_en = false;
@@ -899,6 +926,10 @@ static const struct regulator_desc mt6360_otg_rdesc = {
 static void mt6360_chg_src_set(struct mt6360_chg_info *mci, u32 src_ua, u32 src_uv, bool force);
 static void mt6360_chg_report(struct mt6360_chg_info *mci);
 static u32 mt6360_chg_bc12_aicr(struct mt6360_chg_info *mci);
+static void mt6360_qc_start(struct mt6360_chg_info *mci);
+static bool mt6360_bc12_again(struct mt6360_chg_info *mci);
+static void mt6360_lines_take(struct mt6360_chg_info *mci);
+static void mt6360_lines_release(struct mt6360_chg_info *mci);
 
 static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
 {
@@ -927,9 +958,13 @@ static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
 		dev_dbg(mci->dev, "Received attach interrupt, under going...\n");
 		goto out;
 	case MT6360_CHG_TYPE_SDP:
+		if (mt6360_bc12_again(mci))
+			goto out;
 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_SDP;
 		break;
 	case MT6360_CHG_TYPE_SDPNSTD:
+		if (mt6360_bc12_again(mci))
+			goto out;
 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_SDP;
 		break;
 	case MT6360_CHG_TYPE_CDP:
@@ -955,6 +990,10 @@ static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
 		mutex_unlock(&mci->lim_lock);
 		power_supply_changed(mci->psy);
 	}
+	mt6360_qc_start(mci);
+	/* the detection is done; Quick Charge still needs the lines */
+	if (mci->qc_state == MT6360_QC_OFF)
+		mt6360_lines_release(mci);
 out:
 	mutex_unlock(&mci->chgdet_lock);
 	return IRQ_HANDLED;
@@ -979,6 +1018,9 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
 	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
 	if (!pwr_rdy) {
 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		/* the next source must not find the lines driven */
+		mt6360_qc_stop(mci, MT6360_QC_OFF);
+		mci->qc_retries = 0;
 		/* source gone: back to the default input current and MIVR */
 		mutex_lock(&mci->lim_lock);
 		mt6360_chg_src_set(mci, 0, 0, true);
@@ -987,6 +1029,8 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
 
 	}
 	bc12 = pwr_rdy && !mci->otg_on;
+	if (bc12)
+		mt6360_lines_take(mci);
 	ret = regmap_update_bits(mci->regmap,
 				 MT6360_PMU_DEVICE_TYPE,
 				 MT6360_USBCHGEN_MASK,
@@ -1540,6 +1584,28 @@ static int mt6360_chg_guard_init(struct mt6360_chg_info *mci)
 #define MT6360_AICR_DCP_UA	2000000
 #define MT6360_AICR_CDP_UA	1500000
 
+/*
+ * Quick Charge 2.0: a dedicated charging port that has seen 0.6 V on D+ for
+ * 1.25 s separates its data lines and then supplies 9 V for 3.3 V on D+ and
+ * 0.6 V on D-. The BC1.2 detection holds the 0.6 V on D+; it has to be off
+ * before the PHY can set the level on D-. Sources of this kind supply at least
+ * 1.5 A at 9 V. 12 V and 20 V are never requested.
+ */
+#define MT6360_QC_UV			9000000
+#define MT6360_QC_AICR_UA		1500000
+#define MT6360_QC_SWITCH_AICR_UA	500000
+/* the voltage is taken as 9 V within these borders */
+#define MT6360_QC_ON_UV			7500000
+#define MT6360_QC_LOST_UV		6500000
+#define MT6360_QC_MAX_UV		10500000
+#define MT6360_QC_VINOVP_UV		11000000
+/* detection by the source, and time for a PD contract to come first */
+#define MT6360_QC_WAIT_MS		2500
+#define MT6360_QC_POLL_MS		50
+#define MT6360_QC_POLLS			20
+#define MT6360_QC_CHECK_MS		2000
+#define MT6360_QC_RETRIES		3
+
 static u32 mt6360_chg_bc12_aicr(struct mt6360_chg_info *mci)
 {
 	switch (mci->psy_usb_type) {
@@ -1568,8 +1634,15 @@ static void mt6360_chg_report(struct mt6360_chg_info *mci)
 	queue_delayed_work(system_freezable_wq, &mci->report_work, msecs_to_jiffies(delay));
 }
 
+static bool mt6360_qc_on(struct mt6360_chg_info *mci)
+{
+	return READ_ONCE(mci->qc_state) == MT6360_QC_ON && mci->src_uv <= MT6360_SRC_HV_MIN_UV;
+}
+
 static const char *mt6360_chg_src_name(struct mt6360_chg_info *mci)
 {
+	if (mt6360_qc_on(mci))
+		return "Quick Charge, 9 V";
 	if (mci->src_ua)
 		return mci->src_uv > MT6360_SRC_HV_MIN_UV ? "USB PD" : "USB Type-C";
 	switch (mci->psy_usb_type) {
@@ -1607,7 +1680,7 @@ static void mt6360_chg_report_work(struct work_struct *work)
 	mt6360_charger_get_aicr(mci, &aicr);
 	mt6360_charger_get_mivr(mci, &mivr);
 	/* only a Type-C port or a PD contract tell what the source supplies */
-	if (mci->src_ua)
+	if (mci->src_ua && !mt6360_qc_on(mci))
 		snprintf(offer, sizeof(offer), " %u mV, %u mA", mci->src_uv / 1000,
 			 mci->src_ua / 1000);
 	dev_info(mci->dev, "charger: %s%s; input limit %d mA, at least %d mV (input switched %d times)\n",
@@ -1624,7 +1697,7 @@ static void mt6360_chg_report_work(struct work_struct *work)
 static void mt6360_chg_src_set(struct mt6360_chg_info *mci, u32 src_ua, u32 src_uv, bool force)
 {
 	union power_supply_propval aicr, mivr;
-	bool report;
+	bool report, qc;
 	int ret;
 
 	lockdep_assert_held(&mci->lim_lock);
@@ -1632,14 +1705,26 @@ static void mt6360_chg_src_set(struct mt6360_chg_info *mci, u32 src_ua, u32 src_
 	if (!force && src_ua == mci->src_ua && src_uv == mci->src_uv)
 		return;
 
-	aicr.intval = src_ua ? min_t(u32, src_ua, MT6360_AICR_MAX) : mt6360_chg_bc12_aicr(mci);
+	/*
+	 * The pull-up in a USB-A cable goes to VBUS: at 9 V it looks like a
+	 * Type-C port with 1.5 A. Only a PD contract ends Quick Charge.
+	 */
+	qc = READ_ONCE(mci->qc_state) == MT6360_QC_ON && src_uv <= MT6360_SRC_HV_MIN_UV;
+	if (qc)
+		aicr.intval = MT6360_QC_AICR_UA;
+	else if (src_ua)
+		aicr.intval = min_t(u32, src_ua, MT6360_AICR_MAX);
+	else
+		aicr.intval = mt6360_chg_bc12_aicr(mci);
 	mivr.intval = mci->mivr_def;
 	if (src_ua && src_uv > MT6360_SRC_HV_MIN_UV)
 		mivr.intval = max_t(u32, mci->mivr_def, src_uv - MT6360_SRC_IR_DROP_UV);
+	else if (qc && !mci->qc_mivr_low)
+		mivr.intval = max_t(u32, mci->mivr_def, MT6360_QC_UV - MT6360_SRC_IR_DROP_UV);
 
+	/* MIVR also without AICR: too high, it would stop the charge at 5 V */
 	ret = mt6360_charger_set_aicr(mci, &aicr);
-	if (!ret)
-		ret = mt6360_charger_set_mivr(mci, &mivr);
+	ret = mt6360_charger_set_mivr(mci, &mivr) ?: ret;
 	if (ret) {
 		dev_err(mci->dev, "cannot set the input limits: %d\n", ret);
 		return;
@@ -1654,6 +1739,295 @@ static void mt6360_chg_src_set(struct mt6360_chg_info *mci, u32 src_ua, u32 src_
 	mci->src_uv = src_uv;
 	if (report)
 		mt6360_chg_report(mci);
+}
+
+static void mt6360_qc_set_limits(struct mt6360_chg_info *mci)
+{
+	guard(mutex)(&mci->lim_lock);
+	mt6360_chg_src_set(mci, mci->src_ua, mci->src_uv, true);
+}
+
+/* the detection takes up to 0.8 s */
+#define MT6360_BC12_TIMEOUT_MS	2000
+#define MT6360_BC12_AGAIN_MS	300
+
+/*
+ * The pull-up of the USB device controller on D+ makes BC1.2 take a dedicated
+ * charging port for a USB host. Keep the PHY off the lines while it runs.
+ * Caller holds chgdet_lock.
+ */
+static void mt6360_lines_take(struct mt6360_chg_info *mci)
+{
+	lockdep_assert_held(&mci->chgdet_lock);
+
+	if (!mci->phy)
+		return;
+	if (phy_set_mode_ext(mci->phy, PHY_MODE_USB_DEVICE, MTK_TPHY_USB_BC12_DETECT))
+		return;
+	mci->lines_taken = true;
+	mci->bc12_checked = false;
+	mod_delayed_work(system_freezable_wq, &mci->lines_work,
+			 msecs_to_jiffies(MT6360_BC12_TIMEOUT_MS));
+}
+
+/* Caller holds chgdet_lock */
+static void mt6360_lines_release(struct mt6360_chg_info *mci)
+{
+	lockdep_assert_held(&mci->chgdet_lock);
+
+	if (!mci->lines_taken)
+		return;
+	phy_set_mode_ext(mci->phy, PHY_MODE_USB_DEVICE, MTK_TPHY_USB_LINES_RELEASE);
+	mci->lines_taken = false;
+}
+
+/*
+ * A plug that goes in slowly connects VBUS before the data lines, and a
+ * dedicated charging port looks like a USB host then. Check a USB host for a
+ * second time before the PHY gets the lines back.
+ * Caller holds chgdet_lock. Returns true if another result will follow.
+ */
+static bool mt6360_bc12_again(struct mt6360_chg_info *mci)
+{
+	lockdep_assert_held(&mci->chgdet_lock);
+
+	if (!mci->lines_taken || mci->bc12_checked)
+		return false;
+	mci->bc12_checked = true;
+	if (regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE, MT6360_USBCHGEN_MASK, 0))
+		return false;
+	mod_delayed_work(system_freezable_wq, &mci->bc12_work,
+			 msecs_to_jiffies(MT6360_BC12_AGAIN_MS));
+	return true;
+}
+
+static void mt6360_bc12_work(struct work_struct *work)
+{
+	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
+						   struct mt6360_chg_info, bc12_work);
+
+	guard(mutex)(&mci->chgdet_lock);
+	if (!mci->bc12_en || !mci->lines_taken || mci->qc_state != MT6360_QC_OFF)
+		return;
+	regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE,
+			   MT6360_USBCHGEN_MASK, MT6360_USBCHGEN_MASK);
+	mod_delayed_work(system_freezable_wq, &mci->lines_work,
+			 msecs_to_jiffies(MT6360_BC12_TIMEOUT_MS));
+}
+
+/* USB has to work without a result of the detection, too */
+static void mt6360_lines_work(struct work_struct *work)
+{
+	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
+						   struct mt6360_chg_info, lines_work);
+
+	guard(mutex)(&mci->chgdet_lock);
+	if (mci->qc_state == MT6360_QC_OFF || mci->qc_state == MT6360_QC_FAILED)
+		mt6360_lines_release(mci);
+}
+
+/* Caller holds chgdet_lock */
+static void mt6360_qc_stop(struct mt6360_chg_info *mci, enum mt6360_qc_state state)
+{
+	enum mt6360_qc_state old = mci->qc_state;
+
+	lockdep_assert_held(&mci->chgdet_lock);
+
+	WRITE_ONCE(mci->qc_state, state);
+	mci->qc_mivr_low = false;
+	if (old != MT6360_QC_REQUEST && old != MT6360_QC_ON) {
+		mt6360_lines_release(mci);
+		return;
+	}
+	/* the source goes back to 5 V: MIVR has to be below that first */
+	mt6360_qc_set_limits(mci);
+	mt6360_lines_release(mci);
+	power_supply_changed(mci->psy);
+}
+
+/* Caller holds chgdet_lock */
+static void mt6360_qc_start(struct mt6360_chg_info *mci)
+{
+	lockdep_assert_held(&mci->chgdet_lock);
+
+	if (!mci->qc_supported || mci->qc_state != MT6360_QC_OFF ||
+	    mci->psy_usb_type != POWER_SUPPLY_USB_TYPE_DCP)
+		return;
+	WRITE_ONCE(mci->qc_state, MT6360_QC_WAIT);
+	mod_delayed_work(system_freezable_wq, &mci->qc_work, msecs_to_jiffies(MT6360_QC_WAIT_MS));
+}
+
+static int mt6360_qc_request(struct mt6360_chg_info *mci)
+{
+	union power_supply_propval aicr = { .intval = MT6360_QC_SWITCH_AICR_UA };
+	int ret;
+
+	ret = phy_set_mode_ext(mci->phy, PHY_MODE_USB_DEVICE, MTK_TPHY_USB_HVDCP_DETECT);
+	if (ret)
+		return ret;
+	mci->lines_taken = true;
+	/* from here on mt6360_qc_stop() has limits to undo */
+	WRITE_ONCE(mci->qc_state, MT6360_QC_REQUEST);
+	mci->qc_polls = 0;
+
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE, MT6360_USBCHGEN_MASK, 0);
+	if (ret)
+		return ret;
+	mci->bc12_en = false;
+
+	scoped_guard(mutex, &mci->lim_lock)
+		ret = mt6360_charger_set_aicr(mci, &aicr);
+	if (ret)
+		return ret;
+	return phy_set_mode_ext(mci->phy, PHY_MODE_USB_DEVICE, MTK_TPHY_USB_HVDCP_9V);
+}
+
+/* The source fell back to 5 V: let BC1.2 introduce the phone again */
+static void mt6360_qc_lost(struct mt6360_chg_info *mci)
+{
+	if (mci->qc_retries >= MT6360_QC_RETRIES) {
+		dev_info(mci->dev, "Quick Charge: source does not hold 9 V, staying at 5 V\n");
+		mt6360_qc_stop(mci, MT6360_QC_FAILED);
+		return;
+	}
+	mci->qc_retries++;
+	mt6360_qc_stop(mci, MT6360_QC_OFF);
+	mt6360_lines_take(mci);
+	if (!regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE,
+				MT6360_USBCHGEN_MASK, MT6360_USBCHGEN_MASK))
+		mci->bc12_en = true;
+}
+
+static void mt6360_qc_work(struct work_struct *work)
+{
+	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
+						   struct mt6360_chg_info, qc_work);
+	union power_supply_propval val, mivr;
+	unsigned int delay = MT6360_QC_CHECK_MS;
+	bool pd;
+	int ret;
+
+	guard(mutex)(&mci->chgdet_lock);
+	if (mci->qc_state == MT6360_QC_OFF || mci->qc_state == MT6360_QC_FAILED)
+		return;
+	/*
+	 * A Type-C port or a PD contract takes precedence. Once 9 V has been
+	 * requested only the contract counts, see mt6360_chg_src_set().
+	 */
+	pd = mci->qc_state == MT6360_QC_WAIT ? READ_ONCE(mci->src_ua) :
+					       READ_ONCE(mci->src_uv) > MT6360_SRC_HV_MIN_UV;
+	if (!mci->pwr_rdy || mci->otg_on || pd) {
+		mt6360_qc_stop(mci, MT6360_QC_FAILED);
+		return;
+	}
+	ret = mt6360_chg_read_input(mci->vbus, &val);
+	if (ret) {
+		dev_warn(mci->dev, "Quick Charge: cannot read the input voltage: %d\n", ret);
+		mt6360_qc_stop(mci, MT6360_QC_FAILED);
+		return;
+	}
+	if (val.intval > MT6360_QC_MAX_UV) {
+		dev_warn(mci->dev, "Quick Charge: input at %d mV, back to 5 V\n",
+			 val.intval / 1000);
+		mt6360_qc_stop(mci, MT6360_QC_FAILED);
+		return;
+	}
+
+	switch (mci->qc_state) {
+	case MT6360_QC_WAIT:
+		ret = mt6360_qc_request(mci);
+		if (ret) {
+			if (ret != -ENODEV)
+				dev_warn(mci->dev, "Quick Charge: request failed: %d\n", ret);
+			mt6360_qc_stop(mci, MT6360_QC_FAILED);
+			return;
+		}
+		delay = MT6360_QC_POLL_MS;
+		break;
+	case MT6360_QC_REQUEST:
+		if (val.intval >= MT6360_QC_ON_UV) {
+			WRITE_ONCE(mci->qc_state, MT6360_QC_ON);
+			mt6360_qc_set_limits(mci);
+			power_supply_changed(mci->psy);
+		} else if (++mci->qc_polls >= MT6360_QC_POLLS) {
+			dev_info(mci->dev, "Quick Charge: source stays at %d mV\n",
+				 val.intval / 1000);
+			mt6360_qc_stop(mci, MT6360_QC_FAILED);
+			delay = 0;
+		} else {
+			delay = MT6360_QC_POLL_MS;
+		}
+		break;
+	case MT6360_QC_ON:
+		if (val.intval < MT6360_QC_LOST_UV) {
+			mt6360_qc_lost(mci);
+			return;
+		}
+		if (mci->qc_mivr_low) {
+			mivr.intval = max_t(u32, mci->mivr_def,
+					    MT6360_QC_UV - MT6360_SRC_IR_DROP_UV);
+			scoped_guard(mutex, &mci->lim_lock) {
+				ret = mt6360_charger_set_mivr(mci, &mivr);
+				mci->qc_mivr_low = ret;
+			}
+		}
+		break;
+	default:
+		return;
+	}
+	if (delay)
+		mod_delayed_work(system_freezable_wq, &mci->qc_work, msecs_to_jiffies(delay));
+}
+
+/*
+ * Nobody watches the source during system sleep: with MIVR at its default the
+ * battery is charged at 5 V as well, should the source fall back.
+ */
+static int mt6360_qc_sleep(struct mt6360_chg_info *mci)
+{
+	union power_supply_propval mivr = { .intval = mci->mivr_def };
+	int ret;
+
+	guard(mutex)(&mci->chgdet_lock);
+	/* a few seconds after plugging in: with the works frozen it would stay half done */
+	if (mci->lines_taken && mci->qc_state != MT6360_QC_ON)
+		return -EBUSY;
+	if (mci->qc_state != MT6360_QC_ON)
+		return 0;
+	scoped_guard(mutex, &mci->lim_lock) {
+		ret = mt6360_charger_set_mivr(mci, &mivr);
+		mci->qc_mivr_low = !ret;
+	}
+	return ret;
+}
+
+static void mt6360_qc_release(void *data)
+{
+	struct mt6360_chg_info *mci = data;
+
+	guard(mutex)(&mci->chgdet_lock);
+	mt6360_qc_stop(mci, MT6360_QC_FAILED);
+}
+
+static int mt6360_qc_init(struct mt6360_chg_info *mci)
+{
+	int ret;
+
+	if (!mci->phy)
+		return 0;
+	/* 9 V needs a view of the input voltage and room below the overvoltage limit */
+	mci->qc_supported = mci->vbus && mci->vinovp >= MT6360_QC_VINOVP_UV;
+	ret = devm_add_action_or_reset(mci->dev, mt6360_qc_release, mci);
+	if (ret)
+		return ret;
+	/* bc12_work queues lines_work and has to be cancelled first */
+	ret = devm_delayed_work_autocancel(mci->dev, &mci->lines_work, mt6360_lines_work);
+	if (ret)
+		return ret;
+	ret = devm_delayed_work_autocancel(mci->dev, &mci->bc12_work, mt6360_bc12_work);
+	if (ret)
+		return ret;
+	return devm_delayed_work_autocancel(mci->dev, &mci->qc_work, mt6360_qc_work);
 }
 
 static void mt6360_chg_src_work(struct work_struct *work)
@@ -1795,6 +2169,10 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	mci->phy = devm_phy_optional_get(&pdev->dev, "usb2");
+	if (IS_ERR(mci->phy))
+		return dev_err_probe(&pdev->dev, PTR_ERR(mci->phy), "Failed to get the USB PHY\n");
+
 	ret = mt6360_chg_init_setting(mci);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
@@ -1836,6 +2214,10 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	if (IS_ERR(mci->psy))
 		return dev_err_probe(&pdev->dev, PTR_ERR(mci->psy),
 				     "Failed to register power supply dev\n");
+
+	ret = mt6360_qc_init(mci);
+	if (ret)
+		return ret;
 
 	mt6360_chg_dump(mci, "initial");
 
@@ -1891,6 +2273,11 @@ static int mt6360_charger_prepare(struct device *dev)
 {
 	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
 
+	int ret;
+
+	ret = mt6360_qc_sleep(mci);
+	if (ret)
+		return ret;
 	return mci->bat_tz ? mt6360_chg_guard_check(mci, true) : 0;
 }
 
@@ -1900,12 +2287,23 @@ static void mt6360_charger_complete(struct device *dev)
 
 	if (mci->bat_tz)
 		mod_delayed_work(system_freezable_wq, &mci->guard_work, 0);
+	if (READ_ONCE(mci->qc_state) == MT6360_QC_ON)
+		mod_delayed_work(system_freezable_wq, &mci->qc_work, 0);
 }
 
 static const struct dev_pm_ops mt6360_charger_pm_ops = {
 	.prepare = pm_sleep_ptr(mt6360_charger_prepare),
 	.complete = pm_sleep_ptr(mt6360_charger_complete),
 };
+
+/* Leave no MIVR for 9 V behind when the source falls back to 5 V */
+static void mt6360_charger_shutdown(struct platform_device *pdev)
+{
+	struct mt6360_chg_info *mci = platform_get_drvdata(pdev);
+
+	guard(mutex)(&mci->chgdet_lock);
+	mt6360_qc_stop(mci, MT6360_QC_FAILED);
+}
 
 static const struct of_device_id __maybe_unused mt6360_charger_of_id[] = {
 	{ .compatible = "mediatek,mt6360-chg", },
@@ -1926,6 +2324,7 @@ static struct platform_driver mt6360_charger_driver = {
 		.pm = pm_sleep_ptr(&mt6360_charger_pm_ops),
 	},
 	.probe = mt6360_charger_probe,
+	.shutdown = mt6360_charger_shutdown,
 	.id_table = mt6360_charger_id,
 };
 module_platform_driver(mt6360_charger_driver);
