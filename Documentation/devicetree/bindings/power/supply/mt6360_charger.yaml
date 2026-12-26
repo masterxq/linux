@@ -91,6 +91,16 @@ properties:
       - const: vbus
       - const: ibus
 
+  phys:
+    maxItems: 1
+    description: USB 2.0 PHY on the data lines of the charger input. It is
+      kept off the lines during the BC1.2 detection. With the vbus channel
+      and richtek,vinovp-microvolt of at least 11 V it also asks a Quick
+      Charge 2.0 source for 9 V.
+
+  phy-names:
+    const: usb2
+
   "#cooling-cells":
     const: 2
     description: The charger is a cooling device that lowers the charge
