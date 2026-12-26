@@ -206,6 +206,8 @@ struct sc8551 {
 	int req_ua;
 	int src_max_uv;
 	int src_max_ua;
+	int src_cap_ua;			/* of a source that dropped out, 0 without */
+	int in_ua;			/* last measured input current */
 	int term_ua;			/* of the main charger, to restore */
 	unsigned long req_time;
 	struct dentry *debugfs;
@@ -558,6 +560,15 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 			cp->failures = 0;
 		cp->failures++;
 		cp->dropped |= cp->running;
+		/*
+		 * Once may have been the plug. If it happens again, the source
+		 * or the cable does not carry the current: ask for less.
+		 */
+		if (cp->running && cp->failures > 1) {
+			cp->src_cap_ua = max(cp->in_ua * 2 / 3, DC_START_UA);
+			dev_info(cp->dev, "input limited to %d mA for this source\n",
+				 cp->src_cap_ua / 1000);
+		}
 	}
 	if (cp->running)
 		dev_info(cp->dev, "direct charging ended: %s\n", why);
@@ -590,6 +601,7 @@ static int dc_src_online(struct sc8551 *cp)
 		cp->failures = 0;
 		cp->lost = 0;
 		cp->dropped = false;
+		cp->src_cap_ua = 0;
 		cp->done = false;
 	}
 	cp->src_gone = false;
@@ -661,6 +673,7 @@ static int dc_start(struct sc8551 *cp)
 	cp->taper = 0;
 	cp->req_uv = 0;
 	cp->req_ua = 0;
+	cp->in_ua = 0;
 
 	ret = sc8551_setup(cp, last->at, cp->vsteps[0].ua);
 	if (!ret && cp->second)
@@ -696,6 +709,8 @@ static int dc_start(struct sc8551 *cp)
 	}
 	cp->src_max_uv = min(cp->src_max_uv, DC_VMAX_UV);
 	cp->src_max_ua = min(cp->src_max_ua, DC_IMAX_UA);
+	if (cp->src_cap_ua)
+		cp->src_max_ua = min(cp->src_max_ua, cp->src_cap_ua);
 	if (cp->src_max_uv < 2 * (int)last->at + DC_START_UV ||
 	    cp->src_max_ua < DC_START_UA) {
 		cp->done = true;
@@ -783,6 +798,7 @@ static unsigned int dc_regulate(struct sc8551 *cp)
 
 	vbat = max(vbat, a.vbat_uv);
 	ibus = a.ibus_ua + b.ibus_ua;
+	cp->in_ua = ibus + main_ua;
 	/* the pumps double the input current; the gauge also sees the main charger and the load */
 	ibat = max(2 * ibus + DC_MAIN_UA, gauge_ua);
 	lim = dc_limit(cp, vbat, temp);
