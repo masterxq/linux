@@ -139,10 +139,12 @@
 #define DC_TAPER_COUNT		5
 #define DC_ERROR_COUNT		3
 #define DC_MAX_FAILURES		3	/* per connected source */
+#define DC_MAX_LOST		5	/* connections lost at the start, more count as failures */
 #define DC_SRC_GONE_MS		5000	/* a hard reset is over in about 2 s */
 #define DC_DROP_GONE_MS		60000	/* ... but an overloaded source may take longer */
 #define DC_STABLE_MS		120000	/* a source that lasts this long is not a weak one */
 #define DC_READY_MS		3000	/* for the first contract with the source */
+#define DC_RETRY_MS		5000	/* after a failed start */
 
 #define DC_MAX_STEPS		6
 
@@ -193,6 +195,7 @@ struct sc8551 {
 	bool running;
 	bool done;			/* finished, the main charger tops up */
 	int failures;
+	int lost;
 	bool src_gone;
 	bool dropped;			/* a failure ended direct charging */
 	ktime_t src_gone_since;
@@ -585,6 +588,7 @@ static int dc_src_online(struct sc8551 *cp)
 	    ktime_ms_delta(ktime_get_boottime(), cp->src_gone_since) >=
 	    (cp->dropped ? DC_DROP_GONE_MS : DC_SRC_GONE_MS)) {
 		cp->failures = 0;
+		cp->lost = 0;
 		cp->dropped = false;
 		cp->done = false;
 	}
@@ -626,6 +630,20 @@ static int dc_activate_pps(struct sc8551 *cp)
 
 	for (;;) {
 		ret = dc_set(cp->src, POWER_SUPPLY_PROP_ONLINE, DC_SRC_PPS);
+		if (ret != -EAGAIN || time_after(jiffies, timeout))
+			return ret;
+		msleep(100);
+	}
+}
+
+/* ... and it may answer a question of the source after the switch to PPS */
+static int dc_request_first(struct sc8551 *cp, int uv, int ua)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(DC_READY_MS);
+	int ret;
+
+	for (;;) {
+		ret = dc_request(cp, uv, ua);
 		if (ret != -EAGAIN || time_after(jiffies, timeout))
 			return ret;
 		msleep(100);
@@ -685,13 +703,16 @@ static int dc_start(struct sc8551 *cp)
 		return -ERANGE;
 	}
 
-	ret = dc_request(cp, 2 * vbat + DC_START_UV, DC_START_UA);
+	ret = dc_request_first(cp, 2 * vbat + DC_START_UV, DC_START_UA);
 	if (!ret)
 		ret = sc8551_adc_enable(cp, true);
 	if (!ret && cp->second)
 		ret = sc8551_adc_enable(cp->second, true);
 	if (ret) {
-		dc_stop(cp, "source refuses the start voltage", true);
+		dev_info(cp->dev, "request of the start voltage: %d\n", ret);
+		/* not connected any more: a bouncing plug or a hard reset */
+		dc_stop(cp, "source refuses the start voltage",
+			ret != -ENOTCONN || ++cp->lost > DC_MAX_LOST);
 		return ret;
 	}
 	msleep(300);
@@ -826,15 +847,19 @@ static void dc_work(struct work_struct *work)
 {
 	struct sc8551 *cp = container_of(to_delayed_work(work), struct sc8551, work);
 	unsigned int next = 0;
+	bool tried = false;
 
 	mutex_lock(&cp->lock);
 	if (!cp->running && !dc_get_supplies(cp)) {
 		if (!dc_restore_term(cp) && dc_wanted(cp))
-			dc_start(cp);
+			tried = !!dc_start(cp);
 		if (cp->running)
 			next = DC_POLL_RAMP_MS;
 		else
 			dc_put_supplies(cp);
+		/* there may be no event to wait for */
+		if (tried && !cp->running)
+			next = DC_RETRY_MS;
 	} else if (cp->running) {
 		next = dc_regulate(cp);
 		if (!cp->running) {
