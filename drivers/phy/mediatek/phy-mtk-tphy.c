@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-mtk-tphy.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
@@ -73,10 +74,28 @@
 #define PA6_RG_U2_DISCTH		GENMASK(7, 4)
 #define PA6_RG_U2_SQTH		GENMASK(3, 0)
 
+#define U3P_U2PHYACR3		0x01c
+#define P2C_RG_USB20_PUPD_BIST_EN	BIT(12)
+#define P2C_RG_USB20_EN_PU_DM		BIT(11)
+#define P2C_RG_USB20_EN_PD_DM		BIT(10)
+#define P2C_RG_USB20_EN_PU_DP		BIT(9)
+#define P2C_RG_USB20_EN_PD_DP		BIT(8)
+#define P2C_RG_USB20_PUPD_MSK \
+		(P2C_RG_USB20_PUPD_BIST_EN | \
+		P2C_RG_USB20_EN_PU_DM | P2C_RG_USB20_EN_PD_DM | \
+		P2C_RG_USB20_EN_PU_DP | P2C_RG_USB20_EN_PD_DP)
+
 #define U3P_U2PHYACR4		0x020
+#define P2C_RG_USB20_DM_100K_EN		BIT(17)
 #define P2C_RG_USB20_GPIO_CTL		BIT(9)
 #define P2C_USB20_GPIO_MODE		BIT(8)
 #define P2C_U2_GPIO_CTR_MSK	(P2C_RG_USB20_GPIO_CTL | P2C_USB20_GPIO_MODE)
+
+#define U3P_U2PHYAMON0		0x024
+#define P2C_RGO_USB20_GPIO_DM_O		BIT(1)
+#define P2C_RGO_USB20_GPIO_DP_O		BIT(0)
+#define P2C_RGO_USB20_GPIO_MSK \
+		(P2C_RGO_USB20_GPIO_DM_O | P2C_RGO_USB20_GPIO_DP_O)
 
 #define U3P_U2PHYA_RESV		0x030
 #define P2R_RG_U2PLL_FBDIV_26M		0x1bb13b
@@ -338,6 +357,7 @@ struct mtk_phy_instance {
 	int discth;
 	int pre_emphasis;
 	bool bc12_en;
+	bool lines_off;
 	bool type_force_mode;
 };
 
@@ -858,8 +878,9 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
 		}
 	}
 
-	/* DP/DM BC1.1 path Disable */
-	mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+	/* DP/DM BC1.1 path Disable, unless a detection is running */
+	if (!instance->lines_off)
+		mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
 
 	mtk_phy_update_field(com + U3P_USBPHYACR6, PA6_RG_U2_SQTH, 2);
 
@@ -931,6 +952,65 @@ static void u2_phy_instance_exit(struct mtk_tphy *tphy,
 		mtk_phy_clear_bits(com + U3D_U2PHYDCR0, P2C_RG_SIF_U2PLL_FORCE_ON);
 
 		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
+	}
+}
+
+/* time for the lines to settle, the source filters them for at least 20 ms */
+#define U2_LINES_SETTLE_US		60000
+
+static void u2_phy_lines_release(struct mtk_phy_instance *instance)
+{
+	void __iomem *com = instance->u2_banks.com;
+
+	mtk_phy_clear_bits(com + U3P_U2PHYACR3, P2C_RG_USB20_PUPD_MSK);
+	mtk_phy_clear_bits(com + U3P_U2PHYACR4,
+			   P2C_RG_USB20_DM_100K_EN | P2C_USB20_GPIO_MODE);
+	mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+	instance->lines_off = false;
+}
+
+/*
+ * Levels on the data lines for a high voltage dedicated charging port. The
+ * 100 kOhm pull-up on D- makes about 0.55 V with the pull-down of the source;
+ * it is only connected while PUPD_BIST_EN is set.
+ */
+static int u2_phy_lines_drive(struct mtk_phy_instance *instance, int submode)
+{
+	void __iomem *com = instance->u2_banks.com;
+	u32 lines;
+
+	switch (submode) {
+	case MTK_TPHY_USB_LINES_RELEASE:
+		u2_phy_lines_release(instance);
+		return 0;
+	case MTK_TPHY_USB_BC12_DETECT:
+		u2_phy_lines_release(instance);
+		instance->lines_off = true;
+		mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+		return 0;
+	case MTK_TPHY_USB_HVDCP_DETECT:
+		instance->lines_off = false;
+		mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+		mtk_phy_clear_bits(com + U3P_U2PHYACR4, P2C_RG_USB20_DM_100K_EN);
+		mtk_phy_set_bits(com + U3P_U2PHYACR4, P2C_USB20_GPIO_MODE);
+		mtk_phy_update_bits(com + U3P_U2PHYACR3, P2C_RG_USB20_PUPD_MSK,
+				    P2C_RG_USB20_PUPD_BIST_EN |
+				    P2C_RG_USB20_EN_PU_DP | P2C_RG_USB20_EN_PD_DM);
+		fsleep(U2_LINES_SETTLE_US);
+		lines = readl(com + U3P_U2PHYAMON0) & P2C_RGO_USB20_GPIO_MSK;
+		if (lines != P2C_RGO_USB20_GPIO_DP_O) {
+			u2_phy_lines_release(instance);
+			return -ENODEV;
+		}
+		return 0;
+	case MTK_TPHY_USB_HVDCP_9V:
+		mtk_phy_set_bits(com + U3P_U2PHYACR4,
+				 P2C_RG_USB20_DM_100K_EN | P2C_USB20_GPIO_MODE);
+		mtk_phy_update_bits(com + U3P_U2PHYACR3, P2C_RG_USB20_PUPD_MSK,
+				    P2C_RG_USB20_PUPD_BIST_EN | P2C_RG_USB20_EN_PU_DP);
+		return 0;
+	default:
+		return -EINVAL;
 	}
 }
 
@@ -1455,8 +1535,13 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	struct mtk_phy_instance *instance = phy_get_drvdata(phy);
 	struct mtk_tphy *tphy = dev_get_drvdata(phy->dev.parent);
 
-	if (instance->type == PHY_TYPE_USB2)
-		u2_phy_instance_set_mode(tphy, instance, mode);
+	if (instance->type != PHY_TYPE_USB2)
+		return 0;
+
+	if (mode == PHY_MODE_USB_DEVICE && submode != MTK_TPHY_USB_DEFAULT)
+		return u2_phy_lines_drive(instance, submode);
+
+	u2_phy_instance_set_mode(tphy, instance, mode);
 
 	return 0;
 }
