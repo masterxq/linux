@@ -142,6 +142,7 @@
 #define DC_MAX_LOST		5	/* connections lost at the start, more count as failures */
 #define DC_SRC_GONE_MS		5000	/* a hard reset is over in about 2 s */
 #define DC_DROP_GONE_MS		60000	/* ... but an overloaded source may take longer */
+#define DC_MAX_REPLUGS		3	/* fresh starts in a row before that counts */
 #define DC_STABLE_MS		120000	/* a source that lasts this long is not a weak one */
 #define DC_READY_MS		3000	/* for the first contract with the source */
 #define DC_RETRY_MS		5000	/* after a failed start */
@@ -198,6 +199,7 @@ struct sc8551 {
 	int lost;
 	bool src_gone;
 	bool dropped;			/* a failure ended direct charging */
+	int replugs;			/* fresh starts since the last stable run */
 	ktime_t src_gone_since;
 	ktime_t started;
 	int errors;
@@ -556,8 +558,10 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 		 * after the start.
 		 */
 		if (cp->running &&
-		    ktime_ms_delta(ktime_get_boottime(), cp->started) >= DC_STABLE_MS)
+		    ktime_ms_delta(ktime_get_boottime(), cp->started) >= DC_STABLE_MS) {
 			cp->failures = 0;
+			cp->replugs = 0;
+		}
 		cp->failures++;
 		cp->dropped |= cp->running;
 		/*
@@ -581,13 +585,15 @@ static void dc_stop(struct sc8551 *cp, const char *why, bool failed)
 
 /*
  * The online property of the source, 0 without one. A source that comes back
- * soon has only gone through a hard reset, or switched off for a while under
- * the load of direct charging; only after a longer absence it counts as a new
- * one, which starts afresh.
+ * soon has only gone through a hard reset; after a longer absence it counts as
+ * a new one, which starts afresh. A source that switches off for a while under
+ * the load of direct charging looks the same as one that is plugged in again.
+ * Give the user the benefit of the doubt, but not without end.
  */
 static int dc_src_online(struct sc8551 *cp)
 {
 	int online;
+	s64 gone;
 
 	if (dc_get(cp->src, POWER_SUPPLY_PROP_ONLINE, &online) || online <= 0) {
 		if (!cp->src_gone)
@@ -595,9 +601,13 @@ static int dc_src_online(struct sc8551 *cp)
 		cp->src_gone = true;
 		return 0;
 	}
-	if (cp->src_gone &&
-	    ktime_ms_delta(ktime_get_boottime(), cp->src_gone_since) >=
-	    (cp->dropped ? DC_DROP_GONE_MS : DC_SRC_GONE_MS)) {
+	gone = cp->src_gone ? ktime_ms_delta(ktime_get_boottime(), cp->src_gone_since) : 0;
+	if (gone >= DC_DROP_GONE_MS ||
+	    (gone >= DC_SRC_GONE_MS && (!cp->dropped || cp->replugs < DC_MAX_REPLUGS))) {
+		if (gone >= DC_DROP_GONE_MS)
+			cp->replugs = 0;
+		else if (cp->dropped)
+			cp->replugs++;
 		cp->failures = 0;
 		cp->lost = 0;
 		cp->dropped = false;
