@@ -107,6 +107,26 @@
 	};
 };
 
+&i2c10 {
+	charging-controller@26 {
+		compatible = "oneplus,enchilada-dash";
+		reg = <0x26>;
+
+		reset-gpios = <&tlmm 102 GPIO_ACTIVE_HIGH>;
+		switch-gpios = <&tlmm 37 GPIO_ACTIVE_HIGH>,
+			       <&tlmm 51 GPIO_ACTIVE_HIGH>;
+		clk-gpios = <&tlmm 43 GPIO_ACTIVE_HIGH>;
+		data-gpios = <&tlmm 44 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&dash_default>;
+		pinctrl-names = "default";
+
+		oneplus,fuel-gauge = <&bq27441_fg>;
+		oneplus,charger = <&pmi8998_charger>;
+		oneplus,usb-c-port = <&pmi8998_typec>;
+	};
+};
+
 &pmi8998_charger {
 	monitored-battery = <&battery>;
 	input-current-limit-microamp = <1800000>;
@@ -163,6 +183,25 @@
 &speaker_playback_dai {
 	codec {
 		sound-dai = <&max98927_codec>;
+	};
+};
+
+&tlmm {
+	dash_default: dash-default-state {
+		/* USB data lines at the USB PHY unless driven */
+		switch-pins {
+			pins = "gpio37", "gpio51";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-pull-down;
+		};
+
+		reset-clk-data-pins {
+			pins = "gpio43", "gpio44", "gpio102";
+			function = "gpio";
+			drive-strength = <16>;
+			bias-pull-up;
+		};
 	};
 };
 
