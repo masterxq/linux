@@ -90,6 +90,8 @@ struct dpu_encoder_phys;
  *                              on idle power collapse prepare
  * @restore:			Restore all the encoder configs.
  * @get_line_count:		Obtain current vertical line count
+ * @get_vsync_count:		Obtain the vsync count from the hardware, valid
+ *				also while the vsync interrupt is off. Optional
  */
 
 struct dpu_encoder_phys_ops {
@@ -113,6 +115,7 @@ struct dpu_encoder_phys_ops {
 	void (*restore)(struct dpu_encoder_phys *phys);
 	int (*get_line_count)(struct dpu_encoder_phys *phys);
 	int (*get_frame_count)(struct dpu_encoder_phys *phys);
+	u32 (*get_vsync_count)(struct dpu_encoder_phys *phys);
 	void (*prepare_wb_job)(struct dpu_encoder_phys *phys_enc,
 			struct drm_writeback_job *job);
 	void (*cleanup_wb_job)(struct dpu_encoder_phys *phys_enc,
@@ -238,6 +241,9 @@ struct dpu_encoder_phys_wb {
  * @pp_timeout_report_cnt: number of pingpong done irq timeout errors
  * @pending_vblank_cnt: Atomic counter tracking pending wait for VBLANK
  * @pending_vblank_wq: Wait queue for blocking until VBLANK received
+ * @te_count_lock: Protects the update of vsync_cnt from the TE counter
+ * @te_count: TE counter of the hardware at the last update of vsync_cnt
+ * @te_count_valid: Tearcheck is on, the TE counter can be read
  */
 struct dpu_encoder_phys_cmd {
 	struct dpu_encoder_phys base;
@@ -246,6 +252,10 @@ struct dpu_encoder_phys_cmd {
 	int pp_timeout_report_cnt;
 	atomic_t pending_vblank_cnt;
 	wait_queue_head_t pending_vblank_wq;
+	/* protects te_count, te_count_valid and the update of vsync_cnt */
+	spinlock_t te_count_lock;
+	u16 te_count;
+	bool te_count_valid;
 };
 
 /**

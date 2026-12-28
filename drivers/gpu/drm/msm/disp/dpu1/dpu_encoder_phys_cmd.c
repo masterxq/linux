@@ -467,6 +467,51 @@ static void dpu_encoder_phys_cmd_enable_helper(
 	ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
 }
 
+/*
+ * The panel goes on scanning out, and its TE signal is counted, while no frame is
+ * sent and the interrupt is off. The counter has 16 bits, vsync_cnt extends it.
+ */
+static void dpu_encoder_phys_cmd_update_te_count(struct dpu_encoder_phys *phys_enc)
+{
+	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	u16 te_count = phys_enc->hw_pp->ops.get_te_count(phys_enc->hw_pp);
+
+	lockdep_assert_held(&cmd_enc->te_count_lock);
+
+	if (cmd_enc->te_count_valid)
+		atomic_add((u16)(te_count - cmd_enc->te_count), &phys_enc->vsync_cnt);
+	cmd_enc->te_count = te_count;
+}
+
+/* Called with tearcheck on. vsync_cnt keeps its value while tearcheck is off. */
+static void dpu_encoder_phys_cmd_set_te_count_valid(struct dpu_encoder_phys *phys_enc,
+						    bool valid)
+{
+	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	unsigned long flags;
+
+	if (!phys_enc->ops.get_vsync_count)
+		return;
+
+	spin_lock_irqsave(&cmd_enc->te_count_lock, flags);
+	dpu_encoder_phys_cmd_update_te_count(phys_enc);
+	cmd_enc->te_count_valid = valid;
+	spin_unlock_irqrestore(&cmd_enc->te_count_lock, flags);
+}
+
+static u32 dpu_encoder_phys_cmd_get_vsync_count(struct dpu_encoder_phys *phys_enc)
+{
+	struct dpu_encoder_phys_cmd *cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+	unsigned long flags;
+
+	spin_lock_irqsave(&cmd_enc->te_count_lock, flags);
+	if (cmd_enc->te_count_valid)
+		dpu_encoder_phys_cmd_update_te_count(phys_enc);
+	spin_unlock_irqrestore(&cmd_enc->te_count_lock, flags);
+
+	return atomic_read(&phys_enc->vsync_cnt);
+}
+
 static void dpu_encoder_phys_cmd_enable(struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_encoder_phys_cmd *cmd_enc =
@@ -485,6 +530,7 @@ static void dpu_encoder_phys_cmd_enable(struct dpu_encoder_phys *phys_enc)
 	}
 
 	dpu_encoder_phys_cmd_enable_helper(phys_enc);
+	dpu_encoder_phys_cmd_set_te_count_valid(phys_enc, true);
 	phys_enc->enable_state = DPU_ENC_ENABLED;
 }
 
@@ -561,6 +607,8 @@ static void dpu_encoder_phys_cmd_disable(struct dpu_encoder_phys *phys_enc)
 		DRM_DEBUG_KMS("id:%u pp:%d state:%d\n", DRMID(phys_enc->parent),
 			      phys_enc->hw_pp->idx - PINGPONG_0,
 			      phys_enc->enable_state);
+
+		dpu_encoder_phys_cmd_set_te_count_valid(phys_enc, false);
 
 		if (phys_enc->hw_pp->ops.disable_tearcheck)
 			phys_enc->hw_pp->ops.disable_tearcheck(phys_enc->hw_pp);
@@ -769,12 +817,15 @@ struct dpu_encoder_phys *dpu_encoder_phys_cmd_init(struct drm_device *dev,
 	/* DPU before 5.0 use PINGPONG for TE handling */
 	if (phys_enc->dpu_kms->catalog->mdss_ver->core_major_ver >= 5)
 		phys_enc->has_intf_te = true;
+	else
+		phys_enc->ops.get_vsync_count = dpu_encoder_phys_cmd_get_vsync_count;
 
 	if (phys_enc->has_intf_te && !phys_enc->hw_intf->ops.enable_tearcheck) {
 		DPU_ERROR_CMDENC(cmd_enc, "tearcheck not supported\n");
 		return ERR_PTR(-EINVAL);
 	}
 
+	spin_lock_init(&cmd_enc->te_count_lock);
 	atomic_set(&cmd_enc->pending_vblank_cnt, 0);
 	init_waitqueue_head(&cmd_enc->pending_vblank_wq);
 

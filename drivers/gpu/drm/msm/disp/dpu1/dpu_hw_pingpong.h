@@ -68,6 +68,12 @@ struct dpu_hw_pingpong_ops {
 	u32 (*get_line_count)(struct dpu_hw_pingpong *pp);
 
 	/**
+	 * @get_te_count: Obtain the number of TE signals of the panel. It steps
+	 * when the line counter starts again, also while no frame is sent.
+	 */
+	u16 (*get_te_count)(struct dpu_hw_pingpong *pp);
+
+	/**
 	 * @disable_autorefresh: Disable autorefresh if enabled
 	 */
 	void (*disable_autorefresh)(struct dpu_hw_pingpong *pp, uint32_t encoder_id, u16 vdisplay);

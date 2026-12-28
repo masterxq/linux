@@ -214,6 +214,11 @@ static u32 dpu_hw_pp_get_line_count(struct dpu_hw_pingpong *pp)
 	return line;
 }
 
+static u16 dpu_hw_pp_get_te_count(struct dpu_hw_pingpong *pp)
+{
+	return DPU_REG_READ(&pp->hw, PP_INT_COUNT_VAL) >> 16;
+}
+
 static void dpu_hw_pp_disable_autorefresh(struct dpu_hw_pingpong *pp,
 					  uint32_t encoder_id, u16 vdisplay)
 {
@@ -316,6 +321,7 @@ struct dpu_hw_pingpong *dpu_hw_pingpong_init(struct drm_device *dev,
 		c->ops.disable_tearcheck = dpu_hw_pp_disable_te;
 		c->ops.connect_external_te = dpu_hw_pp_connect_external_te;
 		c->ops.get_line_count = dpu_hw_pp_get_line_count;
+		c->ops.get_te_count = dpu_hw_pp_get_te_count;
 		c->ops.disable_autorefresh = dpu_hw_pp_disable_autorefresh;
 	}
 

@@ -537,7 +537,14 @@ int dpu_encoder_get_vsync_count(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
 	struct dpu_encoder_phys *phys = dpu_enc ? dpu_enc->cur_master : NULL;
-	return phys ? atomic_read(&phys->vsync_cnt) : 0;
+
+	if (!phys)
+		return 0;
+
+	if (phys->ops.get_vsync_count)
+		return phys->ops.get_vsync_count(phys);
+
+	return atomic_read(&phys->vsync_cnt);
 }
 
 /**
@@ -1470,7 +1477,8 @@ void dpu_encoder_vblank_callback(struct drm_encoder *drm_enc,
 	DPU_ATRACE_BEGIN("encoder_vblank_callback");
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 
-	atomic_inc(&phy_enc->vsync_cnt);
+	if (!phy_enc->ops.get_vsync_count)
+		atomic_inc(&phy_enc->vsync_cnt);
 
 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
 	if (dpu_enc->crtc)
