@@ -2673,6 +2673,38 @@ static void qcom_scm_qseecom_free(void *data)
 	platform_device_put(qseecom_dev);
 }
 
+/*
+ * Machines on which user space gets access to QSEE apps. This is separate from
+ * the list above, which enables the client for the UEFI app.
+ */
+static const struct of_device_id qcom_scm_qseecom_tee_allowlist[] __maybe_unused = {
+	{ .compatible = "oneplus,enchilada" },
+	{ }
+};
+
+static void qcom_scm_qseecom_tee_free(void *data)
+{
+	platform_device_unregister(data);
+}
+
+/* Register the device for the QSEECOM TEE driver. */
+static int qcom_scm_qseecom_tee_init(struct qcom_scm *scm)
+{
+	struct platform_device *tee_dev;
+
+	if (!IS_ENABLED(CONFIG_TEE_QSEECOM) ||
+	    !of_machine_device_match(qcom_scm_qseecom_tee_allowlist))
+		return 0;
+
+	tee_dev = platform_device_register_data(scm->dev, "qcom_qseecom_tee",
+						PLATFORM_DEVID_NONE, NULL, 0);
+	if (IS_ERR(tee_dev))
+		return PTR_ERR(tee_dev);
+
+	return devm_add_action_or_reset(scm->dev, qcom_scm_qseecom_tee_free,
+					tee_dev);
+}
+
 static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 {
 	struct platform_device *qseecom_dev;
@@ -2695,6 +2727,10 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 		return 0;
 
 	dev_info(scm->dev, "qseecom: found qseecom with version 0x%x\n", version);
+
+	ret = qcom_scm_qseecom_tee_init(scm);
+	if (ret)
+		return ret;
 
 	if (!of_machine_device_match(qcom_scm_qseecom_allowlist)) {
 		dev_info(scm->dev, "qseecom: untested machine, skipping\n");
