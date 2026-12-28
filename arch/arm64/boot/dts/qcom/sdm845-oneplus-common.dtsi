@@ -1048,6 +1048,9 @@
 };
 
 &pmi8998_flash {
+	interrupts = <0x3 0xd3 0x0 IRQ_TYPE_EDGE_RISING>;
+	power-supplies = <&bq27441_fg>;
+
 	status = "okay";
 
 	rear_flash_white: led-0 {

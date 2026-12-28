@@ -19,6 +19,9 @@
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4400000>;
 
+		/* Estimate for a cold or aged battery, not measured yet */
+		factory-internal-resistance-micro-ohms = <200000>;
+
 		/*
 		 * Typical designs have multiple charger ICs which can handle more
 		 * current but the OnePlus 6/T do not, hence the lower limit. This

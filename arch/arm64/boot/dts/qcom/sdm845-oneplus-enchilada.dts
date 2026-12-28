@@ -20,6 +20,9 @@
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4400000>;
 
+		/* Estimate for a cold or aged battery, not measured yet */
+		factory-internal-resistance-micro-ohms = <200000>;
+
 		/* Limit of the switching charger, Dash Charge bypasses it */
 		constant-charge-current-max-microamp = <1950000>;
 	};
