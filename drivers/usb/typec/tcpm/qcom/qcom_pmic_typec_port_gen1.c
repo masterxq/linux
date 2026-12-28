@@ -64,6 +64,7 @@
 #define  VBUS_ASSERT_INT_EN				BIT(0)
 
 #define TYPEC_SW_CTRL_REG				0x68
+#define  EXIT_SNK_BASED_ON_CC				BIT(7)
 #define  VCONN_EN_ORIENTATION				BIT(6)
 #define  VCONN_EN_SRC					BIT(4)
 #define  VCONN_EN_VALUE					BIT(3)
@@ -425,6 +426,19 @@ out:
 	return ret;
 }
 
+/* The hardware leaves the attached sink state when VBUS goes away, or CC */
+static int gen1_typec_ignore_vbus_loss(struct tcpc_dev *tcpc, bool ignore)
+{
+	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+	struct gen1_typec_port *port = tcpm->pmic_typec_port;
+
+	guard(mutex)(&port->lock);
+
+	return regmap_update_bits(port->regmap, port->base + TYPEC_SW_CTRL_REG,
+				  EXIT_SNK_BASED_ON_CC,
+				  ignore ? EXIT_SNK_BASED_ON_CC : 0);
+}
+
 static irqreturn_t gen1_typec_irq(int irq, void *data)
 {
 	struct gen1_typec_port *port = data;
@@ -584,6 +598,7 @@ int qcom_pmic_typec_gen1_port_probe(struct platform_device *pdev,
 	tcpm->tcpc.set_polarity = gen1_typec_set_polarity;
 	tcpm->tcpc.set_vconn = gen1_typec_set_vconn;
 	tcpm->tcpc.start_toggling = gen1_typec_start_toggling;
+	tcpm->tcpc.ignore_vbus_loss = gen1_typec_ignore_vbus_loss;
 
 	tcpm->port_start = gen1_typec_port_start;
 	tcpm->port_stop = gen1_typec_port_stop;
