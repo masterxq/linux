@@ -85,8 +85,9 @@ struct qseecom_tee_supp {
  * @shm_pool:    Memory shared with user space, never seen by the secure world.
  * @tz_pool:     Memory shared with the secure world, never mapped to user space.
  * @supp:        State of the supplicant.
- * @apps_lock:   Protects @apps, serializes loading and unloading.
+ * @apps_lock:   Protects the fields below, serializes loading and unloading.
  * @apps:        Applications loaded by this driver.
+ * @services_ok: The services library for 32-bit applications is loaded.
  */
 struct qseecom_tee {
 	struct device *dev;
@@ -97,6 +98,7 @@ struct qseecom_tee {
 	struct qseecom_tee_supp supp;
 	struct mutex apps_lock;
 	struct list_head apps;
+	bool services_ok;
 };
 
 /**
@@ -299,7 +301,7 @@ static int qseecom_tee_get_app_name(struct tee_param *param,
 	return 0;
 }
 
-/* Hand an image to the secure world. */
+/* Hand an image to the secure world, the services library if @app_id is NULL. */
 static int qseecom_tee_load_image(struct qseecom_tee *qtee,
 				  const struct firmware *mdt, const char *mdt_name,
 				  u32 *app_id)
@@ -343,14 +345,51 @@ static int qseecom_tee_load_image(struct qseecom_tee *qtee,
 	len = qcom_mdt_read_image(qtee->dev, mdt, mdt_name, img, len);
 	if (len < 0)
 		ret = len;
-	else
+	else if (app_id)
 		ret = qcom_scm_qseecom_app_load(img, mdt->size, len, app_id);
+	else
+		ret = qcom_scm_qseecom_services_load(img, mdt->size, len);
 
 	qcom_tzmem_free(buf);
 free_pool:
 	qcom_tzmem_pool_free(pool);
 
 	return ret;
+}
+
+/*
+ * 32-bit applications need the services library "cmnlib". Not every bootloader
+ * loads it, and there is no way to ask. If it is loaded already the secure
+ * world rejects it, so a failure is not an error here: without the library the
+ * application fails to load.
+ */
+static void qseecom_tee_load_services(struct qseecom_tee *qtee)
+{
+	const char *name = "cmnlib.mdt";
+	const struct firmware *mdt;
+	int ret;
+
+	lockdep_assert_held(&qtee->apps_lock);
+
+	if (qtee->services_ok)
+		return;
+
+	ret = firmware_request_nowarn(&mdt, name, qtee->dev);
+	if (ret) {
+		dev_info(qtee->dev, "%s not available: %d\n", name, ret);
+		return;
+	}
+
+	ret = qseecom_tee_load_image(qtee, mdt, name, NULL);
+	release_firmware(mdt);
+	if (ret) {
+		dev_info(qtee->dev, "%s not accepted, probably loaded already: %d\n",
+			 name, ret);
+		return;
+	}
+
+	dev_info(qtee->dev, "loaded %s\n", name);
+	qtee->services_ok = true;
 }
 
 /* Load an application from the firmware directory, or get a loaded one. */
@@ -380,12 +419,18 @@ static struct qseecom_tee_app *qseecom_tee_app_load(struct qseecom_tee *qtee,
 	if (ret)
 		goto free_app;
 
+	/* Only 32-bit images are supported, see qcom_mdt_get_image_size(). */
+	qseecom_tee_load_services(qtee);
+
 	ret = qseecom_tee_load_image(qtee, mdt, mdt_name, &app->app_id);
 	release_firmware(mdt);
 	if (ret) {
 		dev_err(qtee->dev, "failed to load '%s': %d\n", name, ret);
 		goto free_app;
 	}
+
+	/* This proves that the library is loaded, by whomever. */
+	qtee->services_ok = true;
 
 	dev_info(qtee->dev, "loaded '%s' as app %u\n", name, app->app_id);
 	list_add_tail(&app->node, &qtee->apps);

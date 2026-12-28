@@ -37,7 +37,9 @@ Applications
 
 On ``/dev/teeprivX`` this loads the application, unless it is loaded already:
 ``<name>.mdt`` and its segments ``<name>.bNN`` are requested as firmware files.
-Only the split form is supported, and only 32-bit images.
+Only the split form is supported, and only 32-bit images. These need the services
+library of the secure world. The driver loads it from ``cmnlib.mdt`` before the
+first application, in case the bootloader has not done so.
 
 On ``/dev/teeX`` the application has to be loaded already, by the above or by
 the boot chain.
