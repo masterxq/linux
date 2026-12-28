@@ -691,8 +691,8 @@ int nci_nfcee_discover(struct nci_dev *ndev, u8 action)
 	    action != NCI_NFCEE_DISCOVERY_ACTION_ENABLE)
 		return -EOPNOTSUPP;
 
-	return __nci_request(ndev, nci_nfcee_discover_req, (void *)opt,
-				msecs_to_jiffies(NCI_CMD_TIMEOUT));
+	return nci_request(ndev, nci_nfcee_discover_req, (void *)opt,
+			   msecs_to_jiffies(NCI_CMD_TIMEOUT));
 }
 EXPORT_SYMBOL(nci_nfcee_discover);
 
