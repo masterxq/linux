@@ -51,6 +51,11 @@ struct bq27xxx_reg_cache {
 	int flags;
 };
 
+struct bq27xxx_snapshot {
+	union power_supply_propval val;
+	int ret;
+};
+
 struct bq27xxx_device_info {
 	struct device *dev;
 	enum bq27xxx_chip chip;
@@ -71,11 +76,16 @@ struct bq27xxx_device_info {
 	struct list_head list;
 	struct mutex lock;
 	u8 *regs;
+	bool bus_held;	/* properties come from snapshot, not from the bus */
+	struct bq27xxx_snapshot *snapshot;	/* one per property of bat */
 };
 
 void bq27xxx_battery_update(struct bq27xxx_device_info *di);
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di);
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di);
+int bq27xxx_battery_hold_bus(struct power_supply *psy);
+int bq27xxx_battery_refresh(struct power_supply *psy);
+void bq27xxx_battery_release_bus(struct power_supply *psy);
 extern const struct dev_pm_ops bq27xxx_battery_battery_pm_ops;
 
 #endif

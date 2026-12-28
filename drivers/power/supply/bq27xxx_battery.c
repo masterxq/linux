@@ -1952,7 +1952,9 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 void bq27xxx_battery_update(struct bq27xxx_device_info *di)
 {
 	mutex_lock(&di->lock);
-	bq27xxx_battery_update_unlocked(di);
+	/* bq27xxx_battery_release_bus() catches up on it */
+	if (!di->bus_held)
+		bq27xxx_battery_update_unlocked(di);
 	mutex_unlock(&di->lock);
 }
 EXPORT_SYMBOL_GPL(bq27xxx_battery_update);
@@ -2119,17 +2121,19 @@ static int bq27xxx_simple_value(int value,
 	return 0;
 }
 
-static int bq27xxx_battery_get_property(struct power_supply *psy,
-					enum power_supply_property psp,
-					union power_supply_propval *val)
+/* Highest age of the properties while another master has the bus */
+#define BQ27XXX_SNAPSHOT_MAX_AGE	(20 * HZ)
+
+static int bq27xxx_battery_read_property(struct bq27xxx_device_info *di,
+					 enum power_supply_property psp,
+					 union power_supply_propval *val)
 {
 	int ret = 0;
-	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
-	mutex_lock(&di->lock);
+	lockdep_assert_held(&di->lock);
+
 	if (time_is_before_jiffies(di->last_update + 5 * HZ))
 		bq27xxx_battery_update_unlocked(di);
-	mutex_unlock(&di->lock);
 
 	if (psp != POWER_SUPPLY_PROP_PRESENT && di->cache.flags < 0)
 		return di->cache.flags;
@@ -2217,6 +2221,131 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	return ret;
 }
 
+static int bq27xxx_battery_get_property(struct power_supply *psy,
+					enum power_supply_property psp,
+					union power_supply_propval *val)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+	int i;
+
+	guard(mutex)(&di->lock);
+
+	if (!di->bus_held)
+		return bq27xxx_battery_read_property(di, psp, val);
+	if (time_after(jiffies, di->last_update + BQ27XXX_SNAPSHOT_MAX_AGE))
+		return -ENODATA;
+
+	for (i = 0; i < psy->desc->num_properties; i++) {
+		if (psy->desc->properties[i] != psp)
+			continue;
+		*val = di->snapshot[i].val;
+		return di->snapshot[i].ret;
+	}
+
+	return -EINVAL;
+}
+
+static void bq27xxx_battery_take_snapshot(struct bq27xxx_device_info *di)
+{
+	const struct power_supply_desc *desc = di->bat->desc;
+	int i;
+
+	bq27xxx_battery_update_unlocked(di);
+	for (i = 0; i < desc->num_properties; i++)
+		di->snapshot[i].ret =
+			bq27xxx_battery_read_property(di, desc->properties[i],
+						      &di->snapshot[i].val);
+}
+
+static struct bq27xxx_device_info *
+bq27xxx_battery_from_psy(struct power_supply *psy)
+{
+	if (psy->desc->get_property != bq27xxx_battery_get_property)
+		return NULL;
+
+	return power_supply_get_drvdata(psy);
+}
+
+/**
+ * bq27xxx_battery_hold_bus() - leave the bus of the gauge to another master
+ * @psy: power supply of the gauge
+ *
+ * Some boards have a second master on the bus which reads the gauge by itself
+ * and does not cope with arbitration. Reads all properties once and returns
+ * these values from then on, without any further access to the bus. Without a
+ * bq27xxx_battery_refresh() for 20 s the properties return -ENODATA, so that
+ * nobody takes an old temperature for the current one.
+ *
+ * The caller has to make sure that the gauge stays bound to its driver, e.g.
+ * with a device link, until it calls bq27xxx_battery_release_bus().
+ *
+ * Return: 0, -EINVAL if @psy is not a bq27xxx gauge, -EBUSY if the bus is
+ * already held. Errors of the gauge are reported per property.
+ */
+int bq27xxx_battery_hold_bus(struct power_supply *psy)
+{
+	struct bq27xxx_device_info *di = bq27xxx_battery_from_psy(psy);
+
+	if (!di)
+		return -EINVAL;
+
+	guard(mutex)(&di->lock);
+	if (di->bus_held)
+		return -EBUSY;
+
+	bq27xxx_battery_take_snapshot(di);
+	di->bus_held = true;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bq27xxx_battery_hold_bus);
+
+/**
+ * bq27xxx_battery_refresh() - read the gauge again while its bus is held
+ * @psy: power supply of the gauge
+ *
+ * For the moments in which the other master is known to be off the bus.
+ *
+ * Return: 0, or -EINVAL if the bus is not held.
+ */
+int bq27xxx_battery_refresh(struct power_supply *psy)
+{
+	struct bq27xxx_device_info *di = bq27xxx_battery_from_psy(psy);
+
+	if (!di)
+		return -EINVAL;
+
+	guard(mutex)(&di->lock);
+	if (!di->bus_held)
+		return -EINVAL;
+
+	bq27xxx_battery_take_snapshot(di);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bq27xxx_battery_refresh);
+
+/**
+ * bq27xxx_battery_release_bus() - end bq27xxx_battery_hold_bus()
+ * @psy: power supply of the gauge
+ */
+void bq27xxx_battery_release_bus(struct power_supply *psy)
+{
+	struct bq27xxx_device_info *di = bq27xxx_battery_from_psy(psy);
+
+	if (!di)
+		return;
+
+	guard(mutex)(&di->lock);
+	if (!di->bus_held)
+		return;
+
+	di->bus_held = false;
+	if (!di->removed)
+		mod_delayed_work(system_percpu_wq, &di->work, 0);
+}
+EXPORT_SYMBOL_GPL(bq27xxx_battery_release_bus);
+
 static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
@@ -2254,6 +2383,11 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	psy_desc->get_property = bq27xxx_battery_get_property;
 	psy_desc->external_power_changed = bq27xxx_external_power_changed;
+
+	di->snapshot = devm_kcalloc(di->dev, psy_desc->num_properties,
+				    sizeof(*di->snapshot), GFP_KERNEL);
+	if (!di->snapshot)
+		return -ENOMEM;
 
 	/* Cancel the poll work after the power_supply is unregistered. */
 	ret = devm_delayed_work_autocancel(di->dev, &di->work,
