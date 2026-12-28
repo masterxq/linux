@@ -5843,6 +5843,15 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
 }
 
 /*
+ * The IOMMU stops to translate when it is shut down. Nothing may write to memory
+ * any more by then, the accesses would go to physical addresses.
+ */
+static void camss_shutdown(struct platform_device *pdev)
+{
+	msm_video_shutdown(platform_get_drvdata(pdev));
+}
+
+/*
  * The sensors and their bus may be suspended before and resumed after this
  * device. Stop and start the streams while all devices are functional.
  */
@@ -5869,6 +5878,7 @@ static const struct dev_pm_ops camss_pm_ops = {
 static struct platform_driver qcom_camss_driver = {
 	.probe = camss_probe,
 	.remove = camss_remove,
+	.shutdown = camss_shutdown,
 	.driver = {
 		.name = "qcom-camss",
 		.of_match_table = camss_dt_match,

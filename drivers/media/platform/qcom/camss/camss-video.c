@@ -269,6 +269,9 @@ static int video_prepare_streaming(struct vb2_queue *q)
 	struct video_device *vdev = &video->vdev;
 	int ret;
 
+	if (READ_ONCE(video->camss->shutdown))
+		return -ESHUTDOWN;
+
 	ret = v4l2_pipeline_pm_get(&vdev->entity);
 	if (ret < 0) {
 		dev_err(video->camss->dev, "Failed to power up pipeline: %d\n",
@@ -399,7 +402,7 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	mutex_lock(&video->camss->stream_lock);
 	video->sequence = 0;
-	ret = video_start_subdevs(video);
+	ret = video->camss->shutdown ? -ESHUTDOWN : video_start_subdevs(video);
 	if (!ret)
 		list_add_tail(&video->stream, &video->camss->streams);
 	mutex_unlock(&video->camss->stream_lock);
@@ -443,18 +446,11 @@ static void video_unprepare_streaming(struct vb2_queue *q)
 	video->suspended = false;
 }
 
-/*
- * msm_video_suspend - Stop all streams for a system sleep
- * @camss: CAMSS device
- *
- * The queues keep streaming and the driver keeps the buffers. Called with user
- * space frozen, while the sensors can still be accessed.
- */
-void msm_video_suspend(struct camss *camss)
+static void video_suspend_all(struct camss *camss)
 {
 	struct camss_video *video;
 
-	mutex_lock(&camss->stream_lock);
+	lockdep_assert_held(&camss->stream_lock);
 
 	list_for_each_entry_reverse(video, &camss->streams, stream) {
 		video->suspended = true;
@@ -464,6 +460,42 @@ void msm_video_suspend(struct camss *camss)
 
 	list_for_each_entry_reverse(video, &camss->streams, stream)
 		v4l2_pipeline_pm_put(&video->vdev.entity);
+}
+
+/*
+ * msm_video_suspend - Stop all streams for a system sleep
+ * @camss: CAMSS device
+ *
+ * The queues keep streaming and the driver keeps the buffers. Called with user
+ * space frozen, while the sensors can still be accessed.
+ */
+void msm_video_suspend(struct camss *camss)
+{
+	mutex_lock(&camss->stream_lock);
+	video_suspend_all(camss);
+	mutex_unlock(&camss->stream_lock);
+}
+
+/*
+ * msm_video_shutdown - Stop all streams for good
+ * @camss: CAMSS device
+ *
+ * User space may still run. It gets an error from the queues and can stop them,
+ * but not start any.
+ */
+void msm_video_shutdown(struct camss *camss)
+{
+	struct camss_video *video, *tmp;
+
+	mutex_lock(&camss->stream_lock);
+
+	WRITE_ONCE(camss->shutdown, true);
+	video_suspend_all(camss);
+
+	list_for_each_entry_safe(video, tmp, &camss->streams, stream) {
+		list_del(&video->stream);
+		vb2_queue_error(&video->vb2_q);
+	}
 
 	mutex_unlock(&camss->stream_lock);
 }

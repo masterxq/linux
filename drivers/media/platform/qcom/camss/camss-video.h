@@ -63,4 +63,6 @@ void msm_video_suspend(struct camss *camss);
 
 void msm_video_resume(struct camss *camss);
 
+void msm_video_shutdown(struct camss *camss);
+
 #endif /* QC_MSM_CAMSS_VIDEO_H */
