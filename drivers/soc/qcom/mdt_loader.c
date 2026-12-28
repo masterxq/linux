@@ -74,7 +74,8 @@ static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
 	const struct firmware *seg_fw;
 	ssize_t ret;
 
-	if (strlen(fw_name) < 4)
+	/* The segment number replaces the suffix "mdt" as "b" and two digits. */
+	if (strlen(fw_name) < 4 || segment > 99)
 		return -EINVAL;
 
 	char *seg_name __free(kfree) = kstrdup(fw_name, GFP_KERNEL);
