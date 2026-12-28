@@ -88,6 +88,16 @@ struct csid_hw_ops {
 	void (*configure_stream)(struct csid_device *csid, u8 enable);
 
 	/*
+	 * configure_port - Configures and starts or halts a single output port
+	 * @csid: CSID device
+	 * @port: Output port
+	 * @enable: Start or halt
+	 * @only: No other port is streaming
+	 */
+	void (*configure_port)(struct csid_device *csid, u8 port, u8 enable,
+			       bool only);
+
+	/*
 	 * configure_testgen_pattern - Validates and configures output pattern mode
 	 * of test pattern generator
 	 * @csid: CSID device
@@ -168,6 +178,7 @@ struct csid_device {
 	struct completion reset_complete;
 	struct csid_testgen_config testgen;
 	bool tpg_linked;
+	u32 active_ports;
 	struct csid_phy_config phy;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
 	struct v4l2_rect ipp_crop;
@@ -212,6 +223,10 @@ int msm_csid_register_entity(struct csid_device *csid,
 void msm_csid_unregister_entity(struct csid_device *csid);
 
 void msm_csid_get_csid_id(struct media_entity *entity, u8 *id);
+
+bool msm_csid_has_ports(struct v4l2_subdev *sd);
+
+int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable);
 
 extern const char * const csid_testgen_modes[];
 

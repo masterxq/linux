@@ -368,7 +368,7 @@ static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 		}
 		break;
 	case CAMSS_845:
-		if (vfe_line_is_pix(line)) {
+		if (vfe_line_has_isp(line)) {
 			switch (sink_code) {
 			case MEDIA_BUS_FMT_SBGGR8_1X8:
 			case MEDIA_BUS_FMT_SGBRG8_1X8:
@@ -730,16 +730,16 @@ int vfe_get_output_v2(struct vfe_line *line)
 		goto error;
 	}
 
-	if (vfe_line_is_pix(line) && vfe->camss->res->version == CAMSS_845) {
+	if (vfe_line_has_isp(line)) {
 		/*
-		 * Titan 170 IFE_OUT_FULL uses WM 3 (Y plane) and WM 4 (UV plane)
-		 * grouped in composite group 0.
+		 * The full size output writes luma and chroma with one write
+		 * master each, grouped in composite group 0.
 		 */
 		output->wm_num = 2;
-		output->wm_idx[0] = 3;
-		output->wm_idx[1] = 4;
-		vfe->wm_output_map[3] = line->id;
-		vfe->wm_output_map[4] = line->id;
+		output->wm_idx[0] = VFE_WM_FULL_Y;
+		output->wm_idx[1] = VFE_WM_FULL_C;
+		vfe->wm_output_map[VFE_WM_FULL_Y] = line->id;
+		vfe->wm_output_map[VFE_WM_FULL_C] = line->id;
 	} else {
 		output->wm_num = 1;
 
@@ -851,6 +851,26 @@ void vfe_buf_add_pending(struct vfe_output *output,
 }
 
 /*
+ * vfe_stop_output - Stop the write masters of a line and latch it
+ * @line: VFE line
+ *
+ * Called with the output lock held.
+ */
+void vfe_stop_output(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_output *output = &line->output;
+	unsigned int i;
+
+	for (i = 0; i < output->wm_num; i++)
+		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+
+	output->state = VFE_OUTPUT_RESERVED;
+	output->wait_reg_update = 1;
+	vfe->res->hw_ops->reg_update(vfe, line->id);
+}
+
+/*
  * vfe_buf_flush_pending - Flush all pending buffers.
  * @output: VFE output
  * @state: vb2 buffer state
@@ -888,13 +908,46 @@ int vfe_put_output(struct vfe_line *line)
 static void vfe_disable_output(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
+	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	struct vfe_output *output = &line->output;
 	unsigned long flags;
 	unsigned int i;
+	bool drain;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
-	for (i = 0; i < output->wm_num; i++)
-		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+
+	/*
+	 * Without another active line the whole VFE is reset afterwards. With
+	 * one, the write masters have to consume the addresses they were given,
+	 * which stay in their queue and shift all later frames otherwise, and
+	 * the stop has to be latched before the buffers are given back.
+	 */
+	drain = vfe->stream_count > 1 && ops == &vfe_ops_170;
+	if (drain) {
+		reinit_completion(&output->reg_update);
+		output->state = VFE_OUTPUT_STOPPING;
+		if (!output->gen2.active_num)
+			vfe_stop_output(line);
+	} else {
+		for (i = 0; i < output->wm_num; i++)
+			ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+		output->gen2.active_num = 0;
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (!drain)
+		return;
+
+	if (!wait_for_completion_timeout(&output->reg_update,
+					 msecs_to_jiffies(VFE_DRAIN_TIMEOUT_MS)))
+		dev_warn(vfe->camss->dev,
+			 "VFE%u: line %d did not stop (%d buffers left)\n",
+			 vfe->id, line->id, output->gen2.active_num);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (output->state == VFE_OUTPUT_STOPPING)
+		vfe_stop_output(line);
+	output->wait_reg_update = 0;
 	output->gen2.active_num = 0;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
@@ -1264,11 +1317,15 @@ int vfe_flush_buffers(struct camss_video *vid,
 
 	vfe_buf_flush_pending(output, state);
 
-	if (output->buf[0])
+	if (output->buf[0]) {
 		vb2_buffer_done(&output->buf[0]->vb.vb2_buf, state);
+		output->buf[0] = NULL;
+	}
 
-	if (output->buf[1])
+	if (output->buf[1]) {
 		vb2_buffer_done(&output->buf[1]->vb.vb2_buf, state);
+		output->buf[1] = NULL;
+	}
 
 	if (output->last_buffer) {
 		vb2_buffer_done(&output->last_buffer->vb.vb2_buf, state);
@@ -1409,7 +1466,6 @@ static void vfe_try_format(struct vfe_line *line,
 			   struct v4l2_mbus_framefmt *fmt,
 			   enum v4l2_subdev_format_whence which)
 {
-	struct vfe_device *vfe = to_vfe(line);
 	unsigned int i;
 	u32 code;
 
@@ -1417,8 +1473,7 @@ static void vfe_try_format(struct vfe_line *line,
 	case MSM_VFE_PAD_SINK:
 		/* Set format on sink pad */
 
-		if (vfe->camss->res->version == CAMSS_845 &&
-		    vfe_line_is_pix(line)) {
+		if (vfe_line_has_isp(line)) {
 			for (i = 0; i < ARRAY_SIZE(formats_pix_sink_170); i++)
 				if (fmt->code == formats_pix_sink_170[i])
 					break;
@@ -1479,10 +1534,9 @@ static void vfe_try_compose(struct vfe_line *line,
 			    struct v4l2_rect *rect,
 			    enum v4l2_subdev_format_whence which)
 {
-	struct vfe_device *vfe = to_vfe(line);
 	struct v4l2_mbus_framefmt *fmt;
-	u32 ratio_max = (vfe->camss->res->version == CAMSS_845) ?
-			(SCALER_RATIO_MAX / 2) : SCALER_RATIO_MAX;
+	u32 ratio_max = vfe_line_has_isp(line) ?
+			SCALER_RATIO_MAX / 2 : SCALER_RATIO_MAX;
 
 	fmt = __vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
 
@@ -1500,7 +1554,7 @@ static void vfe_try_compose(struct vfe_line *line,
 	if (fmt->height > rect->height * ratio_max)
 		rect->height = (fmt->height + ratio_max - 1) / ratio_max;
 
-	if (vfe->camss->res->version == CAMSS_845)
+	if (vfe_line_has_isp(line))
 		rect->height &= ~0x1;
 
 	if (rect->width < 16)
@@ -1522,7 +1576,6 @@ static void vfe_try_crop(struct vfe_line *line,
 			 struct v4l2_rect *rect,
 			 enum v4l2_subdev_format_whence which)
 {
-	struct vfe_device *vfe = to_vfe(line);
 	struct v4l2_rect *compose;
 
 	compose = __vfe_get_compose(line, sd_state, which);
@@ -1539,7 +1592,7 @@ static void vfe_try_crop(struct vfe_line *line,
 	if (rect->height + rect->top > compose->height)
 		rect->top = compose->height - rect->height;
 
-	if (vfe->camss->res->version == CAMSS_845) {
+	if (vfe_line_has_isp(line)) {
 		/*
 		 * Titan 170 bus WM supports 2-pixel aligned buffer width with
 		 * independent stride alignment (avoids truncating 1928->1920).
@@ -1578,11 +1631,9 @@ static int vfe_enum_mbus_code(struct v4l2_subdev *sd,
 			      struct v4l2_subdev_mbus_code_enum *code)
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
-	struct vfe_device *vfe = to_vfe(line);
 
 	if (code->pad == MSM_VFE_PAD_SINK) {
-		if (vfe->camss->res->version == CAMSS_845 &&
-		    vfe_line_is_pix(line)) {
+		if (vfe_line_has_isp(line)) {
 			if (code->index >= ARRAY_SIZE(formats_pix_sink_170))
 				return -EINVAL;
 
@@ -2300,4 +2351,9 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
 bool vfe_is_lite(struct vfe_device *vfe)
 {
 	return vfe->camss->res->vfe_res[vfe->id].vfe.is_lite;
+}
+
+bool vfe_has_isp(struct vfe_device *vfe)
+{
+	return vfe->camss->res->version == CAMSS_845 && !vfe_is_lite(vfe);
 }

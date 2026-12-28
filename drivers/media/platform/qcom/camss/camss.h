@@ -133,6 +133,7 @@ struct camss {
 	struct vfe_device *vfe;
 	void __iomem *csid_wrapper_base;
 	atomic_t ref_count;
+	struct mutex stream_lock; /* start and stop of the pipelines */
 	int genpd_num;
 	struct device *genpd;
 	struct device_link *genpd_link;

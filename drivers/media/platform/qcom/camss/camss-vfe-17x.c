@@ -342,7 +342,7 @@ static inline void vfe_reg_set(struct vfe_device *vfe, u32 reg, u32 set_bits)
 static inline u32 vfe_reg_update_bit(struct vfe_device *vfe,
 				     enum vfe_line_id line_id)
 {
-	if (!vfe_is_lite(vfe) && line_id == VFE_LINE_PIX)
+	if (vfe_has_isp(vfe) && line_id == VFE_LINE_PIX)
 		return REG_UPDATE_CAMIF;
 
 	return REG_UPDATE_RDI(line_id);
@@ -627,27 +627,34 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 val;
 
-	/* Set Debug Registers */
-	val = DEBUG_STATUS_CFG_STATUS0(1) |
-	      DEBUG_STATUS_CFG_STATUS0(7);
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_DEBUG_STATUS_CFG);
+	/*
+	 * Global VFE bus registers only need programming when the first line on
+	 * this VFE starts; avoid touching them while a concurrent PIX/RDI line
+	 * is already actively streaming.
+	 */
+	if (vfe->stream_count <= 1) {
+		/* Set Debug Registers */
+		val = DEBUG_STATUS_CFG_STATUS0(1) |
+		      DEBUG_STATUS_CFG_STATUS0(7);
+		writel_relaxed(val, vfe->base + VFE_BUS_WM_DEBUG_STATUS_CFG);
 
-	/* BUS_WM_INPUT_IF_ADDR_SYNC_FRAME_HEADER */
-	writel_relaxed(0, vfe->base + VFE_BUS_WM_ADDR_SYNC_FRAME_HEADER);
+		/* BUS_WM_INPUT_IF_ADDR_SYNC_FRAME_HEADER */
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_ADDR_SYNC_FRAME_HEADER);
 
-	/* no clock gating at bus input */
-	val = WM_CGC_OVERRIDE_ALL;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_CGC_OVERRIDE);
+		/* no clock gating at bus input */
+		val = WM_CGC_OVERRIDE_ALL;
+		writel_relaxed(val, vfe->base + VFE_BUS_WM_CGC_OVERRIDE);
 
-	writel_relaxed(0x0, vfe->base + VFE_BUS_WM_TEST_BUS_CTRL);
+		writel_relaxed(0x0, vfe->base + VFE_BUS_WM_TEST_BUS_CTRL);
 
-	/* if addr_no_sync has default value then config the addr no sync reg */
-	val = WM_ADDR_NO_SYNC_DEFAULT_VAL;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
+		/* if addr_no_sync has default value then config the addr no sync reg */
+		val = WM_ADDR_NO_SYNC_DEFAULT_VAL;
+		writel_relaxed(val, vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
+	}
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
-	if (vfe_line_is_pix(line)) {
+	if (vfe_line_has_isp(line)) {
 		bool is_chroma = wm == VFE_WM_FULL_C;
 		bool swap_uv = pix->pixelformat == V4L2_PIX_FMT_NV21;
 		u32 packer_cfg;
@@ -687,6 +694,10 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		return;
 	}
 
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_HEADER_ADDR(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_HEADER_CFG(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_IMAGE_ADDR_OFFSET(wm));
+
 	val = WM_BUFFER_DEFAULT_WIDTH;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
 
@@ -700,6 +711,12 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	val = WM_STRIDE_DEFAULT_STRIDE;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_STRIDE(wm));
 
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_MODE_CFG_0(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
+
 	/* Enable WM */
 	val = 1 << WM_CFG_EN |
 	      MODE_MIPI_RAW << WM_CFG_MODE;
@@ -711,7 +728,7 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 	/* Disable WM */
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
 
-	if (!vfe_is_lite(vfe) && (wm == VFE_WM_FULL_Y || wm == VFE_WM_FULL_C)) {
+	if (vfe_has_isp(vfe) && (wm == VFE_WM_FULL_Y || wm == VFE_WM_FULL_C)) {
 		writel_relaxed(0, vfe->base + VFE_BUS_COMP_GRP_MASK(0));
 		if (wm == VFE_WM_FULL_Y) {
 			writel_relaxed(0, vfe->base + VFE_CAMIF_CFG);
@@ -730,7 +747,7 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 	u32 frame_inc = pix->plane_fmt[0].bytesperline * pix->height;
 
 	/* The chroma plane has half the lines */
-	if (vfe_line_is_pix(line) && wm == VFE_WM_FULL_C)
+	if (vfe_line_has_isp(line) && wm == VFE_WM_FULL_C)
 		frame_inc /= 2;
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
@@ -763,15 +780,12 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(0));
 	/*
-	 * On non-lite VFE 170, WM 3 (Y) and WM 4 (UV) report frame completion
+	 * With an ISP, WM 3 (Y) and WM 4 (UV) report frame completion
 	 * via COMP_GRP_0 (STATUS0_COMP0_BUF_DONE); mask their individual WM
 	 * interrupts in BUS_IRQ_MASK(1) so frames are not completed 3x.
 	 */
-	if (vfe_is_lite(vfe))
-		writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(1));
-	else
-		writel_relaxed(~(u32)COMP_GRP_0_PIX_FULL_MASK,
-			       vfe->base + VFE_BUS_IRQ_MASK(1));
+	writel_relaxed(vfe_has_isp(vfe) ? ~(u32)COMP_GRP_0_PIX_FULL_MASK : ~0u,
+		       vfe->base + VFE_BUS_IRQ_MASK(1));
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(2));
 }
 
@@ -811,6 +825,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
 	u32 status0, status1, vfe_bus_status[VFE_BUS_IRQ_REG_NUM];
+	int num_rdi = vfe->res->line_num;
 	int i, wm;
 
 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
@@ -842,26 +857,21 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 				    "VFE%u: bus error status0=0x%08x\n",
 				    vfe->id, vfe_bus_status[0]);
 
-	if (!vfe_is_lite(vfe)) {
+	if (vfe_has_isp(vfe)) {
+		num_rdi = VFE_LINE_PIX;
+
 		if (status0 & STATUS_0_CAMIF_REG_UPDATE)
 			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
 
 		if (status0 & STATUS_0_CAMIF_SOF)
 			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
+	}
 
-		for (i = VFE_LINE_RDI0; i < VFE_LINE_PIX; i++) {
-			if (status0 & STATUS_0_RDI_REG_UPDATE(i))
-				vfe->isr_ops.reg_update(vfe, i);
-			if (status1 & STATUS_1_RDI_SOF(i))
-				vfe->isr_ops.sof(vfe, i);
-		}
-	} else {
-		for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
-			if (status0 & STATUS_0_RDI_REG_UPDATE(i))
-				vfe->isr_ops.reg_update(vfe, i);
-			if (status1 & STATUS_1_RDI_SOF(i))
-				vfe->isr_ops.sof(vfe, i);
-		}
+	for (i = VFE_LINE_RDI0; i < num_rdi; i++) {
+		if (status0 & STATUS_0_RDI_REG_UPDATE(i))
+			vfe->isr_ops.reg_update(vfe, i);
+		if (status1 & STATUS_1_RDI_SOF(i))
+			vfe->isr_ops.sof(vfe, i);
 	}
 
 	for (i = 0; i < MSM_VFE_COMPOSITE_IRQ_NUM; i++)
@@ -869,7 +879,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 			vfe->isr_ops.comp_done(vfe, i);
 
 	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++) {
-		if (!vfe_is_lite(vfe) && (wm == VFE_WM_FULL_Y || wm == VFE_WM_FULL_C))
+		if (vfe_has_isp(vfe) && (wm == VFE_WM_FULL_Y || wm == VFE_WM_FULL_C))
 			continue;
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
 			vfe->isr_ops.wm_done(vfe, wm);
@@ -910,7 +920,7 @@ static int vfe_enable(struct vfe_line *line)
 
 	mutex_unlock(&vfe->stream_lock);
 
-	if (vfe_line_is_pix(line))
+	if (vfe_line_has_isp(line))
 		vfe170_pix_configure(vfe, line);
 
 	ret = vfe_get_output_v2(line);
@@ -1008,18 +1018,27 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 
 	index = 0;
 	output->buf[0] = output->buf[1];
+	output->buf[1] = NULL;
 	if (output->buf[0])
 		index = 1;
 
-	output->buf[index] = vfe_buf_get_pending(output);
+	if (output->state == VFE_OUTPUT_ON) {
+		output->buf[index] = vfe_buf_get_pending(output);
 
-	if (output->buf[index]) {
-		for (w = 0; w < output->wm_num; w++)
-			vfe_wm_update(vfe, output->wm_idx[w],
-				      output->buf[index]->addr[w], line);
-		vfe_reg_update(vfe, line->id);
+		if (output->buf[index]) {
+			for (w = 0; w < output->wm_num; w++)
+				vfe_wm_update(vfe, output->wm_idx[w],
+					      output->buf[index]->addr[w], line);
+			vfe_reg_update(vfe, line->id);
+		} else {
+			output->gen2.active_num--;
+		}
 	} else {
-		output->gen2.active_num--;
+		if (output->gen2.active_num)
+			output->gen2.active_num--;
+		if (output->state == VFE_OUTPUT_STOPPING &&
+		    !output->gen2.active_num)
+			vfe_stop_output(line);
 	}
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);

@@ -335,6 +335,40 @@ static int csiphy_set_stream(struct v4l2_subdev *sd, int enable)
 }
 
 /*
+ * msm_csiphy_set_stream_ref - Start or stop the CSIPHY for one of its users
+ * @sd: CSIPHY V4L2 subdevice
+ * @enable: Start or stop
+ * @transitioned: Set when this call started or stopped the CSIPHY
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int msm_csiphy_set_stream_ref(struct v4l2_subdev *sd, int enable,
+			      bool *transitioned)
+{
+	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
+	int ret;
+
+	*transitioned = false;
+
+	if (enable) {
+		if (!csiphy->stream_count) {
+			ret = csiphy_set_stream(sd, 1);
+			if (ret < 0)
+				return ret;
+			*transitioned = true;
+		}
+		csiphy->stream_count++;
+	} else if (!WARN_ON(!csiphy->stream_count)) {
+		if (!--csiphy->stream_count) {
+			csiphy_set_stream(sd, 0);
+			*transitioned = true;
+		}
+	}
+
+	return 0;
+}
+
+/*
  * __csiphy_get_format - Get pointer to format structure
  * @csiphy: CSIPHY device
  * @sd_state: V4L2 subdev state
@@ -774,6 +808,11 @@ static const struct media_entity_operations csiphy_media_ops = {
 	.link_setup = csiphy_link_setup,
 	.link_validate = v4l2_subdev_link_validate,
 };
+
+bool msm_csiphy_is_entity(const struct media_entity *entity)
+{
+	return entity->ops == &csiphy_media_ops;
+}
 
 /*
  * msm_csiphy_register_entity - Register subdev node for CSIPHY module

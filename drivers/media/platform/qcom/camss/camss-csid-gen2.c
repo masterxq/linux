@@ -443,29 +443,58 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
 }
 
+static void csid_configure_port(struct csid_device *csid, u8 port,
+				u8 enable, bool only)
+{
+	bool ipp = !csid_is_lite(csid) && port == VFE_LINE_PIX;
+	u32 cfg0 = ipp ? CSID_IPP_CFG0 : CSID_RDI_CFG0(port);
+	u32 port_en = ipp ? BIT(IPP_CFG0_ENABLE) : BIT(RDI_CFG0_ENABLE);
+	u32 val;
+
+	if (csid->testgen.enabled)
+		__csid_configure_testgen(csid, enable, port, 0);
+
+	if (enable) {
+		/*
+		 * A port that was halted while another one kept running is
+		 * still enabled and only has to be resumed.
+		 */
+		val = readl_relaxed(csid->base + cfg0);
+		if (only || !(val & port_en)) {
+			if (ipp)
+				__csid_configure_ipp_stream(csid, 1, 0);
+			else
+				__csid_configure_rdi_stream(csid, 1, port, 0);
+		}
+
+		if (only)
+			__csid_configure_rx(csid, &csid->phy, 0);
+	}
+
+	if (ipp)
+		__csid_ctrl_ipp(csid, enable);
+	else
+		__csid_ctrl_rdi(csid, enable, port);
+
+	/*
+	 * While another port is active the receiver goes on: leave this port
+	 * enabled so that the halt completes the frame in flight instead of
+	 * cutting it off.
+	 */
+	if (!enable && only) {
+		val = readl_relaxed(csid->base + cfg0);
+		writel_relaxed(val & ~port_en, csid->base + cfg0);
+	}
+}
+
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
-	struct csid_testgen_config *tg = &csid->testgen;
 	u8 i;
 
 	/* Loop through all enabled ports and configure a stream for each */
-	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++) {
-		if (!(csid->phy.en_vc & BIT(i)))
-			continue;
-
-		if (tg->enabled)
-			__csid_configure_testgen(csid, enable, i, 0);
-
-		if (!csid_is_lite(csid) && i == VFE_LINE_PIX) {
-			__csid_configure_ipp_stream(csid, enable, 0);
-			__csid_configure_rx(csid, &csid->phy, 0);
-			__csid_ctrl_ipp(csid, enable);
-		} else {
-			__csid_configure_rdi_stream(csid, enable, i, 0);
-			__csid_configure_rx(csid, &csid->phy, 0);
-			__csid_ctrl_rdi(csid, enable, i);
-		}
-	}
+	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+		if (csid->phy.en_vc & BIT(i))
+			csid_configure_port(csid, i, enable, true);
 }
 
 static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
@@ -560,6 +589,7 @@ static void csid_subdev_init(struct csid_device *csid)
 
 const struct csid_hw_ops csid_ops_gen2 = {
 	.configure_stream = csid_configure_stream,
+	.configure_port = csid_configure_port,
 	.configure_testgen_pattern = csid_configure_testgen_pattern,
 	.hw_version = csid_hw_version,
 	.isr = csid_isr,

@@ -250,41 +250,112 @@ static int video_prepare_streaming(struct vb2_queue *q)
 }
 
 /*
- * Stop the subdevices of the pipeline that were started before @failed, in
- * the order in which video_start_streaming() started them.
+ * video_next_subdev - Get the next subdevice towards the sensor
+ * @entity: Entity to start from
+ * @port: Index of the source pad of the returned subdevice that is connected
  */
-static void video_stop_started_subdevs(struct camss_video *video,
-				       struct v4l2_subdev *failed)
+static struct v4l2_subdev *video_next_subdev(struct media_entity *entity,
+					     unsigned int *port)
+{
+	struct media_pad *pad = &entity->pads[0];
+
+	if (!(pad->flags & MEDIA_PAD_FL_SINK))
+		return NULL;
+
+	pad = media_pad_remote_pad_first(pad);
+	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+		return NULL;
+
+	*port = pad->index;
+
+	return media_entity_to_v4l2_subdev(pad->entity);
+}
+
+/*
+ * video_set_subdev_stream - Start or stop one subdevice of the pipeline
+ * @sd: Subdevice
+ * @port: Source pad of the subdevice
+ * @enable: Start or stop
+ *
+ * The CSID and the CSIPHY can feed more than one video node at a time.
+ *
+ * Return 1 when the subdevices further up keep the state they have because of
+ * another stream, 0 on success or a negative error code otherwise
+ */
+static int video_set_subdev_stream(struct v4l2_subdev *sd, unsigned int port,
+				   int enable)
+{
+	bool transitioned;
+	int ret;
+
+	if (msm_csid_has_ports(sd))
+		return msm_csid_set_stream_port(sd, port - MSM_CSID_PAD_FIRST_SRC,
+						enable);
+
+	if (msm_csiphy_is_entity(&sd->entity)) {
+		ret = msm_csiphy_set_stream_ref(sd, enable, &transitioned);
+		if (ret < 0)
+			return ret;
+
+		return transitioned ? 0 : 1;
+	}
+
+	ret = v4l2_subdev_call(sd, video, s_stream, enable);
+
+	return ret == -ENOIOCTLCMD ? 0 : ret;
+}
+
+/*
+ * video_stop_subdevs - Stop the subdevices of the pipeline
+ * @video: Video node
+ * @last: First subdevice to leave alone, NULL to stop all
+ */
+static void video_stop_subdevs(struct camss_video *video,
+			       struct v4l2_subdev *last)
 {
 	struct media_entity *entity = &video->vdev.entity;
 	struct v4l2_subdev *subdev;
-	struct media_pad *pad;
+	unsigned int port;
+	int ret;
 
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+	while ((subdev = video_next_subdev(entity, &port)) && subdev != last) {
+		ret = video_set_subdev_stream(subdev, port, 0);
+		if (ret > 0)
 			break;
+		if (ret < 0)
+			dev_err(video->camss->dev, "Failed to stop %s: %d\n",
+				subdev->name, ret);
 
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
-
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-		if (subdev == failed)
-			break;
-
-		v4l2_subdev_call(subdev, video, s_stream, 0);
+		entity = &subdev->entity;
 	}
+}
+
+static int video_start_subdevs(struct camss_video *video)
+{
+	struct media_entity *entity = &video->vdev.entity;
+	struct v4l2_subdev *subdev;
+	unsigned int port;
+	int ret;
+
+	while ((subdev = video_next_subdev(entity, &port))) {
+		ret = video_set_subdev_stream(subdev, port, 1);
+		if (ret > 0)
+			break;
+		if (ret < 0) {
+			video_stop_subdevs(video, subdev);
+			return ret;
+		}
+
+		entity = &subdev->entity;
+	}
+
+	return 0;
 }
 
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
-	struct media_entity *entity;
-	struct media_pad *pad;
-	struct v4l2_subdev *subdev;
 	int ret;
 
 	ret = video_device_pipeline_alloc_start(vdev);
@@ -297,28 +368,14 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret < 0)
 		goto error;
 
-	entity = &vdev->entity;
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			break;
-
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
-
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-
-		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
-		if (ret < 0 && ret != -ENOIOCTLCMD)
-			goto error_stop;
-	}
+	mutex_lock(&video->camss->stream_lock);
+	ret = video_start_subdevs(video);
+	mutex_unlock(&video->camss->stream_lock);
+	if (ret < 0)
+		goto error;
 
 	return 0;
 
-error_stop:
-	video_stop_started_subdevs(video, subdev);
 error:
 	video_device_pipeline_stop(vdev);
 
@@ -331,34 +388,12 @@ flush_buffers:
 static void video_stop_streaming(struct vb2_queue *q)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
-	struct video_device *vdev = &video->vdev;
-	struct media_entity *entity;
-	struct media_pad *pad;
-	struct v4l2_subdev *subdev;
-	int ret;
 
-	entity = &vdev->entity;
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			break;
+	mutex_lock(&video->camss->stream_lock);
+	video_stop_subdevs(video, NULL);
+	mutex_unlock(&video->camss->stream_lock);
 
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
-
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-
-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
-
-		if (ret) {
-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
-			return;
-		}
-	}
-
-	video_device_pipeline_stop(vdev);
+	video_device_pipeline_stop(&video->vdev);
 
 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
 }

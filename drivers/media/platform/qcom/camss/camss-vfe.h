@@ -33,6 +33,8 @@
 
 /* VFE halt timeout */
 #define VFE_HALT_TIMEOUT_MS 100
+/* Time for the queued frames of a line to complete */
+#define VFE_DRAIN_TIMEOUT_MS 500
 /* Frame drop value. VAL + UPDATES - 1 should not exceed 31 */
 #define VFE_FRAME_DROP_VAL 30
 
@@ -227,6 +229,8 @@ int vfe_reset(struct vfe_device *vfe);
  */
 int vfe_disable(struct vfe_line *line);
 
+void vfe_stop_output(struct vfe_line *line);
+
 /*
  * vfe_pm_domain_off - Disable power domains specific to this VFE.
  * @vfe: VFE Device
@@ -274,6 +278,17 @@ static inline bool vfe_line_is_pix(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 
 	return line->id == VFE_LINE_PIX && !vfe->res->is_lite;
+}
+
+/*
+ * vfe_has_isp - Check for a VFE whose image processing pipeline is supported
+ * @vfe: VFE device
+ */
+bool vfe_has_isp(struct vfe_device *vfe);
+
+static inline bool vfe_line_has_isp(struct vfe_line *line)
+{
+	return line->id == VFE_LINE_PIX && vfe_has_isp(to_vfe(line));
 }
 
 /*

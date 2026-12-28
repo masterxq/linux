@@ -788,6 +788,52 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 }
 
 /*
+ * msm_csid_set_stream_port - Start or stop one output port of the CSID
+ * @sd: CSID V4L2 subdevice
+ * @port: Output port
+ * @enable: Start or stop
+ *
+ * The receiver is set up with the first port and shut down with the last one.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable)
+{
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	bool only = !(csid->active_ports & ~BIT(port));
+	int ret;
+
+	if (!!enable == !!(csid->active_ports & BIT(port)))
+		return 0;
+
+	if (enable) {
+		if (only && csid->testgen.nmodes != CSID_PAYLOAD_MODE_DISABLED) {
+			ret = v4l2_ctrl_handler_setup(&csid->ctrls);
+			if (ret < 0) {
+				dev_err(csid->camss->dev,
+					"could not sync v4l2 controls: %d\n", ret);
+				return ret;
+			}
+		}
+
+		if (!csid->testgen.enabled &&
+		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
+			return -ENOLINK;
+
+		csid->active_ports |= BIT(port);
+		csid->phy.need_vc_update = false;
+	} else {
+		csid->active_ports &= ~BIT(port);
+		if (only)
+			csid->phy.need_vc_update = true;
+	}
+
+	csid->res->hw_ops->configure_port(csid, port, enable, only);
+
+	return 0;
+}
+
+/*
  * __csid_get_format - Get pointer to format structure
  * @csid: CSID device
  * @sd_state: V4L2 subdev state
@@ -1496,6 +1542,22 @@ static const struct media_entity_operations csid_media_ops = {
 	.link_setup = csid_link_setup,
 	.link_validate = v4l2_subdev_link_validate,
 };
+
+/*
+ * msm_csid_has_ports - Check for a CSID with independent output ports
+ * @sd: Subdevice
+ */
+bool msm_csid_has_ports(struct v4l2_subdev *sd)
+{
+	struct csid_device *csid;
+
+	if (sd->entity.ops != &csid_media_ops)
+		return false;
+
+	csid = v4l2_get_subdevdata(sd);
+
+	return csid->res->hw_ops->configure_port;
+}
 
 /*
  * msm_csid_register_entity - Register subdev node for CSID module
