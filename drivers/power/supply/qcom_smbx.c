@@ -342,7 +342,6 @@
 #define SDP_CURRENT_UA					500000
 #define CDP_CURRENT_UA					1500000
 #define DCP_CURRENT_UA					1500000
-#define CURRENT_MAX_UA					DCP_CURRENT_UA
 /* Type-C Rp 3.0 A advertisement */
 #define TYPEC_3A_CURRENT_UA				3000000
 /* Highest current a Type-C or USB PD source provides at 5 V */
@@ -399,6 +398,7 @@ struct smb_init_register {
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
  * @typec_port:		A Type-C port driver owns the Type-C block
+ * @dcp_current_ua:	Input current limit at a dedicated charger
  */
 struct smb_chip {
 	struct device *dev;
@@ -421,6 +421,7 @@ struct smb_chip {
 	struct power_supply *chg_psy;
 
 	bool typec_port;
+	u32 dcp_current_ua;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -647,8 +648,9 @@ static void smb_get_typec_current(struct smb_chip *chip, int *current_ua,
  * Input current limit for the attached source:
  *  - USB PD contract: the contract current,
  *  - SDP: USB 2.0 default; CDP: 1.5 A (BC 1.2),
- *  - DCP (also proprietary and floating data lines): 1.5 A, or 3 A when the
- *    Type-C source advertises 3 A with Rp.
+ *  - DCP: the limit of the board (1.5 A by default); proprietary and floating
+ *    data lines, which also count as DCP: 1.5 A,
+ *  - either of them: 3 A when the Type-C source advertises 3 A with Rp.
  * Rp is not taken for SDP and CDP: a USB-A host port behind a legacy cable
  * cannot provide more than BC 1.2 allows. Behind a legacy cable (USB-A to
  * USB-C) the Rp comes from the cable, not from the source, so it is not taken
@@ -657,7 +659,7 @@ static void smb_get_typec_current(struct smb_chip *chip, int *current_ua,
 static unsigned int smb_input_current_limit(struct smb_chip *chip,
 					    int charger_type)
 {
-	unsigned int stat5 = 0;
+	unsigned int stat5 = 0, apsd = 0;
 	bool pd_contract;
 	bool legacy;
 	int typec_ua;
@@ -681,7 +683,9 @@ static unsigned int smb_input_current_limit(struct smb_chip *chip,
 	case POWER_SUPPLY_USB_TYPE_DCP:
 		if (!legacy && typec_ua >= TYPEC_3A_CURRENT_UA)
 			return TYPEC_3A_CURRENT_UA;
-		return DCP_CURRENT_UA;
+		regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &apsd);
+		return apsd & DCP_CHARGER_BIT ? chip->dcp_current_ua :
+						DCP_CURRENT_UA;
 	case POWER_SUPPLY_USB_TYPE_SDP:
 	default:
 		return SDP_CURRENT_UA;
@@ -1181,6 +1185,11 @@ static int smb_probe(struct platform_device *pdev)
 				     "Couldn't register charging state rollback\n");
 
 	chip->typec_port = smb_has_typec_port(chip->dev);
+
+	chip->dcp_current_ua = DCP_CURRENT_UA;
+	device_property_read_u32(chip->dev, "input-current-limit-microamp",
+				 &chip->dcp_current_ua);
+	chip->dcp_current_ua = min(chip->dcp_current_ua, USBIN_CURRENT_MAX_UA);
 
 	rc = smb_init_hw(chip);
 	if (rc < 0)
