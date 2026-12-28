@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config TEE_QSEECOM
+	tristate "Qualcomm QSEECOM TEE driver"
+	depends on QCOM_QSEECOM
+	depends on QCOM_MDT_LOADER
+	depends on !CPU_BIG_ENDIAN
+	depends on DMA_CMA
+	help
+	  This driver gives user space access to trusted applications that use
+	  the QSEECOM interface of Qualcomm SoCs, through the TEE subsystem.
+	  It can load applications from firmware files and lets a supplicant
+	  provide the services they need, such as storage.
+
+	  This is a different interface than the one of the QCOMTEE driver. An
+	  application supports one or the other.
+
+	  The driver cannot check what a command does. Restrict access to its
+	  device nodes, see Documentation/tee/qseecom.rst.
+
+	  The firmware loader it needs is selected by the remoteproc drivers.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called qseecom_tee.
