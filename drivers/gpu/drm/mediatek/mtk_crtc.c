@@ -110,6 +110,10 @@ struct mtk_crtc {
 	 * the timer when the selected source stays silent.
 	 */
 	int				vbl_src;
+	/* time of the last vblank interrupt, i.e. of the start of a vblank */
+	ktime_t				vbl_time;
+	/* component that tells the current line, NULL without one */
+	struct mtk_ddp_comp		*line_comp;
 	bool				vbl_on;
 	atomic_t			vbl_hits;
 	atomic_t			vbl_timer_hits;
@@ -765,6 +769,7 @@ static void mtk_crtc_ddp_irq(void *data)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
 
+	WRITE_ONCE(mtk_crtc->vbl_time, ktime_get());
 	atomic_inc(&mtk_crtc->vbl_hits);
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
@@ -950,6 +955,53 @@ static void mtk_crtc_disable_vblank(struct drm_crtc *crtc)
 	/* called with dev->vbl_lock held */
 	mtk_crtc_vbl_src_off(mtk_crtc, mtk_crtc->vbl_src);
 	mtk_crtc->vbl_on = false;
+}
+
+/*
+ * The vblank interrupt comes with the end of the active area. The line counter
+ * covers the active area only, so the position in the blanking follows from the
+ * time of the interrupt.
+ */
+static bool mtk_crtc_get_scanout_position(struct drm_crtc *crtc, bool in_vblank_irq,
+					  int *vpos, int *hpos,
+					  ktime_t *stime, ktime_t *etime,
+					  const struct drm_display_mode *mode)
+{
+	int blank_lines = mode->crtc_vtotal - mode->crtc_vdisplay;
+	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct mtk_ddp_comp *comp = mtk_crtc->line_comp;
+	ktime_t irq_time;
+	s64 blank_ns;
+
+	/* the vblank timer does not run in step with the scanout */
+	if (!comp || mtk_crtc->vbl_src == MTK_VBL_SRC_TIMER)
+		return false;
+
+	*hpos = 0;
+	*stime = ktime_get();
+	if (!in_vblank_irq) {
+		*vpos = comp->funcs->scanout_line(comp->dev);
+		*etime = ktime_get();
+		if (*vpos < mode->crtc_vdisplay)
+			return true;
+	}
+
+	irq_time = READ_ONCE(mtk_crtc->vbl_time);
+	blank_ns = (s64)blank_lines * drm_crtc_vblank_crtc(crtc)->linedur_ns;
+	if (in_vblank_irq || ktime_to_ns(ktime_sub(*stime, irq_time)) < blank_ns) {
+		*vpos = -blank_lines;
+		*stime = irq_time;
+		*etime = irq_time;
+	} else {
+		/*
+		 * The interrupt was off at the start of this blanking. Take the
+		 * middle: the error stays below half of the blanking, which
+		 * leaves the number of elapsed frames right.
+		 */
+		*vpos = -blank_lines / 2;
+	}
+
+	return true;
 }
 
 static void mtk_crtc_update_output(struct drm_crtc *crtc,
@@ -1606,6 +1658,7 @@ static const struct drm_crtc_funcs mtk_crtc_funcs = {
 	.atomic_destroy_state	= mtk_crtc_destroy_state,
 	.enable_vblank		= mtk_crtc_enable_vblank,
 	.disable_vblank		= mtk_crtc_disable_vblank,
+	.get_vblank_timestamp	= drm_crtc_vblank_helper_get_vblank_timestamp,
 	.late_register		= mtk_crtc_late_register,
 };
 
@@ -1618,6 +1671,7 @@ static const struct drm_crtc_helper_funcs mtk_crtc_helper_funcs = {
 	.atomic_flush	= mtk_crtc_atomic_flush,
 	.atomic_enable	= mtk_crtc_atomic_enable,
 	.atomic_disable	= mtk_crtc_atomic_disable,
+	.get_scanout_position = mtk_crtc_get_scanout_position,
 	.handle_vblank_timeout = mtk_crtc_handle_vblank_timeout,
 };
 
@@ -1809,6 +1863,9 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 
 			if (comp->funcs->ctm_set)
 				has_ctm = true;
+
+			if (mtk_ddp_comp_has_scanout_line(comp))
+				mtk_crtc->line_comp = comp;
 		}
 
 		mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,

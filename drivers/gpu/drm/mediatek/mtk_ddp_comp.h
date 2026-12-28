@@ -64,6 +64,8 @@ struct mtk_ddp_comp_funcs {
 	void (*unregister_vblank_cb)(struct device *dev);
 	void (*enable_vblank)(struct device *dev);
 	void (*disable_vblank)(struct device *dev);
+	bool (*has_scanout_line)(struct device *dev);
+	unsigned int (*scanout_line)(struct device *dev);
 	unsigned int (*supported_rotations)(struct device *dev);
 	unsigned int (*layer_nr)(struct device *dev);
 	int (*layer_check)(struct device *dev,
@@ -188,6 +190,12 @@ static inline void mtk_ddp_comp_disable_vblank(struct mtk_ddp_comp *comp)
 {
 	if (comp->funcs && comp->funcs->disable_vblank)
 		comp->funcs->disable_vblank(comp->dev);
+}
+
+static inline bool mtk_ddp_comp_has_scanout_line(struct mtk_ddp_comp *comp)
+{
+	return comp->funcs && comp->funcs->has_scanout_line &&
+	       comp->funcs->has_scanout_line(comp->dev);
 }
 
 static inline
