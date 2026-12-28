@@ -262,6 +262,9 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
 	status1 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_1);
 
+	if (vfe_has_isp(vfe) && status0 & STATUS_0_CAMIF_EOF)
+		vfe170_isp_isr_eof(vfe);
+
 	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
 	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
 
@@ -321,10 +324,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (status0 & STATUS_0_CAMIF_SOF)
 			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
 
-		/* If this comes too late the parameters wait for one frame */
-		if ((status0 & STATUS_0_CAMIF_EPOCH0) &&
-		    !(status0 & STATUS_0_CAMIF_EOF))
-			vfe170_isp_isr_epoch(vfe);
+		if (status0 & STATUS_0_CAMIF_EPOCH0)
+			vfe170_isp_isr_epoch(vfe, status0 & STATUS_0_CAMIF_EOF);
 	}
 
 	return IRQ_HANDLED;
@@ -381,6 +382,11 @@ error_enable_output:
 	vfe_put_output(line);
 
 error_get_output:
+	if (vfe_line_has_isp(line)) {
+		vfe170_isp_drain(vfe, false);
+		vfe170_isp_stopped(vfe);
+	}
+
 	mutex_lock(&vfe->stream_lock);
 
 	vfe->stream_count--;

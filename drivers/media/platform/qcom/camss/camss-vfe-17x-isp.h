@@ -22,7 +22,8 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait);
 void vfe170_isp_stopped(struct vfe_device *vfe);
 
 void vfe170_isp_isr_sof(struct vfe_device *vfe);
-void vfe170_isp_isr_epoch(struct vfe_device *vfe);
+void vfe170_isp_isr_eof(struct vfe_device *vfe);
+void vfe170_isp_isr_epoch(struct vfe_device *vfe, bool over);
 void vfe170_isp_isr_stats_done(struct vfe_device *vfe, u32 wms);
 u32 vfe170_isp_sequence(struct vfe_device *vfe);
 

@@ -16,7 +16,10 @@
 #include <linux/bitfield.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/kthread.h>
 #include <linux/media/qcom/vfe170-config.h>
+#include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <media/media-entity.h>
 #include <media/v4l2-ctrls.h>
@@ -47,6 +50,9 @@
 #define LSC_LUT_LEN			(VFE170_LSC_ROWS * VFE170_LSC_COLUMNS)
 #define LSC_CELLS_X			(VFE170_LSC_COLUMNS - 1)
 #define LSC_CELLS_Y			(VFE170_LSC_ROWS - 1)
+/* Line in which the registers written before are in use for sure */
+#define ISP_EPOCH_LINE			20
+
 #define GAMMA_LUT_LEN			(VFE170_GAMMA_POINTS - 1)
 
 /* Border the focus filters leave out */
@@ -127,9 +133,15 @@ struct vfe170_isp {
 	struct isp_node params;
 	struct isp_node stats;
 
-	/* All below is protected by the output lock of the VFE */
-	bool streaming;
-	u32 sequence;
+	/*
+	 * The parameters are written by a thread of its own, it takes too long
+	 * for the interrupt.
+	 */
+	struct kthread_worker *worker;
+	struct kthread_work params_work;
+
+	/* Held while parameters are written, protects the state up to the next comment */
+	struct mutex apply_lock;
 	u32 lens_en;
 	u32 color_en;
 	u8 bank[ISP_NUM_LUTS];
@@ -142,6 +154,18 @@ struct vfe170_isp {
 	/* Last parameters of each block */
 	enum isp_block_state block_state[ISP_NUM_BLOCKS];
 	void *block_params[ISP_NUM_BLOCKS];
+	struct isp_stats_setup new_setup;
+
+	/* All below is protected by the output lock of the VFE */
+	bool streaming;
+	u32 sequence;
+	/* Parameters being written, and whether only the registers are missing */
+	struct isp_params_buffer *params_buf;
+	bool params_ready;
+	/* The last parameters are in use, the other banks of the LUTs are free */
+	bool bank_free;
+	/* Set by the interrupt handler without the lock */
+	bool frame_over;
 	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
 	struct completion drained;
 	struct isp_stats_setup setup;
@@ -657,7 +681,7 @@ static void isp_awb_stats(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_grid_stats *cfg = block;
 
-	isp->next_setup.grid[VFE170_STATS_AWB] = cfg->grid;
+	isp->new_setup.grid[VFE170_STATS_AWB] = cfg->grid;
 	isp_grid_stats(isp, &cfg->grid, VFE_STATS_AWB_BG, VFE_STATS_AWB_BG_CFG,
 		       VFE_STATS_AWB_BG_Y_CFG);
 }
@@ -666,7 +690,7 @@ static void isp_ae_stats(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_grid_stats *cfg = block;
 
-	isp->next_setup.grid[VFE170_STATS_AE] = cfg->grid;
+	isp->new_setup.grid[VFE170_STATS_AE] = cfg->grid;
 	isp_grid_stats(isp, &cfg->grid, VFE_STATS_HDR_BE, VFE_STATS_HDR_BE_CFG,
 		       VFE_STATS_HDR_BE_Y_CFG);
 }
@@ -676,7 +700,7 @@ static void isp_hist_stats(struct vfe170_isp *isp, const void *block)
 	const struct vfe170_params_hist_stats *cfg = block;
 	const struct vfe170_hist_config *hist = &cfg->config;
 
-	isp->next_setup.hist = *hist;
+	isp->new_setup.hist = *hist;
 
 	isp_set(isp, VFE_STATS_BHIST_OFFSET, hist->top << 16 | hist->left);
 	isp_set(isp, VFE_STATS_BHIST_COUNT, (hist->height / 2 - 1) << 16 |
@@ -739,7 +763,7 @@ static void isp_focus_stats(struct vfe170_isp *isp, const void *block)
 	unsigned int i;
 	u32 val;
 
-	isp->next_setup.num_focus = cfg->num_regions;
+	isp->new_setup.num_focus = cfg->num_regions;
 
 	val = BF_CFG_LUMA_INPUT | FIELD_PREP(BF_CFG_ROI_BANK, bank);
 	if (cfg->flags & VFE170_FOCUS_FL_H_FIR)
@@ -1527,23 +1551,93 @@ static void isp_apply_params(struct vfe170_isp *isp,
 	}
 }
 
-/* Write the oldest parameters, to be used from frame @sequence on */
-static void isp_next_params(struct vfe170_isp *isp, u32 sequence)
+static struct isp_params_buffer *isp_first_params(struct vfe170_isp *isp)
 {
-	struct isp_params_buffer *buf;
+	return list_first_entry_or_null(&isp->params.pending,
+					struct isp_params_buffer, queue);
+}
 
-	buf = list_first_entry_or_null(&isp->params.pending,
-				       struct isp_params_buffer, queue);
+/*
+ * Write the registers that belong to the parameters, to be used from frame
+ * @sequence on. The LUTs have been written before. Called with both locks held.
+ */
+static void isp_finish_params(struct vfe170_isp *isp, u32 sequence)
+{
+	struct isp_params_buffer *buf = isp->params_buf;
+
+	isp_write_changed(isp);
+	isp->next_setup = isp->new_setup;
+	isp->params_buf = NULL;
+	isp->params_ready = false;
+	isp->bank_free = false;
+
 	if (!buf)
 		return;
-
-	list_del(&buf->queue);
-	isp_apply_params(isp, buf->config);
-	isp_write_changed(isp);
 
 	buf->vb.sequence = sequence;
 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
 	vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+}
+
+/*
+ * The interrupt handler sets the flag before it clears the status, so one of
+ * them tells that the frame has ended, even if the handler is still running.
+ */
+static bool isp_frame_is_over(struct vfe170_isp *isp)
+{
+	u32 status = readl_relaxed(isp->vfe->base + VFE_IRQ_STATUS_0);
+
+	/* Read the status before the flag */
+	rmb();
+
+	return status & STATUS_0_CAMIF_EOF || READ_ONCE(isp->frame_over);
+}
+
+/*
+ * isp_params_work - Write the next parameters
+ *
+ * The LUTs go to the banks that are not in use. That can take any time, a
+ * register update for the image buffers in between does no harm. The registers
+ * switch to the new banks and have to be taken over as a whole: write them in
+ * one go, and only while the frame lasts. The blanking after it is longer than
+ * it takes to write them. If it is too late they wait for the next frame.
+ */
+static void isp_params_work(struct kthread_work *work)
+{
+	struct vfe170_isp *isp = container_of(work, struct vfe170_isp, params_work);
+	struct vfe_device *vfe = isp->vfe;
+	unsigned long flags;
+
+	mutex_lock(&isp->apply_lock);
+	spin_lock_irqsave(&vfe->output_lock, flags);
+
+	if (!isp->streaming || !isp->bank_free)
+		goto unlock;
+
+	if (!isp->params_ready) {
+		struct isp_params_buffer *buf = isp_first_params(isp);
+
+		if (!buf)
+			goto unlock;
+
+		list_del(&buf->queue);
+		isp->params_buf = buf;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+		isp_apply_params(isp, buf->config);
+
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		isp->params_ready = true;
+	}
+
+	if (isp->streaming && !isp_frame_is_over(isp)) {
+		isp_finish_params(isp, isp->sequence + 1);
+		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+	}
+
+unlock:
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	mutex_unlock(&isp->apply_lock);
 }
 
 /* -----------------------------------------------------------------------------
@@ -1744,24 +1838,36 @@ void vfe170_isp_isr_sof(struct vfe_device *vfe)
 }
 
 /*
- * vfe170_isp_isr_epoch - Prepare the next frame
+ * vfe170_isp_isr_eof - Process the end of a frame
  * @vfe: VFE device
  *
- * The registers written for the frame in progress have been taken over by now,
- * and the new ones are taken over at the start of the next frame, after the
- * register update. Do not call this when the frame is over: the next one could
- * start in the middle of the writes, with a register update pending for the
- * image buffers, and get a mix of old and new parameters.
+ * To be called before the interrupt status is cleared.
  */
-void vfe170_isp_isr_epoch(struct vfe_device *vfe)
+void vfe170_isp_isr_eof(struct vfe_device *vfe)
+{
+	WRITE_ONCE(vfe->isp->frame_over, true);
+
+	/* Set the flag before the status is cleared */
+	wmb();
+}
+
+/*
+ * vfe170_isp_isr_epoch - Process the first lines of a frame
+ * @vfe: VFE device
+ * @over: The frame has ended already
+ *
+ * The registers written during the last frame have been taken over by now.
+ */
+void vfe170_isp_isr_epoch(struct vfe_device *vfe, bool over)
 {
 	struct vfe170_isp *isp = vfe->isp;
 
 	spin_lock(&vfe->output_lock);
-	if (isp->streaming && !list_empty(&isp->params.pending)) {
-		isp_next_params(isp, isp->sequence + 1);
-		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
-	}
+	if (!over)
+		WRITE_ONCE(isp->frame_over, false);
+	isp->bank_free = true;
+	if (isp->streaming && (isp->params_ready || isp_first_params(isp)))
+		kthread_queue_work(isp->worker, &isp->params_work);
 	spin_unlock(&vfe->output_lock);
 }
 
@@ -1868,13 +1974,7 @@ static void isp_configure(struct vfe170_isp *isp)
 	isp_write(isp, VFE_CAMIF_PIXEL_SKIP_PATTERN, 0);
 	isp_write(isp, VFE_CAMIF_SKIP_PERIOD, 0xf0f);
 	isp_write(isp, VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN, 1);
-	/*
-	 * The parameters for the next frame are written in the middle of this
-	 * one. That leaves userspace half a frame and the blanking to compute
-	 * them from the statistics of the last frame, and enough time to write
-	 * them before the next frame starts.
-	 */
-	isp_write(isp, VFE_CAMIF_EPOCH_IRQ, (in_h / 2) << 16 | in_h / 2);
+	isp_write(isp, VFE_CAMIF_EPOCH_IRQ, ISP_EPOCH_LINE << 16 | ISP_EPOCH_LINE);
 	isp_write(isp, VFE_CAMIF_RAW_CROP_WIDTH_CFG, 0);
 	isp_write(isp, VFE_CAMIF_RAW_CROP_HEIGHT_CFG, 0);
 
@@ -1953,29 +2053,44 @@ void vfe170_isp_start(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe170_isp *isp = vfe->isp;
+	struct isp_params_buffer *buf;
 	unsigned long flags;
 	unsigned int i;
 
-	spin_lock_irqsave(&vfe->output_lock, flags);
+	mutex_lock(&isp->apply_lock);
 
-	isp->sequence = ~0;
 	isp->phase_map_valid = false;
 	bitmap_zero(isp->reg_valid, ISP_NUM_REGS);
 	bitmap_zero(isp->reg_dirty, ISP_NUM_REGS);
 	memset(isp->block_state, 0, sizeof(isp->block_state));
-	reinit_completion(&isp->drained);
 
 	isp_configure(isp);
 	for (i = 0; i < ARRAY_SIZE(isp_blocks); i++)
 		isp_apply_default(isp, i);
-	isp_write_changed(isp);
-	isp_next_params(isp, 0);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	buf = isp_first_params(isp);
+	if (buf)
+		list_del(&buf->queue);
+	isp->params_buf = buf;
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (buf)
+		isp_apply_params(isp, buf->config);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+
+	isp->sequence = ~0;
+	isp->frame_over = true;
+	reinit_completion(&isp->drained);
+	isp_finish_params(isp, 0);
 
 	isp_stats_wm_start(isp);
 	isp->streaming = true;
 	isp_stats_fill(isp);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	mutex_unlock(&isp->apply_lock);
 }
 
 /*
@@ -2000,7 +2115,7 @@ void vfe170_isp_disable(struct vfe_device *vfe)
 }
 
 /*
- * vfe170_isp_drain - Stop feeding the hardware with buffers
+ * vfe170_isp_drain - Stop feeding the hardware with parameters and buffers
  * @vfe: VFE device
  * @wait: Wait for the ones it already has
  */
@@ -2014,6 +2129,9 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 	isp->streaming = false;
 	busy = isp->active[0];
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	/* Without streaming it is not queued again */
+	kthread_cancel_work_sync(&isp->params_work);
 
 	if (wait && busy &&
 	    !wait_for_completion_timeout(&isp->drained,
@@ -2040,6 +2158,10 @@ void vfe170_isp_stopped(struct vfe_device *vfe)
 		list_add(&isp->active[slot]->queue, &isp->stats.pending);
 		isp->active[slot] = NULL;
 	}
+	if (isp->params_buf)
+		list_add(&isp->params_buf->queue, &isp->params.pending);
+	isp->params_buf = NULL;
+	isp->params_ready = false;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
 
@@ -2128,27 +2250,41 @@ static int isp_params_buf_prepare(struct vb2_buffer *vb)
 static void isp_params_buf_queue(struct vb2_buffer *vb)
 {
 	struct isp_node *node = vb2_get_drv_priv(vb->vb2_queue);
-	spinlock_t *lock = &node->isp->vfe->output_lock;
+	struct vfe170_isp *isp = node->isp;
+	spinlock_t *lock = &isp->vfe->output_lock;
 	unsigned long flags;
 
 	spin_lock_irqsave(lock, flags);
 	list_add_tail(&to_params_buffer(vb)->queue, &node->pending);
+	if (isp->streaming)
+		kthread_queue_work(isp->worker, &isp->params_work);
 	spin_unlock_irqrestore(lock, flags);
 }
 
 static void isp_params_stop_streaming(struct vb2_queue *q)
 {
 	struct isp_node *node = vb2_get_drv_priv(q);
-	spinlock_t *lock = &node->isp->vfe->output_lock;
+	struct vfe170_isp *isp = node->isp;
+	spinlock_t *lock = &isp->vfe->output_lock;
 	struct isp_params_buffer *buf, *tmp;
 	unsigned long flags;
 
+	/* Do not take a buffer away while it is read */
+	mutex_lock(&isp->apply_lock);
 	spin_lock_irqsave(lock, flags);
+
+	/* The parameters are used all the same if they wait for the next frame */
+	if (isp->params_buf)
+		vb2_buffer_done(&isp->params_buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+	isp->params_buf = NULL;
+
 	list_for_each_entry_safe(buf, tmp, &node->pending, queue) {
 		list_del(&buf->queue);
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 	}
+
 	spin_unlock_irqrestore(lock, flags);
+	mutex_unlock(&isp->apply_lock);
 }
 
 static const struct vb2_ops isp_params_queue_ops = {
@@ -2442,24 +2578,41 @@ int vfe170_isp_register(struct vfe_device *vfe, struct v4l2_device *v4l2_dev)
 	isp->vfe = vfe;
 	isp->line = &vfe->line[VFE_LINE_PIX];
 	init_completion(&isp->drained);
+	mutex_init(&isp->apply_lock);
+	kthread_init_work(&isp->params_work, isp_params_work);
+
+	isp->worker = kthread_run_worker(0, "vfe%u-isp", vfe->id);
+	if (IS_ERR(isp->worker))
+		return dev_err_probe(dev, PTR_ERR(isp->worker),
+				     "Failed to start the ISP thread\n");
+	sched_set_fifo(isp->worker->task);
 
 	isp->params.format = V4L2_META_FMT_QCOM_VFE170_PARAMS;
 	isp->params.size = ISP_PARAMS_SIZE;
 	ret = isp_node_register(isp, &isp->params, "params", v4l2_dev);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to register ISP parameters\n");
+	if (ret) {
+		dev_err_probe(dev, ret, "Failed to register ISP parameters\n");
+		goto error_worker;
+	}
 
 	isp->stats.format = V4L2_META_FMT_QCOM_VFE170_STATS;
 	isp->stats.size = ISP_STATS_SIZE;
 	ret = isp_node_register(isp, &isp->stats, "stats", v4l2_dev);
 	if (ret) {
-		vb2_video_unregister_device(&isp->params.vdev);
-		return dev_err_probe(dev, ret, "Failed to register ISP statistics\n");
+		dev_err_probe(dev, ret, "Failed to register ISP statistics\n");
+		goto error_params;
 	}
 
 	vfe->isp = isp;
 
 	return 0;
+
+error_params:
+	vb2_video_unregister_device(&isp->params.vdev);
+error_worker:
+	kthread_destroy_worker(isp->worker);
+
+	return ret;
 }
 
 void vfe170_isp_unregister(struct vfe_device *vfe)
@@ -2471,4 +2624,5 @@ void vfe170_isp_unregister(struct vfe_device *vfe)
 
 	vb2_video_unregister_device(&isp->params.vdev);
 	vb2_video_unregister_device(&isp->stats.vdev);
+	kthread_destroy_worker(isp->worker);
 }
