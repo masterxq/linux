@@ -1751,39 +1751,6 @@ static int imx519_power_off(struct device *dev)
 	return 0;
 }
 
-static int __maybe_unused imx519_suspend(struct device *dev)
-{
-	struct i2c_client *client = to_i2c_client(dev);
-	struct v4l2_subdev *sd = i2c_get_clientdata(client);
-	struct imx519 *imx519 = to_imx519(sd);
-
-	if (imx519->streaming)
-		imx519_stop_streaming(imx519);
-
-	return 0;
-}
-
-static int __maybe_unused imx519_resume(struct device *dev)
-{
-	struct i2c_client *client = to_i2c_client(dev);
-	struct v4l2_subdev *sd = i2c_get_clientdata(client);
-	struct imx519 *imx519 = to_imx519(sd);
-	int ret;
-
-	if (imx519->streaming) {
-		ret = imx519_start_streaming(imx519);
-		if (ret)
-			goto error;
-	}
-
-	return 0;
-
-error:
-	imx519_stop_streaming(imx519);
-	imx519->streaming = 0;
-	return ret;
-}
-
 static int imx519_get_regulators(struct imx519 *imx519)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
@@ -2200,7 +2167,8 @@ static void imx519_remove(struct i2c_client *client)
 MODULE_DEVICE_TABLE(of, imx519_dt_ids);
 
 static const struct dev_pm_ops imx519_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(imx519_suspend, imx519_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(imx519_power_off, imx519_power_on, NULL)
 };
 
