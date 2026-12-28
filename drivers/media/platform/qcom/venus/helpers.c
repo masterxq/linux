@@ -487,29 +487,26 @@ static void return_buf_error(struct venus_inst *inst,
 }
 
 static void
-put_ts_metadata(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+put_ts_metadata(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf, u64 ts_us)
 {
 	struct vb2_buffer *vb = &vbuf->vb2_buf;
-	unsigned int i;
-	int slot = -1;
-	u64 ts_us = vb->timestamp;
+	unsigned int i, slot = 0;
 
+	/* Without a free slot replace the oldest one, its frame was dropped */
 	for (i = 0; i < ARRAY_SIZE(inst->tss); i++) {
 		if (!inst->tss[i].used) {
 			slot = i;
 			break;
 		}
+		if (inst->tss[i].ts_us < inst->tss[slot].ts_us)
+			slot = i;
 	}
-
-	if (slot == -1) {
-		dev_dbg(inst->core->dev, VDBGL "no free slot\n");
-		return;
-	}
-
-	do_div(ts_us, NSEC_PER_USEC);
 
 	inst->tss[slot].used = true;
 	inst->tss[slot].flags = vbuf->flags;
+	if (inst->session_type == VIDC_SESSION_TYPE_ENC)
+		inst->tss[slot].flags &= V4L2_BUF_FLAG_TIMECODE |
+					 V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
 	inst->tss[slot].tc = vbuf->timecode;
 	inst->tss[slot].ts_us = ts_us;
 	inst->tss[slot].ts_ns = vb->timestamp;
@@ -561,8 +558,18 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;
 
-		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
-			put_ts_metadata(inst, vbuf);
+		/*
+		 * The firmware controls the bitrate of an encoder by the time
+		 * between two pictures. The timestamps mean nothing but to the
+		 * client, so derive this time from the frame rate it has set.
+		 */
+		if (inst->session_type == VIDC_SESSION_TYPE_ENC) {
+			fdata.timestamp = inst->enc_ts_us;
+			inst->enc_ts_us += div_u64((u64)inst->timeperframe.numerator * USEC_PER_SEC,
+						   inst->timeperframe.denominator);
+		}
+
+		put_ts_metadata(inst, vbuf, fdata.timestamp);
 
 		venus_pm_update_rate(inst);
 		venus_pm_load_scale(inst);

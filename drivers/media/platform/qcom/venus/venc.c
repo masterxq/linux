@@ -1282,6 +1282,8 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	venus_helper_init_instance(inst);
 	venus_pm_reset_rate(inst);
+	memset(inst->tss, 0, sizeof(inst->tss));
+	inst->enc_ts_us = 0;
 
 	inst->sequence_cap = 0;
 	inst->sequence_out = 0;
@@ -1380,6 +1382,8 @@ static void venc_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		vb2_set_plane_payload(vb, 0, bytesused + data_offset);
 		vb->planes[0].data_offset = data_offset;
 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
+		if (bytesused)
+			venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 		vbuf->sequence = inst->sequence_cap++;
 		if ((vbuf->flags & V4L2_BUF_FLAG_LAST) &&
 		    inst->enc_state == VENUS_ENC_STATE_DRAIN) {
