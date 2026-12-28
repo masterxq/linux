@@ -321,7 +321,9 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (status0 & STATUS_0_CAMIF_SOF)
 			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
 
-		if (status0 & STATUS_0_CAMIF_EPOCH0)
+		/* If this comes too late the parameters wait for one frame */
+		if ((status0 & STATUS_0_CAMIF_EPOCH0) &&
+		    !(status0 & STATUS_0_CAMIF_EOF))
 			vfe170_isp_isr_epoch(vfe);
 	}
 

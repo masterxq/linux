@@ -96,6 +96,7 @@
 
 #define VFE_IRQ_STATUS_0				(0x06c)
 #define		STATUS_0_CAMIF_SOF			BIT(0)
+#define		STATUS_0_CAMIF_EOF			BIT(1)
 #define		STATUS_0_CAMIF_EPOCH0			BIT(2)
 #define		STATUS_0_CAMIF_REG_UPDATE		BIT(4)
 #define		STATUS_0_RDI_REG_UPDATE(n)		BIT((n) + 5)

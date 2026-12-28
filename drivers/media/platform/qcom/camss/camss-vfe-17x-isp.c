@@ -43,9 +43,6 @@
 #define ISP_PARAMS_SIZE			v4l2_isp_buffer_size(VFE170_PARAMS_MAX_SIZE)
 #define ISP_STATS_SIZE			v4l2_isp_buffer_size(VFE170_STATS_MAX_SIZE)
 
-/* Line of the frame at which the parameters for the next one are written */
-#define ISP_EPOCH_LINE			20
-
 #define LIN_LUT_LEN			(VFE170_LIN_SEGMENTS * VFE170_NUM_CH)
 #define LSC_LUT_LEN			(VFE170_LSC_ROWS * VFE170_LSC_COLUMNS)
 #define LSC_CELLS_X			(VFE170_LSC_COLUMNS - 1)
@@ -1682,7 +1679,11 @@ void vfe170_isp_isr_sof(struct vfe_device *vfe)
  * vfe170_isp_isr_epoch - Prepare the next frame
  * @vfe: VFE device
  *
- * The registers written for the frame in progress have been taken over by now.
+ * The registers written for the frame in progress have been taken over by now,
+ * and the new ones are taken over at the start of the next frame, after the
+ * register update. Do not call this when the frame is over: the next one could
+ * start in the middle of the writes, with a register update pending for the
+ * image buffers, and get a mix of old and new parameters.
  */
 void vfe170_isp_isr_epoch(struct vfe_device *vfe)
 {
@@ -1799,7 +1800,13 @@ static void isp_configure(struct vfe170_isp *isp)
 	isp_write(isp, VFE_CAMIF_PIXEL_SKIP_PATTERN, 0);
 	isp_write(isp, VFE_CAMIF_SKIP_PERIOD, 0xf0f);
 	isp_write(isp, VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN, 1);
-	isp_write(isp, VFE_CAMIF_EPOCH_IRQ, (in_h / 2) << 16 | ISP_EPOCH_LINE);
+	/*
+	 * The parameters for the next frame are written in the middle of this
+	 * one. That leaves userspace half a frame and the blanking to compute
+	 * them from the statistics of the last frame, and enough time to write
+	 * them before the next frame starts.
+	 */
+	isp_write(isp, VFE_CAMIF_EPOCH_IRQ, (in_h / 2) << 16 | in_h / 2);
 	isp_write(isp, VFE_CAMIF_RAW_CROP_WIDTH_CFG, 0);
 	isp_write(isp, VFE_CAMIF_RAW_CROP_HEIGHT_CFG, 0);
 
