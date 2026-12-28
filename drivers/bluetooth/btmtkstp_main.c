@@ -18,6 +18,9 @@
  * line); if that is missing or unusable, a stable locally administered one is derived from the
  * serial number. The core sets it at every open, before the controller is used; without any
  * address the device stays unconfigured. The address is never logged.
+ *
+ * The links stay up in the system sleep, only the search for LE devices pauses, see
+ * btmtkstp_le_pause().
  */
 
 #include <linux/etherdevice.h>
@@ -29,6 +32,7 @@
 #include <linux/skbuff.h>
 #include <linux/soc/mediatek/mtk-connac1.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #include <net/bluetooth/bluetooth.h>
@@ -60,6 +64,9 @@ struct btmtkstp_dev {
 	struct mutex lock;		/* open, close and chip reset: on, reset */
 	bool on;
 	bool reset;			/* switched off by a chip reset under the open device */
+
+	struct notifier_block pm_nb;
+	bool le_paused;			/* only touched from the PM notifier */
 
 	struct sk_buff_head txq;
 	struct work_struct tx_work;
@@ -463,6 +470,86 @@ static int btmtkstp_setup(struct hci_dev *hdev)
 	return 0;
 }
 
+/* ---------------------------------------------------------------- system sleep */
+
+/*
+ * HCI_QUIRK_NO_SUSPEND_NOTIFIER keeps the links over the system sleep, but the core then does not
+ * stop the search for LE devices either, and every device advertising nearby would wake the
+ * system. Pause just that part here: end a connection attempt, during which the controller scans
+ * for the peer, stop the scan and keep the core from starting another one until the resume.
+ */
+static void btmtkstp_le_pause(struct btmtkstp_dev *bdev)
+{
+	struct hci_cp_le_set_scan_enable cp = { .enable = LE_SCAN_DISABLE };
+	struct hci_dev *hdev = bdev->hdev;
+	struct hci_conn *conn;
+	int ret = 0;
+
+	/* as if it had timed out: the core then cancels it in the controller as well */
+	hci_dev_lock(hdev);
+	conn = hci_lookup_le_connect(hdev);
+	if (conn && test_bit(HCI_CONN_CREATE, conn->flags))
+		hci_cmd_sync_cancel_sync(hdev, ETIMEDOUT);
+	hci_dev_unlock(hdev);
+
+	hci_req_sync_lock(hdev);
+	if (hdev_is_powered(hdev) && !hci_dev_test_flag(hdev, HCI_USER_CHANNEL)) {
+		hdev->discovery_paused = true;
+		hdev->scanning_paused = true;
+		bdev->le_paused = true;
+		/* the controller has no extended scan, a discovery ends with the scan */
+		if (hci_dev_test_flag(hdev, HCI_LE_SCAN))
+			ret = __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_SCAN_ENABLE, sizeof(cp),
+						    &cp, HCI_CMD_TIMEOUT);
+	}
+	hci_req_sync_unlock(hdev);
+	if (ret)
+		bt_dev_warn(hdev, "LE scan goes on in the system sleep: %d", ret);
+}
+
+/*
+ * The resume of the core works out anew what to scan for, also after a link was lost in the
+ * sleep. It only acts on a device marked as suspended.
+ */
+static void btmtkstp_le_resume(struct btmtkstp_dev *bdev)
+{
+	struct hci_dev *hdev = bdev->hdev;
+
+	if (!bdev->le_paused)
+		return;
+	bdev->le_paused = false;
+
+	hci_req_sync_lock(hdev);
+	hdev->discovery_paused = false;	/* nothing to restart, the user space does that */
+	hdev->suspended = true;
+	hci_req_sync_unlock(hdev);
+
+	hci_resume_dev(hdev);
+
+	/* switched off meanwhile: the next power on starts the scan */
+	hci_req_sync_lock(hdev);
+	hdev->suspended = false;
+	hdev->scanning_paused = false;
+	hci_req_sync_unlock(hdev);
+}
+
+static int btmtkstp_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct btmtkstp_dev *bdev = container_of(nb, struct btmtkstp_dev, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+		btmtkstp_le_pause(bdev);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+		btmtkstp_le_resume(bdev);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
 /* ---------------------------------------------------------------- probe */
 
 static int btmtkstp_probe(struct platform_device *pdev)
@@ -511,7 +598,8 @@ static int btmtkstp_probe(struct platform_device *pdev)
 	 * The consys stays powered in the system sleep and keeps its links: the
 	 * controller holds them in sniff mode on its own and calls the host
 	 * through the BGF wake-up line when it has an event or data. Do not let
-	 * the core disconnect everything and stop the scans before a suspend.
+	 * the core disconnect everything before a suspend; the PM notifier
+	 * below stops the LE scans.
 	 */
 	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
 	for (i = 0; i < nquirks; i++) {
@@ -545,6 +633,10 @@ static int btmtkstp_probe(struct platform_device *pdev)
 	ret = connac1_reset_register(bdev->cs, CONNAC1_FUNC_BT, &btmtkstp_reset_ops, bdev);
 	if (ret)
 		dev_warn(dev, "no chip reset handling: %d\n", ret);
+	bdev->pm_nb.notifier_call = btmtkstp_pm_notify;
+	ret = register_pm_notifier(&bdev->pm_nb);
+	if (ret)
+		dev_warn(dev, "LE scans go on in the system sleep: %d\n", ret);
 	dev_info(dev, "MediaTek CONNAC1 Bluetooth over STP, %s\n", hdev->name);
 	return 0;
 
@@ -559,6 +651,7 @@ static void btmtkstp_remove(struct platform_device *pdev)
 {
 	struct btmtkstp_dev *bdev = platform_get_drvdata(pdev);
 
+	unregister_pm_notifier(&bdev->pm_nb);
 	connac1_reset_unregister(bdev->cs, CONNAC1_FUNC_BT);
 	/* closes the device (BT off) if it is open */
 	hci_unregister_dev(bdev->hdev);
