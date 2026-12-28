@@ -1281,9 +1281,16 @@
 };
 
 &uart6 {
-	status = "okay";
+	/* The second interrupt is RX, the WCN3990 wakes the system with it */
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 607 IRQ_TYPE_LEVEL_HIGH>,
+			      <&tlmm 48 IRQ_TYPE_EDGE_FALLING>;
 
 	pinctrl-0 = <&qup_uart6_4pin>;
+	pinctrl-1 = <&bt_uart_sleep>;
+	pinctrl-names = "default", "sleep";
+
+	status = "okay";
 
 	bluetooth {
 		compatible = "qcom,wcn3990-bt";
@@ -1369,6 +1376,24 @@
 
 &tlmm {
 	gpio-reserved-ranges = <0 4>, <81 4>;
+
+	/*
+	 * RTS has to stay low for the WCN3990 to send its wake indication, and
+	 * the pull-ups keep TX and RX from picking up garbage.
+	 */
+	bt_uart_sleep: bt-uart-sleep-state {
+		cts-rts-pins {
+			pins = "gpio45", "gpio46";
+			function = "gpio";
+			bias-pull-down;
+		};
+
+		tx-rx-pins {
+			pins = "gpio47", "gpio48";
+			function = "gpio";
+			bias-pull-up;
+		};
+	};
 
 	main_cam_default: main-cam-default-state {
 		rst {
