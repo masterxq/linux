@@ -1953,6 +1953,28 @@ static void setup_blocks(const struct frame *f, struct axis *d, int i, int dir)
 	d->block_size = dir ? b.height : b.width;
 }
 
+static void put_refinement(struct ipe_fw_stripes *out, int i,
+			   const struct ipe_fw_refinement *tr,
+			   const struct axis *x, const struct axis *y)
+{
+	struct ipe_fw_refinement r = {
+		.enable = cpu_to_le32(1),
+		.threshold = tr->threshold,
+		.dead_zone = tr->dead_zone,
+		.x = cpu_to_le32(x->block_off),
+		.num_x = cpu_to_le32(x->num_blocks),
+		.size_x = cpu_to_le32(x->block_size),
+		.y = cpu_to_le32(y->block_off),
+		.num_y = cpu_to_le32(y->num_blocks),
+		.size_y = cpu_to_le32(y->block_size),
+	};
+
+	if (!x->num_blocks)
+		return;
+	out->refinement_enable = 1;
+	out->refinement[i] = r;
+}
+
 static void setup_axis(const struct frame *f, struct axis *d, int i, int dir)
 {
 	const struct ipe_fw_settings *iq = f->iq;
@@ -2270,6 +2292,8 @@ int ipe_stripe_frame(struct ipe_stripe_work *w,
 		setup_axis(&frame, x, i, 0);
 		setup_axis(&frame, y, i, 1);
 		setup_info(info, iq, i);
+		if (i)
+			put_refinement(out, i, &iq->refinement[i - 1], x, y);
 
 		ret = layout_pass(w, x, y, num_cores);
 		if (ret < 0)

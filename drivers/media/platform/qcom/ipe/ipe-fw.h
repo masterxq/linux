@@ -625,10 +625,19 @@ struct ipe_fw_stripes {
 	__le32 num_passes;
 	struct ipe_fw_pass passes[IPE_NUM_STAGES];
 	__le32 pixels;
-	/* Description of the same frame for another user, unused by the ICP */
-	u8 reserved[592];
+	/* Values that the ICP does not need for the features used here */
+	u8 pad1[376];
+	/*
+	 * Blocks of the reduced stages whose motion the temporal filter measures.
+	 * The firmware sets up the warp unit of the larger stages with them. The
+	 * filter waits forever if nothing takes its results.
+	 */
+	u8 refinement_enable;
+	struct ipe_fw_refinement refinement[IPE_NUM_STAGES];
+	u8 pad2[71];
 	struct ipe_fw_stripe stripes[];
-};
+} __packed __aligned(4);
+static_assert(offsetof(struct ipe_fw_stripes, refinement_enable) == 0x744);
 static_assert(sizeof(struct ipe_fw_stripes) == 0x81c);
 
 #endif
