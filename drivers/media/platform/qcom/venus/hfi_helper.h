@@ -511,7 +511,8 @@
 #define HFI_PROPERTY_PARAM_VENC_MULTIREF_P			0x2005019
 #define HFI_PROPERTY_PARAM_VENC_H264_NAL_SVC_EXT		0x200501b
 #define HFI_PROPERTY_PARAM_VENC_LTRMODE				0x200501c
-#define HFI_PROPERTY_PARAM_VENC_VIDEO_FULL_RANGE		0x200501d
+/* Up to 3XX only a flag for the full range */
+#define HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO		0x200501d
 #define HFI_PROPERTY_PARAM_VENC_H264_VUI_TIMING_INFO		0x200501e
 #define HFI_PROPERTY_PARAM_VENC_VC1_PERF_CFG			0x200501f
 #define HFI_PROPERTY_PARAM_VENC_MAX_NUM_B_FRAMES		0x2005020
@@ -923,6 +924,19 @@ struct hfi_h264_vui_timing_info {
 	u32 enable;
 	u32 fixed_framerate;
 	u32 time_scale;
+};
+
+#define HFI_VIDEO_FORMAT_UNSPECIFIED	5
+
+/* The last three as in ITU-T H.273 */
+struct hfi_video_signal_info {
+	u32 enable;
+	u32 video_format;
+	u32 full_range;
+	u32 color_description;
+	u32 color_primaries;
+	u32 transfer_characteristics;
+	u32 matrix_coeffs;
 };
 
 #define VIDC_BITDEPTH_8		0x00000

@@ -735,6 +735,102 @@ static void venc_pm_touch(struct venus_inst *inst)
 	pm_runtime_mark_last_busy(inst->core->dev_enc);
 }
 
+/* Code points of ITU-T H.273, 2 stands for unspecified */
+static u32 venc_color_primaries(u32 colorspace)
+{
+	switch (colorspace) {
+	case V4L2_COLORSPACE_REC709:
+	case V4L2_COLORSPACE_SRGB:
+	case V4L2_COLORSPACE_JPEG:
+		return 1;
+	case V4L2_COLORSPACE_470_SYSTEM_M:
+		return 4;
+	case V4L2_COLORSPACE_470_SYSTEM_BG:
+		return 5;
+	case V4L2_COLORSPACE_SMPTE170M:
+		return 6;
+	case V4L2_COLORSPACE_SMPTE240M:
+		return 7;
+	case V4L2_COLORSPACE_BT2020:
+		return 9;
+	case V4L2_COLORSPACE_DCI_P3:
+		return 11;
+	default:
+		return 2;
+	}
+}
+
+static u32 venc_transfer_characteristics(u32 colorspace, u8 xfer_func)
+{
+	if (xfer_func == V4L2_XFER_FUNC_DEFAULT &&
+	    colorspace != V4L2_COLORSPACE_DEFAULT)
+		xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(colorspace);
+
+	switch (xfer_func) {
+	case V4L2_XFER_FUNC_709:
+		return colorspace == V4L2_COLORSPACE_BT2020 ? 14 : 1;
+	case V4L2_XFER_FUNC_SMPTE240M:
+		return 7;
+	case V4L2_XFER_FUNC_NONE:
+		return 8;
+	case V4L2_XFER_FUNC_SRGB:
+		return 13;
+	case V4L2_XFER_FUNC_SMPTE2084:
+		return 16;
+	case V4L2_XFER_FUNC_DCI_P3:
+		return 17;
+	default:
+		return 2;
+	}
+}
+
+static u32 venc_matrix_coeffs(u32 colorspace, u8 ycbcr_enc)
+{
+	if (ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT &&
+	    colorspace != V4L2_COLORSPACE_DEFAULT)
+		ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(colorspace);
+
+	switch (ycbcr_enc) {
+	case V4L2_YCBCR_ENC_709:
+	case V4L2_YCBCR_ENC_XV709:
+		return 1;
+	case V4L2_YCBCR_ENC_601:
+	case V4L2_YCBCR_ENC_XV601:
+		return 6;
+	case V4L2_YCBCR_ENC_SMPTE240M:
+		return 7;
+	case V4L2_YCBCR_ENC_BT2020:
+		return 9;
+	case V4L2_YCBCR_ENC_BT2020_CONST_LUM:
+		return 10;
+	default:
+		return 2;
+	}
+}
+
+static int venc_set_signal_info(struct venus_inst *inst)
+{
+	struct hfi_video_signal_info info = {
+		.video_format = HFI_VIDEO_FORMAT_UNSPECIFIED,
+		.full_range = inst->quantization == V4L2_QUANTIZATION_FULL_RANGE,
+		.color_primaries = venc_color_primaries(inst->colorspace),
+		.transfer_characteristics =
+			venc_transfer_characteristics(inst->colorspace,
+						      inst->xfer_func),
+		.matrix_coeffs = venc_matrix_coeffs(inst->colorspace,
+						    inst->ycbcr_enc),
+	};
+
+	info.color_description = info.color_primaries != 2 ||
+				 info.transfer_characteristics != 2 ||
+				 info.matrix_coeffs != 2;
+	info.enable = info.color_description || info.full_range;
+
+	return hfi_session_set_property(inst,
+					HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO,
+					&info);
+}
+
 static int venc_set_properties(struct venus_inst *inst)
 {
 	struct venc_controls *ctr = &inst->controls.enc;
@@ -853,6 +949,13 @@ static int venc_set_properties(struct venus_inst *inst)
 		ptype = HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD;
 		idrp.idr_period = 1;
 		ret = hfi_session_set_property(inst, ptype, &idrp);
+		if (ret)
+			return ret;
+	}
+
+	/* Decoders cannot tell HDR from SDR without a description of the colors */
+	if (venc_is_10bit(inst->fmt_out)) {
+		ret = venc_set_signal_info(inst);
 		if (ret)
 			return ret;
 	}

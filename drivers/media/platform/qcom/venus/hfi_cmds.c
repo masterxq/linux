@@ -1064,6 +1064,7 @@ static int pkt_session_set_property_1x(struct hfi_session_set_property_pkt *pkt,
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*info);
 		break;
 	}
+	case HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO:
 	case HFI_PROPERTY_PARAM_VENC_HDR10_PQ_SEI:
 		return -ENOTSUPP;
 
@@ -1256,6 +1257,13 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 
 		cu->video_core_enable_mask = in->video_core_enable_mask;
 		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*cu);
+		break;
+	}
+	case HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO: {
+		struct hfi_video_signal_info *in = pdata, *info = prop_data;
+
+		*info = *in;
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*info);
 		break;
 	}
 	case HFI_PROPERTY_PARAM_VENC_HDR10_PQ_SEI: {
