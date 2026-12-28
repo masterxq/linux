@@ -85,6 +85,40 @@ static void btmtkstp_rx_drop(struct btmtkstp_dev *bdev)
 	bdev->hdev->stat.err_rx++;
 }
 
+/*
+ * Read Local Supported Commands of this controller (HCI 11, LMP subver 0xffd7) leaves octets 25
+ * to 28 at zero, the LE commands of Bluetooth 4.0, although it implements all of them: each one
+ * was answered with success or with a complaint about its parameters, while an unassigned opcode
+ * of the same group gets Unknown HCI Command. The core derives the LE event mask from these bits
+ * and would leave out the advertising reports and the connection events, so that no device could
+ * be found or connected. Fill in the commands that were checked.
+ */
+#define BTMTKSTP_LE_CMDS_OCTET	25
+
+static const u8 btmtkstp_le_cmds[] = {
+	0xf7,	/* 25: 0x2001..0x2003, 0x2005..0x2008 (bit 3 is reserved) */
+	0xff,	/* 26: 0x2009..0x2010 */
+	0xff,	/* 27: 0x2011..0x2018 */
+	0x7f,	/* 28: 0x2019..0x201f */
+};
+
+static void btmtkstp_fix_commands(struct sk_buff *skb)
+{
+	struct hci_rp_read_local_commands *rp;
+	struct hci_ev_cmd_complete *ev;
+	size_t i;
+
+	if (skb->len < HCI_EVENT_HDR_SIZE + sizeof(*ev) + sizeof(*rp) ||
+	    hci_event_hdr(skb)->evt != HCI_EV_CMD_COMPLETE)
+		return;
+	ev = (void *)(skb->data + HCI_EVENT_HDR_SIZE);
+	rp = (void *)(ev + 1);
+	if (__le16_to_cpu(ev->opcode) != HCI_OP_READ_LOCAL_COMMANDS || rp->status)
+		return;
+	for (i = 0; i < ARRAY_SIZE(btmtkstp_le_cmds); i++)
+		rp->commands[BTMTKSTP_LE_CMDS_OCTET + i] |= btmtkstp_le_cmds[i];
+}
+
 /* one STP frame of type BT: an H4 stream, normally exactly one packet */
 static void btmtkstp_recv(void *priv, const u8 *data, size_t len)
 {
@@ -168,8 +202,10 @@ static void btmtkstp_recv(void *priv, const u8 *data, size_t len)
 		}
 
 		bdev->rx_skb = NULL;
-		if (hci_skb_pkt_type(skb) == HCI_EVENT_PKT)
+		if (hci_skb_pkt_type(skb) == HCI_EVENT_PKT) {
+			btmtkstp_fix_commands(skb);
 			btmtkstp_sco_event(bdev->sco, skb);
+		}
 		hci_recv_frame(hdev, skb);
 	}
 }
