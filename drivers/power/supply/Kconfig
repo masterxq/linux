@@ -911,6 +911,30 @@ config CHARGER_SC8551
 	  One or two pumps charge a battery directly from a USB PD source with
 	  a programmable supply (PPS), next to a conventional charger.
 
+config CHARGER_ONEPLUS_DASH
+	tristate "OnePlus Dash charging"
+	depends on I2C
+	depends on GPIOLIB
+	depends on BATTERY_BQ27XXX
+	depends on CHARGER_QCOM_SMB2
+	depends on TYPEC_TCPM
+	help
+	  Say Y to enable support for Dash charging of the OnePlus 6: an adapter
+	  charges the battery directly, supervised by a microcontroller in the
+	  phone and by this driver. It is off until the module parameter
+	  "enable" is set.
+
+config CHARGER_ONEPLUS_DASH_KUNIT_TEST
+	bool "KUnit tests for OnePlus Dash charging" if !KUNIT_ALL_TESTS
+	depends on CHARGER_ONEPLUS_DASH && KUNIT
+	depends on KUNIT=y || CHARGER_ONEPLUS_DASH=m
+	depends on BATTERY_BQ27XXX_I2C
+	select IRQ_SIM
+	default KUNIT_ALL_TESTS
+	help
+	  Runs the driver against a simulated microcontroller, fuel gauge and
+	  USB PD source. Takes several minutes.
+
 config CHARGER_SMB347
 	tristate "Summit Microelectronics SMB3XX Battery Charger"
 	depends on I2C
