@@ -39,6 +39,9 @@ static inline int venus_pm_load_scale(struct venus_inst *inst)
 	return core->pm_ops->load_scale(inst);
 }
 
+void venus_pm_reset_rate(struct venus_inst *inst);
+void venus_pm_update_rate(struct venus_inst *inst);
+
 static inline int venus_pm_acquire_core(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;

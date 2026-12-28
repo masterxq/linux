@@ -354,12 +354,29 @@ struct venus_buffer {
 	struct list_head ref_list;
 };
 
+/**
+ * struct clock_data - what the clock of an instance is derived from
+ *
+ * @core_id:	video core the instance runs on
+ * @freq:	clock rate this instance needs
+ * @vpp_freq:	pixel processing cycles per macroblock
+ * @vsp_freq:	stream processing cycles per macroblock
+ * @low_power_freq: pixel processing cycles per macroblock in low power mode
+ * @window_start: start of the current measurement of the input rate
+ * @window_bufs: input buffers queued since @window_start
+ * @window_serial: those of them that found the decoder without input
+ * @rate:	pictures per second to provide for
+ */
 struct clock_data {
 	u32 core_id;
 	unsigned long freq;
 	unsigned long vpp_freq;
 	unsigned long vsp_freq;
 	unsigned long low_power_freq;
+	ktime_t window_start;
+	u32 window_bufs;
+	u32 window_serial;
+	u32 rate;
 };
 
 #define to_venus_buffer(ptr)	container_of(ptr, struct venus_buffer, vb)

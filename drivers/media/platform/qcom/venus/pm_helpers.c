@@ -23,6 +23,15 @@
 
 static bool legacy_binding;
 
+/*
+ * Time over which the input rate of an instance is measured, and from when on
+ * the client has paused rather than slowed down
+ */
+#define RATE_WINDOW_MS	250
+#define RATE_PAUSE_MS	1000
+/* Small pictures are processed faster than any stream is played */
+#define RATE_MAX		1000
+
 static int core_clks_get(struct venus_core *core)
 {
 	const struct venus_resources *res = core->res;
@@ -175,6 +184,83 @@ static u32 load_per_instance(struct venus_inst *inst)
 	return mbs * inst->fps;
 }
 
+/*
+ * The load the clock and the bandwidth have to serve. Clients rarely tell the
+ * frame rate of the stream to a decoder, and transcode at any rate they can get,
+ * so the rate measured at the input counts when that is higher than the declared
+ * one.
+ */
+static u32 clk_load_per_instance(struct venus_inst *inst)
+{
+	u32 load = load_per_instance(inst);
+
+	if (load && inst->clk_data.rate > inst->fps)
+		load = load / (u32)inst->fps * inst->clk_data.rate;
+
+	return load;
+}
+
+/*
+ * Start decoding fast: the client waits for the first pictures and fills its
+ * queue. The rate declared to an encoder is right for live pictures.
+ */
+void venus_pm_reset_rate(struct venus_inst *inst)
+{
+	inst->clk_data.window_bufs = 0;
+	inst->clk_data.rate = inst->session_type == VIDC_SESSION_TYPE_DEC ?
+			      VENUS_MAX_FPS : 0;
+}
+EXPORT_SYMBOL_GPL(venus_pm_reset_rate);
+
+/**
+ * venus_pm_update_rate() - measure the rate a decoder or encoder is used at
+ * @inst: instance an input buffer is about to be passed to
+ *
+ * A codec which is slower than its client limits the rate its input arrives at.
+ * The clock therefore provides for more than the measured rate, so that it rises
+ * until the client, or the hardware, is the limit. An encoder fed at the
+ * declared rate gets the clock for just that.
+ *
+ * The hardware works on two pictures at a time in its two stages. A client that
+ * waits for each picture before it sends the next one gets only about half of
+ * the throughput, which has to be made up for by the clock.
+ */
+void venus_pm_update_rate(struct venus_inst *inst)
+{
+	struct clock_data *clk = &inst->clk_data;
+	ktime_t now = ktime_get();
+	s64 elapsed;
+	u32 rate;
+
+	elapsed = ktime_ms_delta(now, clk->window_start);
+	if (!clk->window_bufs || elapsed >= RATE_PAUSE_MS) {
+		clk->window_start = now;
+		clk->window_bufs = 0;
+		clk->window_serial = 0;
+	} else if (elapsed >= RATE_WINDOW_MS) {
+		rate = div64_s64((s64)clk->window_bufs * MSEC_PER_SEC, elapsed);
+
+		if (inst->session_type == VIDC_SESSION_TYPE_ENC &&
+		    rate <= inst->fps * 9 / 8)
+			rate = 0;
+		else if (clk->window_serial > clk->window_bufs * 3 / 4)
+			rate = rate * 9 / 4;
+		else
+			rate = rate * 3 / 2;
+
+		clk->rate = min_t(u32, rate, RATE_MAX);
+		clk->window_start = now;
+		clk->window_bufs = 0;
+		clk->window_serial = 0;
+	}
+
+	clk->window_bufs++;
+	/* The buffer itself is on the list already */
+	if (v4l2_m2m_num_src_bufs_ready(inst->m2m_ctx) <= 1)
+		clk->window_serial++;
+}
+EXPORT_SYMBOL_GPL(venus_pm_update_rate);
+
 static u32 load_per_type(struct venus_core *core, u32 session_type)
 {
 	struct venus_inst *inst = NULL;
@@ -235,7 +321,7 @@ static int load_scale_bw(struct venus_core *core)
 	u32 mbs_per_sec, avg, peak, total_avg = 0, total_peak = 0;
 
 	list_for_each_entry(inst, &core->instances, list) {
-		mbs_per_sec = load_per_instance(inst);
+		mbs_per_sec = clk_load_per_instance(inst);
 		mbs_to_bw(inst, mbs_per_sec, &avg, &peak);
 		total_avg += avg;
 		total_peak += peak;
@@ -1202,10 +1288,10 @@ static unsigned long calculate_inst_freq(struct venus_inst *inst,
 					 unsigned long filled_len)
 {
 	unsigned long vpp_freq_per_mb = 0, vpp_freq = 0, vsp_freq = 0;
-	u32 fps = (u32)inst->fps;
-	u32 mbs_per_sec;
+	unsigned long fps = max_t(u32, inst->fps, inst->clk_data.rate);
+	unsigned long mbs_per_sec;
 
-	mbs_per_sec = load_per_instance(inst);
+	mbs_per_sec = clk_load_per_instance(inst);
 
 	if (inst->state != INST_START)
 		return 0;

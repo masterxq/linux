@@ -1281,6 +1281,7 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	}
 
 	venus_helper_init_instance(inst);
+	venus_pm_reset_rate(inst);
 
 	inst->sequence_cap = 0;
 	inst->sequence_out = 0;

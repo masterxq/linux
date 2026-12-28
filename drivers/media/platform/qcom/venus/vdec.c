@@ -1165,6 +1165,7 @@ static int vdec_start_output(struct venus_inst *inst)
 		return -EINVAL;
 
 	venus_helper_init_instance(inst);
+	venus_pm_reset_rate(inst);
 	inst->sequence_out = 0;
 	inst->reconfig = false;
 	inst->next_buf_last = false;
