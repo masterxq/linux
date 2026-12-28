@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2010,2015,2019 The Linux Foundation. All rights reserved.
  * Copyright (C) 2015 Linaro Ltd.
+ * Copyright (C) 2026 Dawid Wróbel <me@dawidwrobel.com>
  */
 
 #include <linux/arm-smccc.h>
@@ -111,12 +112,23 @@ enum qcom_scm_qseecom_tz_owner {
 enum qcom_scm_qseecom_tz_svc {
 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
 	QSEECOM_TZ_SVC_APP_MGR			= 1,
+	QSEECOM_TZ_SVC_LISTENER			= 2,
 	QSEECOM_TZ_SVC_INFO			= 6,
 };
 
 enum qcom_scm_qseecom_tz_cmd_app {
+	/* Owner TZ_APPS */
 	QSEECOM_TZ_CMD_APP_SEND			= 1,
+	/* Owner QSEE_OS, service APP_MGR */
+	QSEECOM_TZ_CMD_APP_START		= 1,
+	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+};
+
+enum qcom_scm_qseecom_tz_cmd_listener {
+	QSEECOM_TZ_CMD_LISTENER_REGISTER	= 1,
+	QSEECOM_TZ_CMD_LISTENER_DEREGISTER	= 2,
+	QSEECOM_TZ_CMD_LISTENER_RESPONSE	= 3,
 };
 
 enum qcom_scm_qseecom_tz_cmd_info {
@@ -2118,13 +2130,125 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 	return 0;
 }
 
+/* Registered listener services, protected by qcom_scm_qseecom_call_lock. */
+static LIST_HEAD(qcom_scm_qseecom_listeners);
+
+/*
+ * Bound on the listener requests of a single command. An application can need
+ * many of them, files are transferred in small pieces. This only has to stop
+ * one that is stuck in a loop.
+ */
+#define QSEECOM_MAX_LISTENER_ROUNDS		8192
+
+static struct qcom_scm_qseecom_listener *qcom_scm_qseecom_listener_find(u32 id)
+{
+	struct qcom_scm_qseecom_listener *listener;
+
+	lockdep_assert_held(&qcom_scm_qseecom_call_lock);
+
+	list_for_each_entry(listener, &qcom_scm_qseecom_listeners, node) {
+		if (listener->id == id)
+			return listener;
+	}
+
+	return NULL;
+}
+
+/*
+ * Answer a listener request. This resumes the application, so @res is the next
+ * state of the interrupted command, which can be another listener request.
+ */
+static int qcom_scm_qseecom_listener_respond(u32 id, u32 status,
+					     struct qcom_scm_qseecom_resp *res)
+{
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_LISTENER,
+		.cmd = QSEECOM_TZ_CMD_LISTENER_RESPONSE,
+		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL),
+		.args[0] = id,
+		.args[1] = status,
+	};
+
+	return __qcom_scm_qseecom_call(&desc, res);
+}
+
+/*
+ * An application that needs a service of the normal world does not return: the
+ * call comes back as QSEECOM_RESULT_INCOMPLETE and names a listener. The
+ * application stays suspended, and the secure world refuses further QSEECOM
+ * calls, until the request is answered. So every request is answered, with a
+ * failure if nobody can serve it.
+ */
+static int qcom_scm_qseecom_service_listeners(struct qcom_scm_qseecom_resp *res)
+{
+	struct qcom_scm_qseecom_listener *listener;
+	unsigned int rounds = 0;
+	u32 status, id;
+	int ret;
+
+	lockdep_assert_held(&qcom_scm_qseecom_call_lock);
+
+	while (res->result == QSEECOM_RESULT_INCOMPLETE) {
+		if (res->resp_type != QSEECOM_SCM_RES_QSEOS_LISTENER_ID ||
+		    res->data > U32_MAX) {
+			dev_err(__scm->dev,
+				"qseecom: bad listener request (type %llx, data %llx), interface unusable until reboot\n",
+				res->resp_type, res->data);
+			return -EPROTO;
+		}
+
+		id = res->data;
+		listener = qcom_scm_qseecom_listener_find(id);
+
+		if (++rounds > 2 * QSEECOM_MAX_LISTENER_ROUNDS) {
+			dev_err(__scm->dev,
+				"qseecom: application does not stop calling listener %u, interface unusable until reboot\n",
+				id);
+			return -ELOOP;
+		} else if (rounds > QSEECOM_MAX_LISTENER_ROUNDS) {
+			/* Fail all further requests to let the command end. */
+			dev_warn_once(__scm->dev,
+				      "qseecom: too many requests for listener %u\n",
+				      id);
+			status = QSEECOM_LISTENER_FAILURE;
+		} else if (!listener) {
+			dev_warn_ratelimited(__scm->dev,
+					     "qseecom: no listener %u registered\n",
+					     id);
+			status = QSEECOM_LISTENER_FAILURE;
+		} else {
+			status = listener->service(listener);
+		}
+
+		ret = qcom_scm_qseecom_listener_respond(id, status, res);
+		if (ret) {
+			dev_err(__scm->dev,
+				"qseecom: failed to answer listener %u: %d\n",
+				id, ret);
+			return ret;
+		}
+	}
+
+	/*
+	 * The application waits for a listener that is in use by another one.
+	 * This cannot happen as long as calls are serialized.
+	 */
+	if (res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER) {
+		dev_err(__scm->dev, "qseecom: blocked on a busy listener\n");
+		return -EBUSY;
+	}
+
+	return 0;
+}
+
 /**
  * qcom_scm_qseecom_call() - Perform a QSEECOM SCM call.
  * @desc: SCM call descriptor.
  * @res:  SCM call response (output).
  *
  * Performs the QSEECOM SCM call described by @desc, returning the response in
- * @rsp.
+ * @res. Listener requests raised by the call are serviced until it completes.
  *
  * Return: Zero on success, nonzero on failure.
  */
@@ -2134,37 +2258,116 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 	int status;
 
 	/*
-	 * Note: Multiple QSEECOM SCM calls should not be executed same time,
-	 * so lock things here. This needs to be extended to callback/listener
-	 * handling when support for that is implemented.
+	 * QSEECOM SCM calls must not be executed at the same time. The lock is
+	 * also held while listeners are serviced: the request and its answers
+	 * form one call for the secure world.
 	 */
-
 	mutex_lock(&qcom_scm_qseecom_call_lock);
 	status = __qcom_scm_qseecom_call(desc, res);
+	if (!status)
+		status = qcom_scm_qseecom_service_listeners(res);
 	mutex_unlock(&qcom_scm_qseecom_call_lock);
 
 	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
 		__func__, desc->owner, desc->svc, desc->cmd, res->result,
 		res->resp_type, res->data);
 
-	if (status) {
+	if (status)
 		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
-		return status;
+
+	return status;
+}
+
+/**
+ * qcom_scm_qseecom_listener_register() - Offer a listener service.
+ * @listener: The listener to register, see &struct qcom_scm_qseecom_listener.
+ *
+ * Return: Zero on success, nonzero on failure.
+ */
+int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_LISTENER,
+		.cmd = QSEECOM_TZ_CMD_LISTENER_REGISTER,
+		.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW,
+					 QCOM_SCM_VAL),
+	};
+	phys_addr_t sb_phys;
+	int ret;
+
+	if (!listener->service || !listener->sb || !listener->sb_len)
+		return -EINVAL;
+
+	sb_phys = qcom_tzmem_to_phys(listener->sb);
+	if (!sb_phys)
+		return -EINVAL;
+
+	desc.args[0] = listener->id;
+	desc.args[1] = sb_phys;
+	desc.args[2] = listener->sb_len;
+
+	guard(mutex)(&qcom_scm_qseecom_call_lock);
+
+	if (qcom_scm_qseecom_listener_find(listener->id))
+		return -EBUSY;
+
+	ret = __qcom_scm_qseecom_call(&desc, &res);
+	if (!ret && res.result != QSEECOM_RESULT_SUCCESS)
+		ret = -EIO;
+	if (ret) {
+		dev_err(__scm->dev, "qseecom: failed to register listener %u: %d\n",
+			listener->id, ret);
+		return ret;
 	}
 
-	/*
-	 * TODO: Handle incomplete and blocked calls:
-	 *
-	 * Incomplete and blocked calls are not supported yet. Some devices
-	 * and/or commands require those, some don't. Let's warn about them
-	 * prominently in case someone attempts to try these commands with a
-	 * device/command combination that isn't supported yet.
-	 */
-	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
-	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
+	list_add_tail(&listener->node, &qcom_scm_qseecom_listeners);
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_register);
+
+/**
+ * qcom_scm_qseecom_listener_unregister() - Withdraw a listener service.
+ * @listener: The listener to unregister.
+ *
+ * On failure the listener stays registered: the secure world still knows its
+ * buffer, so neither may be freed.
+ *
+ * Return: Zero on success, nonzero on failure.
+ */
+int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_LISTENER,
+		.cmd = QSEECOM_TZ_CMD_LISTENER_DEREGISTER,
+		.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL),
+		.args[0] = listener->id,
+	};
+	int ret;
+
+	guard(mutex)(&qcom_scm_qseecom_call_lock);
+
+	if (qcom_scm_qseecom_listener_find(listener->id) != listener)
+		return -ENOENT;
+
+	ret = __qcom_scm_qseecom_call(&desc, &res);
+	if (!ret && res.result != QSEECOM_RESULT_SUCCESS)
+		ret = -EIO;
+	if (ret) {
+		dev_err(__scm->dev, "qseecom: failed to unregister listener %u: %d\n",
+			listener->id, ret);
+		return ret;
+	}
+
+	list_del(&listener->node);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_unregister);
 
 /**
  * qcom_scm_qseecom_get_version() - Query the QSEECOM version.
@@ -2253,6 +2456,97 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
 
+static int qcom_scm_qseecom_load_image(u32 cmd, void *img, size_t mdt_len,
+				       size_t img_len,
+				       struct qcom_scm_qseecom_resp *res)
+{
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_APP_MGR,
+		.cmd = cmd,
+		.arginfo = QCOM_SCM_ARGS(3),
+		.args[0] = mdt_len,
+		.args[1] = img_len,
+	};
+	phys_addr_t img_phys;
+	int ret;
+
+	if (!mdt_len || mdt_len > img_len)
+		return -EINVAL;
+
+	img_phys = qcom_tzmem_to_phys(img);
+	if (!img_phys)
+		return -EINVAL;
+
+	desc.args[2] = img_phys;
+
+	ret = qcom_scm_qseecom_call(&desc, res);
+	if (ret)
+		return ret;
+
+	return res->result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
+
+/**
+ * qcom_scm_qseecom_app_load() - Load a QSEE app.
+ * @img:     Image in TZ memory: the .mdt file followed by all segments, see
+ *           qcom_mdt_read_image().
+ * @mdt_len: Length of the .mdt part.
+ * @img_len: Total length of the image.
+ * @app_id:  Out: ID of the loaded app.
+ *
+ * The image can be freed when this returns. An app can only be loaded once
+ * until it is shut down.
+ *
+ * Return: Zero on success, -EIO if the secure world rejects the image, another
+ * negative errno on failure.
+ */
+int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
+			      u32 *app_id)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	int ret;
+
+	ret = qcom_scm_qseecom_load_image(QSEECOM_TZ_CMD_APP_START, img,
+					  mdt_len, img_len, &res);
+	if (ret)
+		return ret;
+
+	if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
+		return -EINVAL;
+
+	*app_id = res.data;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load);
+
+/**
+ * qcom_scm_qseecom_app_shutdown() - Unload a QSEE app.
+ * @app_id: The ID of an app loaded with qcom_scm_qseecom_app_load().
+ *
+ * Return: Zero on success, nonzero on failure.
+ */
+int qcom_scm_qseecom_app_shutdown(u32 app_id)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = QSEECOM_TZ_SVC_APP_MGR,
+		.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN,
+		.arginfo = QCOM_SCM_ARGS(1),
+		.args[0] = app_id,
+	};
+	int ret;
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	if (ret)
+		return ret;
+
+	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_shutdown);
+
 /**
  * qcom_scm_qseecom_app_send() - Send to and receive data from a given QSEE app.
  * @app_id:   The ID of the target app.
@@ -2306,8 +2600,8 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
 
 /*
- * We do not yet support re-entrant calls via the qseecom interface. To prevent
- + any potential issues with this, only allow validated machines for now.
+ * The clients attach to their application unconditionally. Only enable them on
+ * validated machines for now.
  */
 static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
 	{ .compatible = "asus,vivobook-s15" },

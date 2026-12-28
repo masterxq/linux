@@ -6,6 +6,7 @@
 #define __QCOM_SCM_H
 
 #include <linux/err.h>
+#include <linux/list.h>
 #include <linux/types.h>
 #include <linux/cpumask.h>
 
@@ -167,8 +168,50 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
 			       u64 ns_vmids, u64 *handle);
 int qcom_scm_shm_bridge_delete(u64 handle);
 
+/**
+ * enum qcom_scm_qseecom_listener_status - Result of a listener request.
+ * @QSEECOM_LISTENER_SUCCESS: The shared buffer holds the reply.
+ * @QSEECOM_LISTENER_FAILURE: The request could not be serviced.
+ */
+enum qcom_scm_qseecom_listener_status {
+	QSEECOM_LISTENER_SUCCESS	= 0,
+	QSEECOM_LISTENER_FAILURE	= 1,
+};
+
+/**
+ * struct qcom_scm_qseecom_listener - A service offered to QSEE apps.
+ * @id:      Listener ID, as agreed with the apps that use it.
+ * @sb:      Buffer for requests and replies, TZ memory. Has to stay allocated
+ *           as long as the listener is registered.
+ * @sb_len:  Size of @sb in bytes, a multiple of 4 KiB.
+ * @service: Services the request in @sb and leaves the reply there. Returns one
+ *           of &enum qcom_scm_qseecom_listener_status.
+ * @node:    Internal.
+ *
+ * An app uses a listener for what it cannot do itself, mostly access to files
+ * and to replay protected storage. The app is suspended meanwhile.
+ *
+ * @service runs with the QSEECOM call lock held, in the context that issued the
+ * command to the app. It must not issue QSEECOM calls, including registration
+ * of listeners, and blocks all other QSEECOM users while it runs. It must not
+ * return success without a valid reply in @sb: apps have been seen to hang in
+ * the secure world on that.
+ */
+struct qcom_scm_qseecom_listener {
+	u32 id;
+	void *sb;
+	size_t sb_len;
+	int (*service)(struct qcom_scm_qseecom_listener *listener);
+	struct list_head node;
+};
+
 #ifdef CONFIG_QCOM_QSEECOM
 
+int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener);
+int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener);
+int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
+			      u32 *app_id);
+int qcom_scm_qseecom_app_shutdown(u32 app_id);
 int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
 int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 			      void *rsp, size_t rsp_size);
