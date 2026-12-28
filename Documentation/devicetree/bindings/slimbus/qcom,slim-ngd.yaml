@@ -18,9 +18,13 @@ description:
 
 properties:
   compatible:
-    enum:
-      - qcom,slim-ngd-v1.5.0        # for MSM8996
-      - qcom,slim-ngd-v2.1.0        # for SDM845
+    oneOf:
+      - enum:
+          - qcom,slim-ngd-v1.5.0        # for MSM8996
+          - qcom,slim-ngd-v2.1.0
+      - items:
+          - const: qcom,sdm845-slim-ngd
+          - const: qcom,slim-ngd-v2.1.0
 
   reg:
     maxItems: 1
@@ -75,7 +79,7 @@ examples:
     #include <dt-bindings/interrupt-controller/arm-gic.h>
 
     slim-ngd@171c0000 {
-        compatible = "qcom,slim-ngd-v2.1.0";
+        compatible = "qcom,sdm845-slim-ngd", "qcom,slim-ngd-v2.1.0";
         reg = <0x171c0000 0x2c000>;
         interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>;
 

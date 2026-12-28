@@ -112,11 +112,19 @@
 
 struct ngd_reg_offset_data {
 	u32 offset, size;
+	/* Physical base of the controller the ADSP counts as instance 1 */
+	phys_addr_t second_base;
 };
 
 static const struct ngd_reg_offset_data ngd_v1_5_offset_info = {
 	.offset = 0x1000,
 	.size = 0x1000,
+};
+
+static const struct ngd_reg_offset_data ngd_sdm845_offset_info = {
+	.offset = 0x1000,
+	.size = 0x1000,
+	.second_base = 0x17240000,
 };
 
 enum qcom_slim_ngd_state {
@@ -151,6 +159,8 @@ struct qcom_slim_ngd {
 	struct platform_device *pdev;
 	void __iomem *base;
 	int id;
+	/* Number of the SLIMbus controller in the messages to the ADSP */
+	u32 instance;
 };
 
 struct qcom_slim_ngd_ctrl {
@@ -478,8 +488,7 @@ static int qcom_slim_qmi_init(struct qcom_slim_ngd_ctrl *ctrl,
 		goto qmi_connect_to_service_failed;
 	}
 
-	/* Instance is 0 based */
-	req.instance = (ctrl->ngd->id >> 1);
+	req.instance = ctrl->ngd->instance;
 	req.mode_valid = 1;
 
 	/* Mode indicates the role of the ADSP */
@@ -1521,6 +1530,9 @@ static struct platform_driver qcom_slim_ngd_driver;
 
 static const struct of_device_id qcom_slim_ngd_dt_match[] = {
 	{
+		.compatible = "qcom,sdm845-slim-ngd",
+		.data = &ngd_sdm845_offset_info,
+	}, {
 		.compatible = "qcom,slim-ngd-v1.5.0",
 		.data = &ngd_v1_5_offset_info,
 	},{
@@ -1600,16 +1612,18 @@ static void slim_pd_status(int state, char *svc_path, void *priv)
 	qcom_slim_ngd_ssr_pdr_notify(ctrl, state);
 }
 static int of_qcom_slim_ngd_register(struct device *parent,
-				     struct qcom_slim_ngd_ctrl *ctrl)
+				     struct qcom_slim_ngd_ctrl *ctrl,
+				     phys_addr_t phys_base)
 {
 	const struct ngd_reg_offset_data *data;
 	struct qcom_slim_ngd *ngd;
 	const struct of_device_id *match;
-	u32 id;
+	u32 id, instance;
 	int ret;
 
 	match = of_match_node(qcom_slim_ngd_dt_match, parent->of_node);
 	data = match->data;
+	instance = data->second_base && phys_base == data->second_base;
 	for_each_available_child_of_node_scoped(parent->of_node, node) {
 		if (of_property_read_u32(node, "reg", &id))
 			continue;
@@ -1618,12 +1632,15 @@ static int of_qcom_slim_ngd_register(struct device *parent,
 		if (!ngd)
 			return -ENOMEM;
 
-		ngd->pdev = platform_device_alloc(QCOM_SLIM_NGD_DRV_NAME, id);
+		/* Each controller has two NGDs, numbered 1 and 2 */
+		ngd->pdev = platform_device_alloc(QCOM_SLIM_NGD_DRV_NAME,
+						  2 * instance + id);
 		if (!ngd->pdev) {
 			kfree(ngd);
 			return -ENOMEM;
 		}
 		ngd->id = id;
+		ngd->instance = instance;
 		ngd->pdev->dev.parent = parent;
 
 		ret = device_set_driver_override(&ngd->pdev->dev,
@@ -1686,6 +1703,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct qcom_slim_ngd_ctrl *ctrl;
+	struct resource *res;
 	int irq;
 	int ret;
 	struct pdr_service *pds;
@@ -1696,7 +1714,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 
 	dev_set_drvdata(dev, ctrl);
 
-	ctrl->base = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
+	ctrl->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(ctrl->base))
 		return PTR_ERR(ctrl->base);
 
@@ -1744,7 +1762,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		goto err_destroy_mwq;
 	}
 
-	ret = of_qcom_slim_ngd_register(dev, ctrl);
+	ret = of_qcom_slim_ngd_register(dev, ctrl, res->start);
 	if (ret)
 		goto err_pdr_release;
 
