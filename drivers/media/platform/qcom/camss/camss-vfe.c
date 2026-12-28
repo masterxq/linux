@@ -785,6 +785,79 @@ int vfe_reset(struct vfe_device *vfe)
 	return 0;
 }
 
+unsigned int vfe_drain_timeout(struct vfe_line *line)
+{
+	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	struct v4l2_ctrl *hblank, *vblank;
+	struct media_pad *sensor_pad;
+	struct v4l2_subdev *sensor;
+	u64 pixel_clock;
+	u64 pixels;
+
+	sensor_pad = camss_find_sensor_pad(&line->subdev.entity);
+	if (!sensor_pad ||
+	    camss_get_pixel_clock(&line->subdev.entity, &pixel_clock) ||
+	    !pixel_clock)
+		return VFE_DRAIN_TIMEOUT_MS;
+
+	sensor = media_entity_to_v4l2_subdev(sensor_pad->entity);
+	hblank = v4l2_ctrl_find(sensor->ctrl_handler, V4L2_CID_HBLANK);
+	vblank = v4l2_ctrl_find(sensor->ctrl_handler, V4L2_CID_VBLANK);
+	fmt.pad = sensor_pad->index;
+	if (!hblank || !vblank ||
+	    v4l2_subdev_call_state_active(sensor, pad, get_fmt, &fmt))
+		return VFE_DRAIN_TIMEOUT_MS;
+
+	/* The frame in progress and two buffers, with a reserve */
+	pixels = (u64)(fmt.format.width + v4l2_ctrl_g_ctrl(hblank)) *
+		 (fmt.format.height + v4l2_ctrl_g_ctrl(vblank));
+
+	return clamp_t(u64, div64_u64(4 * pixels * MSEC_PER_SEC, pixel_clock),
+		       VFE_DRAIN_TIMEOUT_MS, VFE_DRAIN_TIMEOUT_MAX_MS);
+}
+
+void vfe_abort(struct vfe_device *vfe)
+{
+	unsigned long active = 0;
+	unsigned long flags;
+	unsigned int i;
+
+	mutex_lock(&vfe->stream_lock);
+
+	if (!vfe->stream_count || vfe->failed)
+		goto unlock;
+
+	dev_err(vfe->camss->dev, "VFE%u: no response, resetting\n", vfe->id);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	vfe->failed = true;
+	for (i = 0; i < vfe->res->line_num; i++) {
+		struct vfe_output *output = &vfe->line[i].output;
+
+		if (output->state <= VFE_OUTPUT_RESERVED)
+			continue;
+
+		if (output->state == VFE_OUTPUT_ON)
+			__set_bit(i, &active);
+		output->state = VFE_OUTPUT_RESERVED;
+		output->gen2.active_num = 0;
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	vfe_reset(vfe);
+
+	if (vfe_has_isp(vfe)) {
+		vfe170_isp_drain(vfe, false);
+		vfe170_isp_stopped(vfe);
+	}
+
+	for_each_set_bit(i, &active, VFE_LINE_NUM_MAX)
+		vb2_queue_error(&vfe->line[i].video_out.vb2_q);
+
+unlock:
+	mutex_unlock(&vfe->stream_lock);
+}
+
 static void vfe_init_outputs(struct vfe_device *vfe)
 {
 	int i;
@@ -926,7 +999,7 @@ static void vfe_disable_output(struct vfe_line *line)
 	 * which stay in their queue and shift all later frames otherwise, and
 	 * the stop has to be latched before the buffers are given back.
 	 */
-	drain = vfe->stream_count > 1 && ops == &vfe_ops_170;
+	drain = vfe->stream_count > 1 && ops == &vfe_ops_170 && !vfe->failed;
 	if (drain) {
 		reinit_completion(&output->reg_update);
 		output->state = VFE_OUTPUT_STOPPING;
@@ -943,14 +1016,14 @@ static void vfe_disable_output(struct vfe_line *line)
 		return;
 
 	if (!wait_for_completion_timeout(&output->reg_update,
-					 msecs_to_jiffies(VFE_DRAIN_TIMEOUT_MS)))
+					 msecs_to_jiffies(vfe_drain_timeout(line)))) {
 		dev_warn(vfe->camss->dev,
 			 "VFE%u: line %d did not stop (%d buffers left)\n",
 			 vfe->id, line->id, output->gen2.active_num);
+		vfe_abort(vfe);
+	}
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
-	if (output->state == VFE_OUTPUT_STOPPING)
-		vfe_stop_output(line);
 	output->wait_reg_update = 0;
 	output->gen2.active_num = 0;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
@@ -973,8 +1046,10 @@ int vfe_disable(struct vfe_line *line)
 
 	mutex_lock(&vfe->stream_lock);
 
-	if (--vfe->stream_count == 0)
+	if (--vfe->stream_count == 0) {
 		ret = vfe_reset(vfe);
+		vfe->failed = false;
+	}
 
 	mutex_unlock(&vfe->stream_lock);
 

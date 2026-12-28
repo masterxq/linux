@@ -356,6 +356,11 @@ static int vfe_enable(struct vfe_line *line)
 
 	mutex_lock(&vfe->stream_lock);
 
+	if (vfe->failed) {
+		mutex_unlock(&vfe->stream_lock);
+		return -EIO;
+	}
+
 	if (!vfe->stream_count)
 		vfe_enable_irq_common(vfe);
 

@@ -42,7 +42,6 @@
 #define ISP_STATS_ACTIVE		2
 
 /* Time for the statistics of the last frames to complete */
-#define ISP_DRAIN_TIMEOUT_MS		500
 
 #define ISP_PARAMS_SIZE			v4l2_isp_buffer_size(VFE170_PARAMS_MAX_SIZE)
 #define ISP_STATS_SIZE			v4l2_isp_buffer_size(VFE170_STATS_MAX_SIZE)
@@ -2152,6 +2151,7 @@ void vfe170_isp_disable(struct vfe_device *vfe)
 void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 {
 	struct vfe170_isp *isp = vfe->isp;
+	unsigned int timeout = wait ? vfe_drain_timeout(isp->line) : 0;
 	unsigned long flags;
 	bool busy;
 
@@ -2165,9 +2165,11 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 
 	if (wait && busy &&
 	    !wait_for_completion_timeout(&isp->drained,
-					 msecs_to_jiffies(ISP_DRAIN_TIMEOUT_MS)))
+					 msecs_to_jiffies(timeout))) {
 		dev_warn(vfe->camss->dev, "VFE%u: statistics did not complete\n",
 			 vfe->id);
+		vfe_abort(vfe);
+	}
 }
 
 /*
@@ -2380,29 +2382,43 @@ static bool isp_stats_idle(struct vfe170_isp *isp)
 	return idle;
 }
 
-static void isp_stats_stop_streaming(struct vb2_queue *q)
+static void isp_stats_flush(struct isp_node *node)
 {
-	struct isp_node *node = vb2_get_drv_priv(q);
-	struct vfe170_isp *isp = node->isp;
+	spinlock_t *lock = &node->isp->vfe->output_lock;
 	struct isp_stats_buffer *buf, *tmp;
 	unsigned long flags;
 	LIST_HEAD(pending);
-	bool idle;
 
-	spin_lock_irqsave(&isp->vfe->output_lock, flags);
+	spin_lock_irqsave(lock, flags);
 	list_splice_init(&node->pending, &pending);
-	spin_unlock_irqrestore(&isp->vfe->output_lock, flags);
+	spin_unlock_irqrestore(lock, flags);
 
 	list_for_each_entry_safe(buf, tmp, &pending, queue) {
 		list_del(&buf->queue);
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 	}
+}
+
+static void isp_stats_stop_streaming(struct vb2_queue *q)
+{
+	struct isp_node *node = vb2_get_drv_priv(q);
+	struct vfe170_isp *isp = node->isp;
+	bool idle;
+
+	isp_stats_flush(node);
 
 	/* The image can go on, its next frames fill the buffers in use */
-	if (read_poll_timeout(isp_stats_idle, idle, idle, 5000,
-			      ISP_DRAIN_TIMEOUT_MS * USEC_PER_MSEC, false, isp))
+	if (!isp_stats_idle(isp) &&
+	    read_poll_timeout(isp_stats_idle, idle, idle, 5000,
+			      vfe_drain_timeout(isp->line) * USEC_PER_MSEC,
+			      false, isp)) {
 		dev_warn(isp->vfe->camss->dev,
 			 "VFE%u: statistics did not complete\n", isp->vfe->id);
+		vfe_abort(isp->vfe);
+	}
+
+	/* The image may have stopped in between and left some behind */
+	isp_stats_flush(node);
 }
 
 static const struct vb2_ops isp_stats_queue_ops = {

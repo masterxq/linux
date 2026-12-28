@@ -43,6 +43,7 @@
 #define VFE_HALT_TIMEOUT_MS 100
 /* Time for the queued frames of a line to complete */
 #define VFE_DRAIN_TIMEOUT_MS 500
+#define VFE_DRAIN_TIMEOUT_MAX_MS 5000
 /* Frame drop value. VAL + UPDATES - 1 should not exceed 31 */
 #define VFE_FRAME_DROP_VAL 30
 
@@ -174,6 +175,7 @@ struct vfe_device {
 	int power_count;
 	struct mutex stream_lock;
 	int stream_count;
+	bool failed; /* reset with active streams, protected by both locks */
 	spinlock_t output_lock;
 	enum vfe_line_id wm_output_map[MSM_VFE_IMAGE_MASTERS_NUM];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
@@ -230,6 +232,23 @@ int vfe_reserve_wm(struct vfe_device *vfe, enum vfe_line_id line_id);
  * Return 0 on success or a negative error code otherwise
  */
 int vfe_reset(struct vfe_device *vfe);
+
+/*
+ * vfe_drain_timeout - Time to wait for the hardware to fill its buffers
+ * @line: VFE line
+ *
+ * Return the time in milliseconds
+ */
+unsigned int vfe_drain_timeout(struct vfe_line *line);
+
+/*
+ * vfe_abort - Reset a VFE that does not give its buffers back
+ * @vfe: VFE device
+ *
+ * No memory is written afterwards. All streams of the VFE end with an error and
+ * have to be stopped before the next start.
+ */
+void vfe_abort(struct vfe_device *vfe);
 
 /*
  * vfe_disable - Disable streaming on VFE line
