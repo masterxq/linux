@@ -138,27 +138,31 @@ static void isp_write(struct vfe170_isp *isp, u32 reg, u32 val)
 	writel_relaxed(val, isp->vfe->base + reg);
 }
 
+/*
+ * The LUTs are written through one window. Accesses to the same device stay in
+ * order without barriers, the one of the register update is enough.
+ */
 static void isp_dmi_start(struct vfe170_isp *isp, u8 lut)
 {
-	writel(VFE_DMI_CFG_AUTO_INC | lut, isp->vfe->base + VFE_DMI_CFG);
-	writel(0, isp->vfe->base + VFE_DMI_ADDR);
+	isp_write(isp, VFE_DMI_CFG, VFE_DMI_CFG_AUTO_INC | lut);
+	isp_write(isp, VFE_DMI_ADDR, 0);
 }
 
 static void isp_dmi_write(struct vfe170_isp *isp, u32 val)
 {
-	writel(val, isp->vfe->base + VFE_DMI_DATA_LO);
+	isp_write(isp, VFE_DMI_DATA_LO, val);
 }
 
 /* The low word completes an entry */
 static void isp_dmi_write64(struct vfe170_isp *isp, u64 val)
 {
-	writel(upper_32_bits(val), isp->vfe->base + VFE_DMI_DATA_HI);
-	writel(lower_32_bits(val), isp->vfe->base + VFE_DMI_DATA_LO);
+	isp_write(isp, VFE_DMI_DATA_HI, upper_32_bits(val));
+	isp_write(isp, VFE_DMI_DATA_LO, lower_32_bits(val));
 }
 
 static void isp_dmi_end(struct vfe170_isp *isp)
 {
-	writel(0, isp->vfe->base + VFE_DMI_CFG);
+	isp_write(isp, VFE_DMI_CFG, 0);
 }
 
 /* Switch to the unused bank of a LUT, to be written next */
