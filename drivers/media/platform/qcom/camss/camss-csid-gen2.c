@@ -374,13 +374,29 @@ static void __csid_configure_testgen(struct csid_device *csid, u8 enable, u8 por
 	writel_relaxed(val, csid->base + CSID_TPG_CTRL);
 }
 
+static u8 csid_rdi_data_type(struct csid_device *csid, u8 port)
+{
+	u32 code = csid->fmt[MSM_CSID_PAD_FIRST_SRC + port].code;
+
+	if (code == MEDIA_BUS_FMT_META_10)
+		return csid->meta[port].dt;
+
+	return csid_get_fmt_entry(csid->res->formats->formats,
+				  csid->res->formats->nformats, code)->data_type;
+}
+
+static u8 csid_rdi_virtual_channel(struct csid_device *csid, u8 port)
+{
+	if (csid->fmt[MSM_CSID_PAD_FIRST_SRC + port].code == MEDIA_BUS_FMT_META_10)
+		return csid->meta[port].vc;
+
+	return 0;
+}
+
 static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
 {
 	/* Source pads matching RDI channels on hardware. Pad 1 -> RDI0, Pad 2 -> RDI1, etc. */
-	struct v4l2_mbus_framefmt *input_format = &csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
-	const struct csid_format_info *format = csid_get_fmt_entry(csid->res->formats->formats,
-								   csid->res->formats->nformats,
-								   input_format->code);
+	u8 data_type = csid_rdi_data_type(csid, port);
 	u32 val;
 
 	/*
@@ -402,7 +418,7 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
 	/* note: for non-RDI path, this should be format->decode_format */
 	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
-	val |= format->data_type << RDI_CFG0_DATA_TYPE;
+	val |= data_type << RDI_CFG0_DATA_TYPE;
 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
 	val |= dt_id << RDI_CFG0_DT_ID;
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
@@ -457,14 +473,18 @@ static void csid_configure_port(struct csid_device *csid, u8 port,
 	if (enable) {
 		/*
 		 * A port that was halted while another one kept running is
-		 * still enabled and only has to be resumed.
+		 * still enabled and only has to be resumed, unless it changes
+		 * between image and metadata.
 		 */
 		val = readl_relaxed(csid->base + cfg0);
-		if (only || !(val & port_en)) {
+		if (only || !(val & port_en) ||
+		    (!ipp && ((val >> RDI_CFG0_DATA_TYPE) & 0x3f) !=
+			     csid_rdi_data_type(csid, port))) {
 			if (ipp)
 				__csid_configure_ipp_stream(csid, 1, 0);
 			else
-				__csid_configure_rdi_stream(csid, 1, port, 0);
+				__csid_configure_rdi_stream(csid, 1, port,
+							    csid_rdi_virtual_channel(csid, port));
 		}
 
 		if (only)

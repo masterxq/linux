@@ -787,6 +787,71 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 	return 0;
 }
 
+static bool csid_has_meta(struct csid_device *csid, unsigned int pad)
+{
+	return csid->res->hw_ops == &csid_ops_gen2 &&
+	       pad >= MSM_CSID_PAD_FIRST_SRC &&
+	       (csid_is_lite(csid) ||
+		pad != MSM_CSID_PAD_FIRST_SRC + VFE_LINE_PIX);
+}
+
+/*
+ * csid_find_meta_stream - Look up the metadata of the sensor
+ * @csid: CSID device
+ * @port: Output port that receives the metadata
+ *
+ * The write masters behind the RDIs store whatever arrives. Refuse metadata
+ * the sensor does not announce and more of it than the format of the pad, and
+ * with it the buffer, has room for.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+static int csid_find_meta_stream(struct csid_device *csid, u8 port)
+{
+	const struct v4l2_mbus_framefmt *fmt =
+		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
+	struct v4l2_mbus_frame_desc fd;
+	struct media_pad *sensor_pad;
+	struct v4l2_subdev *sensor;
+	unsigned int i;
+	int ret;
+
+	sensor_pad = camss_find_sensor_pad(&csid->subdev.entity);
+	if (!sensor_pad)
+		return -ENOLINK;
+
+	sensor = media_entity_to_v4l2_subdev(sensor_pad->entity);
+	ret = v4l2_subdev_call(sensor, pad, get_frame_desc, sensor_pad->index,
+			       &fd);
+	if (ret == -ENOIOCTLCMD || (!ret && fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2))
+		ret = -EPIPE;
+	if (ret)
+		return ret;
+
+	for (i = 0; i < fd.num_entries; i++) {
+		const struct v4l2_mbus_frame_desc_entry *entry = &fd.entry[i];
+
+		if (entry->pixelcode != fmt->code)
+			continue;
+
+		if (!(entry->flags & V4L2_MBUS_FRAME_DESC_FL_LEN_MAX) ||
+		    entry->length > fmt->width * 10 / 8 * fmt->height) {
+			dev_dbg(csid->camss->dev,
+				"%u bytes of metadata do not fit %ux%u\n",
+				entry->length, fmt->width, fmt->height);
+			return -EPIPE;
+		}
+
+		csid->meta[port] = entry->bus.csi2;
+
+		return 0;
+	}
+
+	dev_dbg(csid->camss->dev, "%s does not send metadata\n", sensor->name);
+
+	return -EPIPE;
+}
+
 /*
  * msm_csid_set_stream_port - Start or stop one output port of the CSID
  * @sd: CSID V4L2 subdevice
@@ -819,6 +884,13 @@ int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable)
 		if (!csid->testgen.enabled &&
 		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
 			return -ENOLINK;
+
+		if (csid->fmt[MSM_CSID_PAD_FIRST_SRC + port].code ==
+		    MEDIA_BUS_FMT_META_10) {
+			ret = csid_find_meta_stream(csid, port);
+			if (ret < 0)
+				return ret;
+		}
 
 		csid->active_ports |= BIT(port);
 		csid->phy.need_vc_update = false;
@@ -945,9 +1017,19 @@ static void csid_try_format(struct csid_device *csid,
 			/* Test generator is disabled, */
 			/* keep pad formats in sync */
 			u32 code = fmt->code;
+			u32 height = fmt->height;
 
 			*fmt = *__csid_get_format(csid, sd_state,
 						  MSM_CSID_PAD_SINK, which);
+
+			/* The lines of metadata are as long as those of the image */
+			if (code == MEDIA_BUS_FMT_META_10 &&
+			    csid_has_meta(csid, pad)) {
+				fmt->code = code;
+				fmt->height = clamp_t(u32, height, 1, 8191);
+				break;
+			}
+
 			fmt->code = csid->res->hw_ops->src_pad_code(csid, fmt->code, 0, code);
 			if (csid_has_ipp_crop(csid, pad)) {
 				struct v4l2_rect *crop = __csid_get_crop(csid, sd_state, which);
@@ -1009,6 +1091,11 @@ static int csid_enum_mbus_code(struct v4l2_subdev *sd,
 
 			code->code = csid->res->hw_ops->src_pad_code(csid, sink_fmt->code,
 								     code->index, 0);
+			if (!code->code && code->index &&
+			    csid_has_meta(csid, code->pad) &&
+			    csid->res->hw_ops->src_pad_code(csid, sink_fmt->code,
+							    code->index - 1, 0))
+				code->code = MEDIA_BUS_FMT_META_10;
 			if (!code->code)
 				return -EINVAL;
 		} else {

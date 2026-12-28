@@ -179,6 +179,8 @@ struct csid_device {
 	struct csid_testgen_config testgen;
 	bool tpg_linked;
 	u32 active_ports;
+	/* Where the sensor puts the metadata for each output port */
+	struct v4l2_mbus_frame_desc_entry_csi2 meta[MSM_CSID_MAX_SRC_STREAMS];
 	struct csid_phy_config phy;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
 	struct v4l2_rect ipp_crop;
