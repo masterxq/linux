@@ -20,9 +20,11 @@
 #include <linux/spinlock.h>
 #include <media/media-entity.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-subdev.h>
 
 #include "camss-vfe.h"
+#include "camss-vfe-17x-isp.h"
 #include "camss.h"
 
 #define MSM_VFE_NAME "msm_vfe"
@@ -1493,6 +1495,13 @@ static void vfe_try_format(struct vfe_line *line,
 	u32 code;
 
 	switch (pad) {
+	case MSM_VFE_PAD_PARAMS:
+	case MSM_VFE_PAD_STATS:
+		*fmt = (struct v4l2_mbus_framefmt) {
+			.code = MEDIA_BUS_FMT_METADATA_FIXED,
+		};
+		return;
+
 	case MSM_VFE_PAD_SINK:
 		/* Set format on sink pad */
 
@@ -1667,6 +1676,11 @@ static int vfe_enum_mbus_code(struct v4l2_subdev *sd,
 
 			code->code = line->formats[code->index].code;
 		}
+	} else if (code->pad != MSM_VFE_PAD_SRC) {
+		if (code->index)
+			return -EINVAL;
+
+		code->code = MEDIA_BUS_FMT_METADATA_FIXED;
 	} else {
 		struct v4l2_mbus_framefmt *sink_fmt;
 
@@ -1697,7 +1711,7 @@ static int vfe_enum_frame_size(struct v4l2_subdev *sd,
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt format;
 
-	if (fse->index != 0)
+	if (fse->index != 0 || fse->pad >= MSM_VFE_PADS_NUM)
 		return -EINVAL;
 
 	format.code = fse->code;
@@ -1954,8 +1968,16 @@ static int vfe_init_formats(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 			.height = 1080
 		}
 	};
+	struct v4l2_subdev_state *state = fh ? fh->state : NULL;
+	int ret;
 
-	return vfe_set_format(sd, fh ? fh->state : NULL, &format);
+	ret = vfe_set_format(sd, state, &format);
+
+	for (format.pad = MSM_VFE_PADS_NUM; !ret && format.pad < sd->entity.num_pads;
+	     format.pad++)
+		ret = vfe_set_format(sd, state, &format);
+
+	return ret;
 }
 
 /*
@@ -2149,8 +2171,19 @@ static int vfe_link_setup(struct media_entity *entity,
 	return 0;
 }
 
+static int vfe_subscribe_event(struct v4l2_subdev *sd, struct v4l2_fh *fh,
+			       struct v4l2_event_subscription *sub)
+{
+	if (sub->type != V4L2_EVENT_FRAME_SYNC)
+		return -EINVAL;
+
+	return v4l2_event_subscribe(fh, sub, 4, NULL);
+}
+
 static const struct v4l2_subdev_core_ops vfe_core_ops = {
 	.s_power = vfe_set_power,
+	.subscribe_event = vfe_subscribe_event,
+	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
 };
 
 static const struct v4l2_subdev_video_ops vfe_video_ops = {
@@ -2260,6 +2293,8 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		v4l2_subdev_init(sd, &vfe_v4l2_ops);
 		sd->internal_ops = &vfe_v4l2_internal_ops;
 		sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+		if (vfe_line_has_isp(&vfe->line[i]))
+			sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
 		if (i == VFE_LINE_PIX && vfe->res->is_lite == false)
 			snprintf(sd->name, ARRAY_SIZE(sd->name), "%s%d_%s",
 				 MSM_VFE_NAME, vfe->id, "pix");
@@ -2269,22 +2304,26 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 
 		v4l2_set_subdevdata(sd, &vfe->line[i]);
 
-		ret = vfe_init_formats(sd, NULL);
-		if (ret < 0) {
-			dev_err(dev, "Failed to init format: %d\n", ret);
-			goto error_init;
-		}
-
 		pads[MSM_VFE_PAD_SINK].flags = MEDIA_PAD_FL_SINK;
 		pads[MSM_VFE_PAD_SRC].flags = MEDIA_PAD_FL_SOURCE;
+		pads[MSM_VFE_PAD_PARAMS].flags = MEDIA_PAD_FL_SINK;
+		pads[MSM_VFE_PAD_STATS].flags = MEDIA_PAD_FL_SOURCE;
 
 		sd->entity.function = MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER;
 		sd->entity.ops = &vfe_media_ops;
-		ret = media_entity_pads_init(&sd->entity, MSM_VFE_PADS_NUM,
+		ret = media_entity_pads_init(&sd->entity,
+					     vfe_line_has_isp(&vfe->line[i]) ?
+					     MSM_VFE_ISP_PADS_NUM : MSM_VFE_PADS_NUM,
 					     pads);
 		if (ret < 0) {
 			dev_err(dev, "Failed to init media entity: %d\n", ret);
 			goto error_init;
+		}
+
+		ret = vfe_init_formats(sd, NULL);
+		if (ret < 0) {
+			dev_err(dev, "Failed to init format: %d\n", ret);
+			goto error_reg_subdev;
 		}
 
 		ret = v4l2_device_register_subdev(v4l2_dev, sd);
@@ -2326,6 +2365,12 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		}
 	}
 
+	if (vfe_has_isp(vfe)) {
+		ret = vfe170_isp_register(vfe, v4l2_dev);
+		if (ret < 0)
+			goto error_init;
+	}
+
 	return 0;
 
 error_link:
@@ -2360,6 +2405,8 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
 
 	mutex_destroy(&vfe->power_lock);
 	mutex_destroy(&vfe->stream_lock);
+
+	vfe170_isp_unregister(vfe);
 
 	for (i = 0; i < vfe->res->line_num; i++) {
 		struct v4l2_subdev *sd = &vfe->line[i].subdev;

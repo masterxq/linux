@@ -100,6 +100,27 @@ The current version of the driver supports:
 
   - Cropping support. Configuration of the VFE Encoder Crop module.
 
+  - (SDM845 only) Processing of Bayer data by the image signal processor of the
+    VFE.
+
+    Supported input formats:
+
+    - MIPI RAW10 (10bit packed Bayer RAW).
+
+    Supported output formats:
+
+    - NV12/NV21 (two plane YUV 4:2:0 - V4L2_PIX_FMT_NV12 / V4L2_PIX_FMT_NV21).
+
+    The settings of the processing blocks come from user space through the
+    metadata output node 'msm_vfe0_pix_params', the statistics for exposure,
+    white balance and focus are delivered by the metadata capture node
+    'msm_vfe0_pix_stats'. Both are described in
+    :ref:`v4l2-meta-fmt-qcom-vfe170-params`. Without parameters the image is
+    demosaiced and converted, but not corrected in any way.
+
+    An RDI interface of the same VFE can deliver the raw data of the same sensor
+    at the same time.
+
 - Concurrent and independent usage of two (8x96: three) data inputs -
   could be camera sensors and/or TG.
 
@@ -155,8 +176,10 @@ OV5645 camera sensors):
 Implementation
 --------------
 
-Runtime configuration of the hardware (updating settings while streaming) is
-not required to implement the currently supported functionality. The complete
+Apart from the parameters of the image signal processor of SDM845, which take
+effect from frame to frame, runtime configuration of the hardware (updating
+settings while streaming) is not required to implement the currently supported
+functionality. The complete
 configuration on each hardware module is applied on STREAMON ioctl based on
 the current active media links, formats and controls set.
 

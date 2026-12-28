@@ -22,12 +22,20 @@
 #define MSM_VFE_PAD_SINK 0
 #define MSM_VFE_PAD_SRC 1
 #define MSM_VFE_PADS_NUM 2
+/* Additional pads of a PIX line with an ISP */
+#define MSM_VFE_PAD_PARAMS 2
+#define MSM_VFE_PAD_STATS 3
+#define MSM_VFE_ISP_PADS_NUM 4
 
 #define MSM_VFE_IMAGE_MASTERS_NUM 7
 
 /* Write masters of the full size YUV output of the VFE 170 PIX path */
 #define VFE_WM_FULL_Y 3
 #define VFE_WM_FULL_C 4
+#define VFE_WM_STATS_HDR_BE 11
+#define VFE_WM_STATS_BF 14
+#define VFE_WM_STATS_AWB_BG 15
+#define VFE_WM_STATS_BHIST 16
 
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
 
@@ -93,8 +101,8 @@ struct vfe_output {
 struct vfe_line {
 	enum vfe_line_id id;
 	struct v4l2_subdev subdev;
-	struct media_pad pads[MSM_VFE_PADS_NUM];
-	struct v4l2_mbus_framefmt fmt[MSM_VFE_PADS_NUM];
+	struct media_pad pads[MSM_VFE_ISP_PADS_NUM];
+	struct v4l2_mbus_framefmt fmt[MSM_VFE_ISP_PADS_NUM];
 	struct v4l2_rect compose;
 	struct v4l2_rect crop;
 	struct camss_video video_out;
@@ -104,6 +112,7 @@ struct vfe_line {
 };
 
 struct vfe_device;
+struct vfe170_isp;
 
 struct vfe_hw_ops {
 	void (*enable_irq)(struct vfe_device *vfe);
@@ -170,6 +179,7 @@ struct vfe_device {
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
 	u8 was_streaming;
+	struct vfe170_isp *isp;
 	const struct vfe_subdev_resources *res;
 	const struct vfe_hw_ops_gen1 *ops_gen1;
 	struct vfe_isr_ops isr_ops;

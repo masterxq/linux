@@ -900,6 +900,10 @@ struct v4l2_pix_format {
 #define V4L2_META_FMT_RPPX1_PARAMS	v4l2_fourcc('D', 'R', '1', 'P') /* Dreamchip RPP-X1 Parameters */
 #define V4L2_META_FMT_RPPX1_STATS	v4l2_fourcc('D', 'R', '1', 'S') /* Dreamchip RPP-X1 Statistics */
 
+/* Vendor specific - used for the ISP of the Qualcomm Titan 170 VFE */
+#define V4L2_META_FMT_QCOM_VFE170_PARAMS	v4l2_fourcc('Q', 'V', '7', 'P') /* Qualcomm VFE 170 Parameters */
+#define V4L2_META_FMT_QCOM_VFE170_STATS	v4l2_fourcc('Q', 'V', '7', 'S') /* Qualcomm VFE 170 Statistics */
+
 #ifdef __KERNEL__
 /*
  * Line-based metadata formats. Remember to update v4l_fill_fmtdesc() when

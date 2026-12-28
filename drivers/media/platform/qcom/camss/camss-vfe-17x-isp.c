@@ -1,0 +1,2326 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * camss-vfe-17x-isp.c
+ *
+ * Qualcomm MSM Camera Subsystem - image processing pipeline of VFE v170
+ *
+ * The PIX line turns Bayer frames into YUV. The values for the processing
+ * blocks come from userspace in parameter buffers, one per frame at most, and
+ * the statistics needed to calculate them go back in statistics buffers.
+ *
+ * All registers of the pipeline are shadowed: what is written while a frame is
+ * processed gets active with the start of the next one after a register update
+ * was requested. The LUTs exist twice and the unused one is written.
+ */
+
+#include <linux/bitfield.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/media/qcom/vfe170-config.h>
+#include <linux/slab.h>
+#include <media/media-entity.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-dev.h>
+#include <media/v4l2-event.h>
+#include <media/v4l2-fh.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-isp.h>
+#include <media/videobuf2-dma-sg.h>
+#include <media/videobuf2-v4l2.h>
+#include <media/videobuf2-vmalloc.h>
+
+#include "camss.h"
+#include "camss-vfe.h"
+#include "camss-vfe-17x.h"
+#include "camss-vfe-17x-isp.h"
+
+/* Statistics buffers handed to the hardware in advance */
+#define ISP_STATS_ACTIVE		2
+
+/* Time for the statistics of the last frames to complete */
+#define ISP_DRAIN_TIMEOUT_MS		500
+
+#define ISP_PARAMS_SIZE			v4l2_isp_buffer_size(VFE170_PARAMS_MAX_SIZE)
+#define ISP_STATS_SIZE			v4l2_isp_buffer_size(VFE170_STATS_MAX_SIZE)
+
+/* Line of the frame at which the parameters for the next one are written */
+#define ISP_EPOCH_LINE			20
+
+#define LIN_LUT_LEN			(VFE170_LIN_SEGMENTS * VFE170_NUM_CH)
+#define LSC_LUT_LEN			(VFE170_LSC_ROWS * VFE170_LSC_COLUMNS)
+#define LSC_CELLS_X			(VFE170_LSC_COLUMNS - 1)
+#define LSC_CELLS_Y			(VFE170_LSC_ROWS - 1)
+#define GAMMA_LUT_LEN			(VFE170_GAMMA_POINTS - 1)
+
+/* Border the focus filters leave out */
+#define ISP_FOCUS_BORDER_X		64
+#define ISP_FOCUS_BORDER_Y		32
+
+/* The hardware lists colours as G, B, R */
+static const u8 isp_color_order[3] = { 1, 2, 0 };
+
+enum isp_lut {
+	ISP_LUT_LINEARIZATION,
+	ISP_LUT_NOISE_CURVE,
+	ISP_LUT_LENS_SHADING,
+	ISP_LUT_GAMMA,
+	ISP_LUT_FOCUS_ROI,
+	ISP_NUM_LUTS
+};
+
+/* Setup of the statistics as reported along with them */
+struct isp_stats_setup {
+	struct vfe170_grid grid[2];
+	struct vfe170_hist_config hist;
+	u32 num_focus;
+};
+
+struct isp_lsc_geometry {
+	u32 cell_w;
+	u32 cell_h;
+	u32 subdiv;
+	u32 delta_x;
+	u32 delta_y;
+};
+
+struct isp_params_buffer {
+	struct vb2_v4l2_buffer vb;
+	struct list_head queue;
+	struct v4l2_isp_params_buffer *config;
+};
+
+struct isp_stats_buffer {
+	struct vb2_v4l2_buffer vb;
+	struct list_head queue;
+	dma_addr_t addr;
+	void *vaddr;
+	/* Write masters that have completed */
+	u32 done;
+	struct isp_stats_setup setup;
+};
+
+struct isp_node {
+	struct vfe170_isp *isp;
+	struct video_device vdev;
+	struct vb2_queue queue;
+	struct media_pad pad;
+	/* Serializes the ioctls and the queue */
+	struct mutex lock;
+	struct list_head pending;
+	u32 format;
+	u32 size;
+};
+
+struct vfe170_isp {
+	struct vfe_device *vfe;
+	struct vfe_line *line;
+	struct isp_node params;
+	struct isp_node stats;
+
+	/* All below is protected by the output lock of the VFE */
+	bool streaming;
+	u32 sequence;
+	u32 lens_en;
+	u8 bank[ISP_NUM_LUTS];
+	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
+	struct completion drained;
+	struct isp_stats_setup setup;
+	struct isp_stats_setup next_setup;
+};
+
+/* -----------------------------------------------------------------------------
+ * Hardware access
+ */
+
+static void isp_write(struct vfe170_isp *isp, u32 reg, u32 val)
+{
+	writel_relaxed(val, isp->vfe->base + reg);
+}
+
+static void isp_dmi_start(struct vfe170_isp *isp, u8 lut)
+{
+	writel(VFE_DMI_CFG_AUTO_INC | lut, isp->vfe->base + VFE_DMI_CFG);
+	writel(0, isp->vfe->base + VFE_DMI_ADDR);
+}
+
+static void isp_dmi_write(struct vfe170_isp *isp, u32 val)
+{
+	writel(val, isp->vfe->base + VFE_DMI_DATA_LO);
+}
+
+/* The low word completes an entry */
+static void isp_dmi_write64(struct vfe170_isp *isp, u64 val)
+{
+	writel(upper_32_bits(val), isp->vfe->base + VFE_DMI_DATA_HI);
+	writel(lower_32_bits(val), isp->vfe->base + VFE_DMI_DATA_LO);
+}
+
+static void isp_dmi_end(struct vfe170_isp *isp)
+{
+	writel(0, isp->vfe->base + VFE_DMI_CFG);
+}
+
+/* Switch to the unused bank of a LUT, to be written next */
+static u8 isp_next_bank(struct vfe170_isp *isp, enum isp_lut lut)
+{
+	isp->bank[lut] ^= 1;
+
+	return isp->bank[lut];
+}
+
+static const struct v4l2_mbus_framefmt *isp_input(struct vfe170_isp *isp)
+{
+	return &isp->line->fmt[MSM_VFE_PAD_SINK];
+}
+
+/* -----------------------------------------------------------------------------
+ * Processing blocks
+ */
+
+static void isp_linearization(struct vfe170_isp *isp, const void *block)
+{
+	static const u16 regs[VFE170_NUM_CH] = {
+		VFE_BLACK_INTERP_R(0), VFE_BLACK_INTERP_GR(0),
+		VFE_BLACK_INTERP_GB(0), VFE_BLACK_INTERP_B(0),
+	};
+	const struct vfe170_params_linearization *cfg = block;
+	u8 bank = isp_next_bank(isp, ISP_LUT_LINEARIZATION);
+	unsigned int ch, i;
+
+	/* The bank applies to the LUT only, the knee points have no second set */
+	for (ch = 0; ch < VFE170_NUM_CH; ch++)
+		for (i = 0; i < VFE170_LIN_KNEES; i += 2)
+			isp_write(isp, regs[ch] + i * 2,
+				  cfg->knee[ch][i] << 16 | cfg->knee[ch][i + 1]);
+
+	isp_dmi_start(isp, DMI_BLACK_LUT(bank));
+	for (i = 0; i < VFE170_LIN_SEGMENTS; i++)
+		for (ch = 0; ch < VFE170_NUM_CH; ch++)
+			isp_dmi_write64(isp, (u64)cfg->slope[ch][i] << 14 |
+					cfg->base[ch][i]);
+	isp_dmi_end(isp);
+
+	isp_write(isp, VFE_BLACK_CFG, bank);
+}
+
+static void isp_black_level(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_black_level *cfg = block;
+
+	isp_write(isp, VFE_BLACK_LEVEL_CFG,
+		  FIELD_PREP(BLACK_LEVEL_CFG_OFFSET, cfg->offset) |
+		  FIELD_PREP(BLACK_LEVEL_CFG_GAIN, cfg->gain));
+}
+
+/* Turn one of the blocks on or off that have no neutral setting */
+static void isp_lens_enable(struct vfe170_isp *isp, u32 module, bool enable)
+{
+	if (enable)
+		isp->lens_en |= module;
+	else
+		isp->lens_en &= ~module;
+
+	isp_write(isp, VFE_MODULE_LENS_EN, isp->lens_en);
+}
+
+static void isp_phase_pixels(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_phase_pixels *cfg = block;
+	unsigned int i;
+
+	isp_write(isp, VFE_PDPC_CFG, PDPC_CFG_EN |
+		  FIELD_PREP(PDPC_CFG_BLACK_LEVEL, cfg->black_level));
+	isp_write(isp, VFE_PDPC_EXPOSURE_RATIO, PDPC_EXPOSURE_RATIO_ONE);
+	isp_write(isp, VFE_PDPC_LIMIT,
+		  FIELD_PREP(PDPC_LIMIT_MAX, cfg->max_ratio) |
+		  FIELD_PREP(PDPC_LIMIT_MIN, cfg->min_ratio));
+	isp_write(isp, VFE_PDPC_PHASE_OFFSET,
+		  cfg->phase_offset[0] << 16 | cfg->phase_offset[1]);
+	isp_write(isp, VFE_PDPC_NOISE_OFFSET,
+		  cfg->noise_offset[0] << 16 | cfg->noise_offset[1]);
+	isp_write(isp, VFE_PDPC_RATIO_R_G, cfg->ratio.r_g);
+	isp_write(isp, VFE_PDPC_RATIO_B_G, cfg->ratio.b_g);
+	isp_write(isp, VFE_PDPC_RATIO_G_R, cfg->ratio.g_r);
+	isp_write(isp, VFE_PDPC_RATIO_G_B, cfg->ratio.g_b);
+	isp_write(isp, VFE_PDPC_START, cfg->top << 16 | cfg->left);
+	isp_write(isp, VFE_PDPC_END, cfg->bottom << 16 | cfg->right);
+
+	/* There is only one bank. The map belongs to the mode of the sensor. */
+	isp_dmi_start(isp, DMI_PDPC_MAP);
+	for (i = 0; i < VFE170_PHASE_MAP_SIZE; i++)
+		isp_dmi_write(isp, cfg->map[i]);
+	isp_dmi_end(isp);
+
+	isp_lens_enable(isp, LENS_EN_PDPC, true);
+}
+
+static void isp_defect_pixels(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_defect_pixels *cfg = block;
+
+	isp_write(isp, VFE_BPC_CFG, FIELD_PREP(BPC_CFG_FLAGS, cfg->flags) |
+		  FIELD_PREP(BPC_CFG_BLACK_LEVEL, cfg->black_level));
+	isp_write(isp, VFE_BPC_RATIO_R_G, cfg->ratio.r_g);
+	isp_write(isp, VFE_BPC_RATIO_B_G, cfg->ratio.b_g);
+	isp_write(isp, VFE_BPC_RATIO_G_R, cfg->ratio.g_r);
+	isp_write(isp, VFE_BPC_RATIO_G_B, cfg->ratio.g_b);
+	isp_write(isp, VFE_BPC_OFFSET,
+		  FIELD_PREP(BPC_OFFSET_CROSS, cfg->cross_offset) |
+		  FIELD_PREP(BPC_OFFSET_SAME, cfg->same_offset));
+	isp_write(isp, VFE_BPC_LIMIT, FIELD_PREP(BPC_LIMIT_MAX, cfg->max_ratio) |
+		  FIELD_PREP(BPC_LIMIT_MIN, cfg->min_ratio) |
+		  FIELD_PREP(BPC_LIMIT_THRESHOLD, cfg->threshold));
+	isp_write(isp, VFE_BPC_RESERVED, 0);
+
+	isp_lens_enable(isp, LENS_EN_BPC, true);
+}
+
+/* Slope between the two strengths, with as many fractional bits as fit */
+static u32 isp_noise_strength(const struct vfe170_params_noise_reduction *cfg,
+			      unsigned int plane)
+{
+	int range = cfg->activity_end - cfg->activity_start;
+	int diff = cfg->strength_high[plane] - cfg->strength_low[plane];
+	unsigned int shift = 10;
+
+	while (shift && abs(diff) << shift > range << 8)
+		shift--;
+
+	return FIELD_PREP(ABF_STRENGTH_LOW, cfg->strength_low[plane]) |
+	       FIELD_PREP(ABF_STRENGTH_SLOPE,
+			  clamp(diff * (1 << shift) / range, -256, 256) &
+			  GENMASK(9, 0)) |
+	       FIELD_PREP(ABF_STRENGTH_SHIFT, shift);
+}
+
+static void isp_noise_reduction(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_noise_reduction *cfg = block;
+	u8 bank = isp_next_bank(isp, ISP_LUT_NOISE_CURVE);
+	u32 val = ABF_CFG_EN;
+	unsigned int i, p;
+
+	isp_dmi_start(isp, DMI_ABF_CURVE(bank));
+	for (i = 0; i < VFE170_NOISE_CURVE_POINTS - 1; i++)
+		isp_dmi_write(isp, abs(cfg->curve[i + 1] - cfg->curve[i]) << 9 |
+			      cfg->curve[i]);
+	isp_dmi_end(isp);
+
+	for (i = 0; i < ARRAY_SIZE(cfg->preserve); i++)
+		isp_write(isp, VFE_ABF_PRESERVE(i), cfg->preserve[i]);
+
+	/* The same strength in the whole image */
+	isp_write(isp, VFE_ABF_RADIAL_CENTER, 0);
+	isp_write(isp, VFE_ABF_RADIAL_R2_INIT, 0);
+	isp_write(isp, VFE_ABF_RADIAL_R2_SHIFT, 0);
+	for (p = 0; p < 2; p++) {
+		isp_write(isp, VFE_ABF_RADIAL_ANCHOR(p), 0);
+		for (i = 0; i < 4; i++)
+			isp_write(isp, VFE_ABF_RADIAL_SEGMENT(p, i),
+				  ABF_RADIAL_BASE);
+	}
+
+	/* Without the directional smoothing the edge detection is not used */
+	isp_write(isp, VFE_ABF_EDGE_0, 0);
+	isp_write(isp, VFE_ABF_EDGE_1,
+		  FIELD_PREP(ABF_EDGE_1_BLACK_LEVEL, cfg->black_level));
+	isp_write(isp, VFE_ABF_ACTIVITY,
+		  FIELD_PREP(ABF_ACTIVITY_START, cfg->activity_start) |
+		  FIELD_PREP(ABF_ACTIVITY_RANGE,
+			     cfg->activity_end - cfg->activity_start));
+
+	for (p = 0; p < 2; p++) {
+		isp_write(isp, VFE_ABF_STRENGTH(p), isp_noise_strength(cfg, p));
+		val |= field_prep(ABF_CFG_DISTANCE_NEAR(p), cfg->distance[p][0]) |
+		       field_prep(ABF_CFG_DISTANCE_MID(p), cfg->distance[p][1]) |
+		       field_prep(ABF_CFG_DISTANCE_FAR(p), cfg->distance[p][2]);
+	}
+	if (cfg->cross_plane)
+		val |= ABF_CFG_CROSS_PLANE;
+	if (bank)
+		val |= ABF_CFG_BANK;
+	isp_write(isp, VFE_ABF_CFG, val);
+
+	isp_lens_enable(isp, LENS_EN_ABF, true);
+}
+
+static void isp_channel_gain(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_channel_gain *cfg = block;
+	const u16 *gain = cfg->gain;
+	u32 green, blue_red;
+
+	/* Green is given for the even and the odd lines */
+	switch (isp_input(isp)->code) {
+	case MEDIA_BUS_FMT_SGBRG8_1X8:
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+	case MEDIA_BUS_FMT_SGBRG12_1X12:
+	case MEDIA_BUS_FMT_SBGGR8_1X8:
+	case MEDIA_BUS_FMT_SBGGR10_1X10:
+	case MEDIA_BUS_FMT_SBGGR12_1X12:
+		green = gain[VFE170_CH_GR] << 16 | gain[VFE170_CH_GB];
+		break;
+	default:
+		green = gain[VFE170_CH_GB] << 16 | gain[VFE170_CH_GR];
+		break;
+	}
+	blue_red = gain[VFE170_CH_R] << 16 | gain[VFE170_CH_B];
+
+	isp_write(isp, VFE_DEMUX_GAIN_0, green);
+	isp_write(isp, VFE_DEMUX_GAIN_1, blue_red);
+	isp_write(isp, VFE_DEMUX_RIGHT_GAIN_0, green);
+	isp_write(isp, VFE_DEMUX_RIGHT_GAIN_1, blue_red);
+}
+
+/*
+ * isp_lsc_geometry - Find the mesh for an image size
+ *
+ * The mesh has 16 x 12 cells centred on the image, in pixels of one Bayer
+ * channel. The hardware interpolates bicubically between the nodes of cells
+ * divided by 2^subdiv and linearly in between; the finest division that keeps
+ * the parts large enough gives the best result.
+ */
+static bool isp_lsc_geometry(u32 width, u32 height, struct isp_lsc_geometry *g)
+{
+	u32 w = width / 2;
+	u32 h = height / 2;
+	int subdiv;
+
+	for (subdiv = 3; subdiv >= 0; subdiv--) {
+		u32 sub_w, sub_h, rest;
+
+		sub_w = DIV_ROUND_UP(DIV_ROUND_UP(w, LSC_CELLS_X), 1 << subdiv);
+		sub_h = DIV_ROUND_UP(DIV_ROUND_UP(h, LSC_CELLS_Y), 1 << subdiv);
+		g->subdiv = subdiv;
+		g->cell_w = sub_w << subdiv;
+		g->cell_h = sub_h << subdiv;
+		g->delta_x = LSC_CELLS_X * g->cell_w - w;
+		g->delta_y = LSC_CELLS_Y * g->cell_h - h;
+		rest = (g->delta_x + 1) / 2;
+
+		if (sub_w >= 9 && sub_h >= 9 && g->cell_w >= 18 &&
+		    g->delta_x < g->cell_w && g->delta_y < g->cell_h &&
+		    g->cell_w - rest >= 18 && sub_w - rest % sub_w >= 9)
+			return true;
+	}
+
+	return false;
+}
+
+static void isp_lens_shading(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_lens_shading *cfg = block;
+	u32 off_x, off_y, sub_w, sub_h, delta_x, delta_y, val;
+	struct isp_lsc_geometry g;
+	unsigned int i;
+	u8 bank;
+
+	isp_lsc_geometry(isp_input(isp)->width, isp_input(isp)->height, &g);
+
+	bank = isp_next_bank(isp, ISP_LUT_LENS_SHADING);
+	sub_w = g.cell_w >> g.subdiv;
+	sub_h = g.cell_h >> g.subdiv;
+	off_x = (g.delta_x + 1) / 2;
+	off_y = (g.delta_y + 1) / 2;
+	delta_x = clamp_t(u32, BIT(20) / sub_w, 0x200, 0x1c71c);
+	delta_y = clamp_t(u32, BIT(20) / sub_h, 0x400, 0x1c71c);
+
+	isp_dmi_start(isp, DMI_ROLLOFF_GR_R(bank));
+	for (i = 0; i < LSC_LUT_LEN; i++)
+		isp_dmi_write(isp, cfg->gain[VFE170_CH_GR][0][i] << 13 |
+			      cfg->gain[VFE170_CH_R][0][i]);
+	isp_dmi_start(isp, DMI_ROLLOFF_GB_B(bank));
+	for (i = 0; i < LSC_LUT_LEN; i++)
+		isp_dmi_write(isp, cfg->gain[VFE170_CH_GB][0][i] << 13 |
+			      cfg->gain[VFE170_CH_B][0][i]);
+	isp_dmi_end(isp);
+
+	val = FIELD_PREP(ROLLOFF_CFG_LAST_COLUMN, LSC_CELLS_X - 1) |
+	      FIELD_PREP(ROLLOFF_CFG_LAST_ROW, LSC_CELLS_Y - 1) |
+	      FIELD_PREP(ROLLOFF_CFG_BANK, bank);
+	isp_write(isp, VFE_ROLLOFF_CFG, val);
+
+	val = FIELD_PREP(ROLLOFF_GRID_0_CELL_W, g.cell_w - 1) |
+	      FIELD_PREP(ROLLOFF_GRID_0_CELL_H, g.cell_h - 1);
+	isp_write(isp, VFE_ROLLOFF_GRID_CFG_0, val);
+	isp_write(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_0, val);
+
+	val = FIELD_PREP(ROLLOFF_GRID_1_SUBDIV, g.subdiv) |
+	      FIELD_PREP(ROLLOFF_GRID_1_DELTA_Y, delta_y) |
+	      FIELD_PREP(ROLLOFF_GRID_1_SUB_H, sub_h - 1);
+	isp_write(isp, VFE_ROLLOFF_GRID_CFG_1, val);
+	isp_write(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_1, val);
+
+	val = FIELD_PREP(ROLLOFF_GRID_2_DELTA_X, delta_x) |
+	      FIELD_PREP(ROLLOFF_GRID_2_SUB_W, sub_w - 1);
+	isp_write(isp, VFE_ROLLOFF_GRID_CFG_2, val);
+	isp_write(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_2, val);
+
+	val = FIELD_PREP(ROLLOFF_STRIPE_0_COLUMN, off_x / g.cell_w) |
+	      FIELD_PREP(ROLLOFF_STRIPE_0_ROW, off_y / g.cell_h) |
+	      FIELD_PREP(ROLLOFF_STRIPE_0_Y_DELTA, delta_y * (off_y % sub_h));
+	isp_write(isp, VFE_ROLLOFF_STRIPE_CFG_0, val);
+	isp_write(isp, VFE_ROLLOFF_RIGHT_STRIPE_CFG_0, val);
+
+	val = FIELD_PREP(ROLLOFF_STRIPE_1_X, off_x % sub_w) |
+	      FIELD_PREP(ROLLOFF_STRIPE_1_Y, off_y % sub_h) |
+	      FIELD_PREP(ROLLOFF_STRIPE_1_SUB_X,
+			 (off_x / sub_w) & (BIT(g.subdiv) - 1)) |
+	      FIELD_PREP(ROLLOFF_STRIPE_1_SUB_Y,
+			 (off_y / sub_h) & (BIT(g.subdiv) - 1));
+	isp_write(isp, VFE_ROLLOFF_STRIPE_CFG_1, val);
+	isp_write(isp, VFE_ROLLOFF_RIGHT_STRIPE_CFG_1, val);
+
+	isp_lens_enable(isp, LENS_EN_ROLLOFF, true);
+}
+
+static void isp_white_balance(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_white_balance *cfg = block;
+
+	isp_write(isp, VFE_WB_GAIN_0, cfg->gain[isp_color_order[1]] << 16 |
+		  cfg->gain[isp_color_order[0]]);
+	isp_write(isp, VFE_WB_GAIN_1, cfg->gain[isp_color_order[2]]);
+}
+
+static void isp_color_correction(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_color_correction *cfg = block;
+	unsigned int row, col;
+
+	for (row = 0; row < 3; row++) {
+		const s16 *coeff = cfg->coeff[isp_color_order[row]];
+
+		for (col = 0; col < 3; col++)
+			isp_write(isp, VFE_COLOR_CORRECT_C(row * 3 + col),
+				  coeff[isp_color_order[col]] & GENMASK(11, 0));
+
+		isp_write(isp, VFE_COLOR_CORRECT_OFFSET(row),
+			  cfg->offset[isp_color_order[row]] & GENMASK(10, 0));
+	}
+
+	isp_write(isp, VFE_COLOR_CORRECT_SHIFT, cfg->shift);
+}
+
+static void isp_gamma(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_gamma *cfg = block;
+	u8 bank = isp_next_bank(isp, ISP_LUT_GAMMA);
+	const u8 luts[3] = {
+		DMI_RGBLUT_R(bank), DMI_RGBLUT_G(bank), DMI_RGBLUT_B(bank),
+	};
+	unsigned int c, i;
+
+	for (c = 0; c < 3; c++) {
+		const u16 *lut = cfg->lut[c];
+
+		isp_dmi_start(isp, luts[c]);
+		for (i = 0; i < GAMMA_LUT_LEN; i++) {
+			u32 delta = (lut[i + 1] - lut[i]) & GENMASK(10, 0);
+
+			isp_dmi_write(isp, delta << 10 | lut[i]);
+		}
+	}
+	isp_dmi_end(isp);
+
+	/* One bit per colour */
+	isp_write(isp, VFE_RGBLUT_CFG, bank ? GENMASK(2, 0) : 0);
+}
+
+static void isp_color_conversion(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_color_conversion *cfg = block;
+	unsigned int row;
+
+	for (row = 0; row < 3; row++) {
+		const s16 *coeff = cfg->coeff[row];
+
+		isp_write(isp, VFE_COLOR_XFORM_CH(row, 0),
+			  (coeff[isp_color_order[1]] & GENMASK(12, 0)) << 16 |
+			  (coeff[isp_color_order[0]] & GENMASK(12, 0)));
+		isp_write(isp, VFE_COLOR_XFORM_CH(row, 1),
+			  coeff[isp_color_order[2]] & GENMASK(12, 0));
+		isp_write(isp, VFE_COLOR_XFORM_CH(row, 2),
+			  cfg->offset[row] << 16);
+		isp_write(isp, VFE_COLOR_XFORM_CH(row, 3),
+			  cfg->max[row] << 16 | cfg->min[row]);
+	}
+}
+
+/* -----------------------------------------------------------------------------
+ * Statistics blocks
+ */
+
+static void isp_grid_stats(struct vfe170_isp *isp, const struct vfe170_grid *grid,
+			   u32 base, u32 cfg_reg, u32 y_reg)
+{
+	u32 min, max;
+	unsigned int i;
+
+	isp_write(isp, base + GRID_STATS_OFFSET,
+		  FIELD_PREP(GRID_STATS_OFFSET_X, grid->left) |
+		  FIELD_PREP(GRID_STATS_OFFSET_Y, grid->top));
+	isp_write(isp, base + GRID_STATS_COUNT,
+		  FIELD_PREP(GRID_STATS_COUNT_X, grid->columns - 1) |
+		  FIELD_PREP(GRID_STATS_COUNT_Y, grid->rows - 1));
+	isp_write(isp, base + GRID_STATS_SIZE,
+		  FIELD_PREP(GRID_STATS_SIZE_W, grid->width - 1) |
+		  FIELD_PREP(GRID_STATS_SIZE_H, grid->height - 1));
+
+	max = FIELD_PREP(GRID_STATS_LEVEL_LO, grid->max_level) |
+	      FIELD_PREP(GRID_STATS_LEVEL_HI, grid->max_level);
+	min = FIELD_PREP(GRID_STATS_LEVEL_LO, grid->min_level) |
+	      FIELD_PREP(GRID_STATS_LEVEL_HI, grid->min_level);
+	for (i = 0; i < 2; i++) {
+		isp_write(isp, base + GRID_STATS_MAX(i), max);
+		isp_write(isp, base + GRID_STATS_MIN(i), min);
+	}
+
+	isp_write(isp, cfg_reg, GRID_STATS_CFG_FIXED);
+	isp_write(isp, y_reg, 0);
+}
+
+static void isp_awb_stats(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_grid_stats *cfg = block;
+
+	isp->next_setup.grid[VFE170_STATS_AWB] = cfg->grid;
+	isp_grid_stats(isp, &cfg->grid, VFE_STATS_AWB_BG, VFE_STATS_AWB_BG_CFG,
+		       VFE_STATS_AWB_BG_Y_CFG);
+}
+
+static void isp_ae_stats(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_grid_stats *cfg = block;
+
+	isp->next_setup.grid[VFE170_STATS_AE] = cfg->grid;
+	isp_grid_stats(isp, &cfg->grid, VFE_STATS_HDR_BE, VFE_STATS_HDR_BE_CFG,
+		       VFE_STATS_HDR_BE_Y_CFG);
+}
+
+static void isp_hist_stats(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_hist_stats *cfg = block;
+	const struct vfe170_hist_config *hist = &cfg->config;
+
+	isp->next_setup.hist = *hist;
+
+	isp_write(isp, VFE_STATS_BHIST_OFFSET, hist->top << 16 | hist->left);
+	isp_write(isp, VFE_STATS_BHIST_COUNT, (hist->height / 2 - 1) << 16 |
+		  (hist->width / 2 - 1));
+	isp_write(isp, VFE_STATS_INPUT_CFG, STATS_INPUT_FIXED |
+		  FIELD_PREP(STATS_INPUT_BHIST_CHANNEL, hist->channel));
+}
+
+static u32 isp_iir_pair(s16 lo, s16 hi)
+{
+	return (u16)hi << 16 | (u16)lo;
+}
+
+static void isp_focus_iir(struct vfe170_isp *isp, const struct vfe170_focus_iir *iir,
+			  const u16 regs[5])
+{
+	isp_write(isp, regs[0], isp_iir_pair(iir->b1[0], iir->b1[1]));
+	isp_write(isp, regs[1], isp_iir_pair(iir->b1[2], iir->b2[2]));
+	isp_write(isp, regs[2], isp_iir_pair(iir->a1[0], iir->a1[1]));
+	isp_write(isp, regs[3], isp_iir_pair(iir->b2[0], iir->b2[1]));
+	isp_write(isp, regs[4], isp_iir_pair(iir->a2[0], iir->a2[1]));
+}
+
+static void isp_focus_coring(struct vfe170_isp *isp,
+			     const struct vfe170_focus_coring *coring, u32 reg)
+{
+	unsigned int i, val = 0;
+
+	isp_write(isp, reg, coring->threshold);
+	for (i = 0; i < VFE170_FOCUS_CORING_POINTS; i++) {
+		val |= coring->lut[i] << (i % 5 * 6);
+		if (i % 5 == 4 || i == VFE170_FOCUS_CORING_POINTS - 1) {
+			isp_write(isp, reg + 4 + i / 5 * 4, val);
+			val = 0;
+		}
+	}
+}
+
+static u64 isp_focus_region(const struct vfe170_focus_region *r, unsigned int id)
+{
+	return (u64)id << 54 | (u64)r->left << 41 | (u64)r->top << 27 |
+	       (u64)(r->width - 1) << 14 | (r->height - 1);
+}
+
+static void isp_focus_stats(struct vfe170_isp *isp, const void *block)
+{
+	static const u16 h_iir[] = {
+		VFE_STATS_BF_H_IIR(0), VFE_STATS_BF_H_IIR(1),
+		VFE_STATS_BF_H_IIR(2), VFE_STATS_BF_H_IIR(3),
+		VFE_STATS_BF_H_IIR(4),
+	};
+	static const u16 v_iir[] = {
+		VFE_STATS_BF_V_IIR_0(0), VFE_STATS_BF_V_IIR_0(1),
+		VFE_STATS_BF_V_IIR_0(2), VFE_STATS_BF_V_IIR_1(0),
+		VFE_STATS_BF_V_IIR_1(1),
+	};
+	const struct v4l2_mbus_framefmt *input = isp_input(isp);
+	const struct vfe170_params_focus_stats *cfg = block;
+	u8 bank = isp_next_bank(isp, ISP_LUT_FOCUS_ROI);
+	unsigned int i;
+	u32 val;
+
+	isp->next_setup.num_focus = cfg->num_regions;
+
+	val = BF_CFG_LUMA_INPUT | FIELD_PREP(BF_CFG_ROI_BANK, bank);
+	if (cfg->flags & VFE170_FOCUS_FL_H_FIR)
+		val |= BF_CFG_H_FIR;
+	if (cfg->flags & VFE170_FOCUS_FL_H_IIR)
+		val |= BF_CFG_H_IIR;
+	if (cfg->flags & VFE170_FOCUS_FL_V_IIR)
+		val |= BF_CFG_V_IIR;
+	isp_write(isp, VFE_STATS_BF_CFG, val);
+
+	isp_write(isp, VFE_STATS_BF_LUMA_0,
+		  (cfg->luma[1] & GENMASK(11, 0)) << 16 |
+		  (cfg->luma[0] & GENMASK(11, 0)));
+	isp_write(isp, VFE_STATS_BF_LUMA_1, cfg->luma[2] & GENMASK(11, 0));
+
+	for (i = 0, val = 0; i < VFE170_FOCUS_FIR_TAPS; i++) {
+		val |= (cfg->h_fir[i] & GENMASK(5, 0)) << (i % 4 * 8);
+		if (i % 4 == 3 || i == VFE170_FOCUS_FIR_TAPS - 1) {
+			isp_write(isp, VFE_STATS_BF_H_FIR(i / 4), val);
+			val = 0;
+		}
+	}
+	isp_focus_iir(isp, &cfg->h_iir, h_iir);
+	isp_focus_iir(isp, &cfg->v_iir, v_iir);
+
+	isp_write(isp, VFE_STATS_BF_SHIFT,
+		  (cfg->v_shift & GENMASK(3, 0)) << 16 |
+		  (cfg->h_shift & GENMASK(3, 0)));
+	isp_focus_coring(isp, &cfg->h_coring, VFE_STATS_BF_H_CORING(0));
+	isp_focus_coring(isp, &cfg->v_coring, VFE_STATS_BF_V_CORING(0));
+	isp_write(isp, VFE_STATS_BF_H_GAIN, cfg->h_coring.gain);
+	isp_write(isp, VFE_STATS_BF_V_GAIN, cfg->v_coring.gain);
+
+	isp_write(isp, VFE_STATS_BF_WINDOW_0,
+		  ISP_FOCUS_BORDER_Y << 16 | ISP_FOCUS_BORDER_X);
+	isp_write(isp, VFE_STATS_BF_WINDOW_1,
+		  (input->height - ISP_FOCUS_BORDER_Y) << 16 |
+		  (input->width - ISP_FOCUS_BORDER_X));
+
+	/* The list starts and ends with an empty entry */
+	isp_dmi_start(isp, DMI_BF_ROI(bank));
+	isp_dmi_write64(isp, 0);
+	for (i = 0; i < cfg->num_regions; i++)
+		isp_dmi_write64(isp, isp_focus_region(&cfg->regions[i], i));
+	isp_dmi_write64(isp, 0);
+	isp_dmi_end(isp);
+}
+
+/* -----------------------------------------------------------------------------
+ * Defaults
+ */
+
+static const struct vfe170_params_black_level isp_no_black_level = {
+	.gain = 1 << 11,
+};
+
+static const struct vfe170_params_channel_gain isp_unity_channel_gain = {
+	.gain = { 1 << 10, 1 << 10, 1 << 10, 1 << 10 },
+};
+
+static const struct vfe170_params_white_balance isp_unity_white_balance = {
+	.gain = { 1 << 7, 1 << 7, 1 << 7 },
+};
+
+static const struct vfe170_params_color_correction isp_unity_color_correction = {
+	.coeff = { { 1 << 7, 0, 0 }, { 0, 1 << 7, 0 }, { 0, 0, 1 << 7 } },
+};
+
+/* BT.601, full range */
+static const struct vfe170_params_color_conversion isp_bt601 = {
+	.coeff = {
+		{ 306, 601, 117 },
+		{ -173, -339, 512 },
+		{ 512, -429, -83 },
+	},
+	.offset = { 0, 512, 512 },
+	.max = { 1023, 1023, 1023 },
+};
+
+static void isp_default_linearization(struct vfe170_isp *isp)
+{
+	struct vfe170_params_linearization cfg = {};
+	unsigned int ch, i;
+
+	for (ch = 0; ch < VFE170_NUM_CH; ch++) {
+		for (i = 0; i < VFE170_LIN_KNEES; i++)
+			cfg.knee[ch][i] = (i + 1) << 11;
+		cfg.knee[ch][VFE170_LIN_KNEES - 1]--;
+
+		for (i = 0; i < VFE170_LIN_SEGMENTS; i++) {
+			cfg.base[ch][i] = i ? cfg.knee[ch][i - 1] : 0;
+			cfg.slope[ch][i] = 1 << 11;
+		}
+	}
+
+	isp_linearization(isp, &cfg);
+}
+
+static void isp_no_phase_pixels(struct vfe170_isp *isp)
+{
+	isp_lens_enable(isp, LENS_EN_PDPC, false);
+}
+
+static void isp_no_defect_pixels(struct vfe170_isp *isp)
+{
+	isp_lens_enable(isp, LENS_EN_BPC, false);
+}
+
+static void isp_no_noise_reduction(struct vfe170_isp *isp)
+{
+	isp_lens_enable(isp, LENS_EN_ABF, false);
+}
+
+static void isp_no_lens_shading(struct vfe170_isp *isp)
+{
+	isp_lens_enable(isp, LENS_EN_ROLLOFF, false);
+}
+
+static void isp_default_gamma(struct vfe170_isp *isp)
+{
+	struct vfe170_params_gamma cfg;
+	unsigned int c, i;
+
+	for (c = 0; c < 3; c++)
+		for (i = 0; i < VFE170_GAMMA_POINTS; i++)
+			cfg.lut[c][i] = i << 4;
+
+	isp_gamma(isp, &cfg);
+}
+
+static struct vfe170_grid isp_default_grid(struct vfe170_isp *isp)
+{
+	const struct v4l2_mbus_framefmt *input = isp_input(isp);
+	struct vfe170_grid grid = { .max_level = GENMASK(13, 0) };
+
+	grid.columns = min(input->width / 6, 64U);
+	grid.rows = min(input->height / 2, 48U);
+	grid.width = min((input->width / grid.columns) & ~1, 390U);
+	grid.height = min((input->height / grid.rows) & ~1, 512U);
+	grid.left = ((input->width - grid.columns * grid.width) / 2) & ~1;
+	grid.top = ((input->height - grid.rows * grid.height) / 2) & ~1;
+
+	return grid;
+}
+
+static void isp_default_awb_stats(struct vfe170_isp *isp)
+{
+	struct vfe170_params_grid_stats cfg = { .grid = isp_default_grid(isp) };
+
+	isp_awb_stats(isp, &cfg);
+}
+
+static void isp_default_ae_stats(struct vfe170_isp *isp)
+{
+	struct vfe170_params_grid_stats cfg = { .grid = isp_default_grid(isp) };
+
+	isp_ae_stats(isp, &cfg);
+}
+
+static void isp_default_hist_stats(struct vfe170_isp *isp)
+{
+	const struct v4l2_mbus_framefmt *input = isp_input(isp);
+	struct vfe170_params_hist_stats cfg = {
+		.config = {
+			.width = input->width & ~1,
+			.height = input->height & ~1,
+		},
+	};
+
+	isp_hist_stats(isp, &cfg);
+}
+
+/* One region in the middle and the difference between neighbouring pixels */
+static const struct vfe170_params_focus_stats isp_focus_template = {
+	.flags = VFE170_FOCUS_FL_H_FIR | VFE170_FOCUS_FL_V_IIR,
+	.num_regions = 1,
+	.luma = { 612, 1202, 234 },
+	.h_fir = { [5] = -8, [6] = 16, [7] = -8 },
+	.h_iir = { .b1 = { 1 << 14 }, .b2 = { 1 << 14 } },
+	.v_iir = { .b1 = { 1 << 13, -(1 << 13) }, .b2 = { 1 << 14 } },
+	.h_coring = {
+		.lut = { 16, 16, 16, 16, 16, 16, 16, 16, 16,
+			 16, 16, 16, 16, 16, 16, 16, 16 },
+		.gain = 128,
+	},
+	.v_coring = {
+		.lut = { 16, 16, 16, 16, 16, 16, 16, 16, 16,
+			 16, 16, 16, 16, 16, 16, 16, 16 },
+		.gain = 128,
+	},
+};
+
+static void isp_default_focus_stats(struct vfe170_isp *isp)
+{
+	const struct v4l2_mbus_framefmt *input = isp_input(isp);
+	struct vfe170_params_focus_stats *cfg;
+
+	/* Too large for the stack */
+	cfg = kmemdup(&isp_focus_template, sizeof(*cfg), GFP_ATOMIC);
+	if (!cfg)
+		return;
+
+	cfg->regions[0].width = (input->width / 4) & ~1;
+	cfg->regions[0].height = (input->height / 4) & ~1;
+	cfg->regions[0].left = (input->width * 3 / 8) & ~1;
+	cfg->regions[0].top = (input->height * 3 / 8) & ~1;
+
+	isp_focus_stats(isp, cfg);
+	kfree(cfg);
+}
+
+/* -----------------------------------------------------------------------------
+ * Parameter buffers
+ */
+
+static int isp_invalid(struct device *dev, const char *what)
+{
+	dev_dbg(dev, "Invalid ISP parameters: %s\n", what);
+
+	return -EINVAL;
+}
+
+static int isp_check_linearization(struct device *dev,
+				   const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_linearization *cfg =
+		container_of(block, typeof(*cfg), header);
+	unsigned int ch, i;
+
+	for (ch = 0; ch < VFE170_NUM_CH; ch++) {
+		for (i = 0; i < VFE170_LIN_KNEES; i++)
+			if (cfg->knee[ch][i] > GENMASK(13, 0) ||
+			    (i && cfg->knee[ch][i] < cfg->knee[ch][i - 1]))
+				return isp_invalid(dev, "linearization knee");
+
+		for (i = 0; i < VFE170_LIN_SEGMENTS; i++)
+			if (cfg->base[ch][i] > GENMASK(13, 0) ||
+			    cfg->slope[ch][i] > GENMASK(17, 0))
+				return isp_invalid(dev, "linearization segment");
+	}
+
+	return 0;
+}
+
+static int isp_check_black_level(struct device *dev,
+				 const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_black_level *cfg =
+		container_of(block, typeof(*cfg), header);
+
+	if (cfg->offset > GENMASK(13, 0) || cfg->gain > GENMASK(16, 0))
+		return isp_invalid(dev, "black level");
+
+	return 0;
+}
+
+static int isp_check_max(struct device *dev, const char *what, const u16 *val,
+			 unsigned int num, u16 max)
+{
+	unsigned int i;
+
+	for (i = 0; i < num; i++)
+		if (val[i] > max)
+			return isp_invalid(dev, what);
+
+	return 0;
+}
+
+static int isp_check_signed(struct device *dev, const char *what, const s16 *val,
+			    unsigned int num, unsigned int bits)
+{
+	unsigned int i;
+
+	for (i = 0; i < num; i++)
+		if (val[i] < -(1 << (bits - 1)) || val[i] >= 1 << (bits - 1))
+			return isp_invalid(dev, what);
+
+	return 0;
+}
+
+static int isp_check_ratio(struct device *dev,
+			   const struct vfe170_color_ratio *ratio)
+{
+	if (ratio->r_g > GENMASK(16, 0) || ratio->b_g > GENMASK(16, 0) ||
+	    ratio->g_r > GENMASK(16, 0) || ratio->g_b > GENMASK(16, 0))
+		return isp_invalid(dev, "colour ratio");
+
+	return 0;
+}
+
+static int isp_check_phase_pixels(struct device *dev,
+				  const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_phase_pixels *cfg =
+		container_of(block, typeof(*cfg), header);
+
+	if (cfg->right > GENMASK(13, 0) || cfg->bottom > GENMASK(13, 0) ||
+	    cfg->left > cfg->right || cfg->top > cfg->bottom)
+		return isp_invalid(dev, "phase detection pixel region");
+
+	if (cfg->black_level > GENMASK(11, 0))
+		return isp_invalid(dev, "phase detection pixel black level");
+
+	return isp_check_ratio(dev, &cfg->ratio) ?:
+	       isp_check_max(dev, "phase detection pixel offset",
+			     cfg->noise_offset, 2, GENMASK(14, 0)) ?:
+	       isp_check_max(dev, "phase detection pixel offset",
+			     cfg->phase_offset, 2, GENMASK(14, 0));
+}
+
+static int isp_check_defect_pixels(struct device *dev,
+				   const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_defect_pixels *cfg =
+		container_of(block, typeof(*cfg), header);
+
+	if (cfg->flags > FIELD_MAX(BPC_CFG_FLAGS) ||
+	    cfg->max_ratio < 64 || cfg->max_ratio > FIELD_MAX(BPC_LIMIT_MAX) ||
+	    cfg->min_ratio > 64 ||
+	    cfg->cross_offset > FIELD_MAX(BPC_OFFSET_CROSS) ||
+	    cfg->same_offset > FIELD_MAX(BPC_OFFSET_SAME) ||
+	    cfg->threshold > FIELD_MAX(BPC_LIMIT_THRESHOLD) ||
+	    cfg->black_level > FIELD_MAX(BPC_CFG_BLACK_LEVEL))
+		return isp_invalid(dev, "defect pixel correction");
+
+	return isp_check_ratio(dev, &cfg->ratio);
+}
+
+static int isp_check_noise_reduction(struct device *dev,
+				     const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_noise_reduction *cfg =
+		container_of(block, typeof(*cfg), header);
+	unsigned int i;
+
+	for (i = 0; i < 2; i++)
+		if (cfg->distance[i][0] > 4 || cfg->distance[i][1] > 2 ||
+		    cfg->distance[i][2] > 1)
+			return isp_invalid(dev, "noise reduction distance");
+
+	for (i = 0; i < ARRAY_SIZE(cfg->preserve); i++)
+		if (cfg->preserve[i] > 64)
+			return isp_invalid(dev, "noise reduction preserve");
+
+	if (cfg->activity_end > GENMASK(9, 0) ||
+	    cfg->activity_start >= cfg->activity_end)
+		return isp_invalid(dev, "noise reduction activity");
+
+	if (cfg->black_level > GENMASK(11, 0))
+		return isp_invalid(dev, "noise reduction black level");
+
+	return isp_check_max(dev, "noise reduction curve", cfg->curve,
+			     VFE170_NOISE_CURVE_POINTS, GENMASK(8, 0)) ?:
+	       isp_check_max(dev, "noise reduction strength",
+			     cfg->strength_low, 2, 256) ?:
+	       isp_check_max(dev, "noise reduction strength",
+			     cfg->strength_high, 2, 256);
+}
+
+static int isp_check_channel_gain(struct device *dev,
+				  const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_channel_gain *cfg =
+		container_of(block, typeof(*cfg), header);
+
+	return isp_check_max(dev, "channel gain", cfg->gain, VFE170_NUM_CH,
+			     GENMASK(14, 0));
+}
+
+static int isp_check_lens_shading(struct device *dev,
+				  const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_lens_shading *cfg =
+		container_of(block, typeof(*cfg), header);
+
+	return isp_check_max(dev, "lens shading gain", cfg->gain[0][0],
+			     VFE170_NUM_CH * LSC_LUT_LEN, GENMASK(12, 0));
+}
+
+static int isp_check_white_balance(struct device *dev,
+				   const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_white_balance *cfg =
+		container_of(block, typeof(*cfg), header);
+
+	return isp_check_max(dev, "white balance gain", cfg->gain, 3,
+			     GENMASK(11, 0));
+}
+
+static int isp_check_color_correction(struct device *dev,
+				      const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_color_correction *cfg =
+		container_of(block, typeof(*cfg), header);
+
+	if (cfg->shift > 3)
+		return isp_invalid(dev, "colour correction shift");
+
+	return isp_check_signed(dev, "colour correction", cfg->coeff[0], 9, 12) ?:
+	       isp_check_signed(dev, "colour offset", cfg->offset, 3, 11);
+}
+
+static int isp_check_gamma(struct device *dev,
+			   const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_gamma *cfg =
+		container_of(block, typeof(*cfg), header);
+	unsigned int c;
+
+	for (c = 0; c < 3; c++)
+		if (isp_check_max(dev, "gamma", cfg->lut[c], GAMMA_LUT_LEN,
+				  GENMASK(9, 0)) ||
+		    cfg->lut[c][GAMMA_LUT_LEN] > BIT(10))
+			return -EINVAL;
+
+	return 0;
+}
+
+static int isp_check_color_conversion(struct device *dev,
+				      const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_color_conversion *cfg =
+		container_of(block, typeof(*cfg), header);
+
+	return isp_check_signed(dev, "colour conversion", cfg->coeff[0], 9, 13) ?:
+	       isp_check_max(dev, "colour conversion offset", cfg->offset, 3,
+			     GENMASK(9, 0)) ?:
+	       isp_check_max(dev, "colour conversion limit", cfg->min, 3,
+			     GENMASK(9, 0)) ?:
+	       isp_check_max(dev, "colour conversion limit", cfg->max, 3,
+			     GENMASK(9, 0));
+}
+
+static int isp_check_grid_stats(struct device *dev,
+				const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_grid_stats *cfg =
+		container_of(block, typeof(*cfg), header);
+	const struct vfe170_grid *g = &cfg->grid;
+
+	if (!g->columns || g->columns > 256 || !g->rows || g->rows > 128 ||
+	    g->columns * g->rows > VFE170_GRID_MAX_REGIONS)
+		return isp_invalid(dev, "number of regions");
+
+	if (g->width < 6 || g->width > 390 || g->height < 2 || g->height > 512 ||
+	    (g->left | g->top | g->width | g->height) & 1)
+		return isp_invalid(dev, "region size");
+
+	if (g->min_level > GENMASK(13, 0) || g->max_level > GENMASK(13, 0))
+		return isp_invalid(dev, "region level");
+
+	return 0;
+}
+
+static int isp_check_hist_stats(struct device *dev,
+				const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_hist_stats *cfg =
+		container_of(block, typeof(*cfg), header);
+	const struct vfe170_hist_config *h = &cfg->config;
+
+	if (!h->width || !h->height || h->channel > 4 ||
+	    (h->left | h->top | h->width | h->height) & 1)
+		return isp_invalid(dev, "histogram region");
+
+	return 0;
+}
+
+static int isp_check_focus_stats(struct device *dev,
+				 const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_focus_stats *cfg =
+		container_of(block, typeof(*cfg), header);
+	const struct vfe170_focus_coring *coring[] = {
+		&cfg->h_coring, &cfg->v_coring,
+	};
+	unsigned int i, j;
+
+	if (!cfg->num_regions || cfg->num_regions > VFE170_FOCUS_MAX_REGIONS)
+		return isp_invalid(dev, "number of focus regions");
+
+	if (isp_check_signed(dev, "focus luma", cfg->luma, 3, 12))
+		return -EINVAL;
+
+	if (cfg->h_shift < -8 || cfg->h_shift > 7 ||
+	    cfg->v_shift < -8 || cfg->v_shift > 7)
+		return isp_invalid(dev, "focus shift");
+
+	for (i = 0; i < VFE170_FOCUS_FIR_TAPS; i++)
+		if (cfg->h_fir[i] < -32 || cfg->h_fir[i] > 31)
+			return isp_invalid(dev, "focus filter");
+
+	for (i = 0; i < ARRAY_SIZE(coring); i++) {
+		if (coring[i]->threshold > GENMASK(16, 0) ||
+		    coring[i]->gain > GENMASK(9, 0))
+			return isp_invalid(dev, "focus coring");
+		for (j = 0; j < VFE170_FOCUS_CORING_POINTS; j++)
+			if (coring[i]->lut[j] > 16)
+				return isp_invalid(dev, "focus coring");
+	}
+
+	for (i = 0; i < cfg->num_regions; i++) {
+		const struct vfe170_focus_region *r = &cfg->regions[i];
+
+		if ((r->left | r->top | r->width | r->height) & 1 ||
+		    r->width < 8 || r->height < 8 ||
+		    r->width > 4096 || r->height > 4096)
+			return isp_invalid(dev, "focus region size");
+
+		if (i && (r->top < r[-1].top ||
+			  (r->top == r[-1].top && r->left <= r[-1].left)))
+			return isp_invalid(dev, "order of focus regions");
+
+		for (j = 0; j < i; j++) {
+			const struct vfe170_focus_region *o = &cfg->regions[j];
+
+			if (r->left < o->left + o->width &&
+			    o->left < r->left + r->width &&
+			    r->top < o->top + o->height)
+				return isp_invalid(dev, "overlapping focus regions");
+		}
+
+		/* The hardware can work on 21 regions at a time */
+		if (i >= 21 && cfg->regions[i - 21].top +
+			       cfg->regions[i - 21].height > r->top)
+			return isp_invalid(dev, "too many focus regions in a line");
+	}
+
+	return 0;
+}
+
+/* The size of the image can change after a buffer was checked and queued */
+static bool isp_lens_shading_fits(const struct v4l2_mbus_framefmt *input,
+				  const void *block)
+{
+	const struct vfe170_params_lens_shading *cfg = block;
+	struct isp_lsc_geometry g;
+
+	return isp_lsc_geometry(input->width, input->height, &g) &&
+	       cfg->cell_width == g.cell_w && cfg->cell_height == g.cell_h;
+}
+
+static bool isp_grid_stats_fits(const struct v4l2_mbus_framefmt *input,
+				const void *block)
+{
+	const struct vfe170_params_grid_stats *cfg = block;
+	const struct vfe170_grid *g = &cfg->grid;
+
+	return g->left + g->columns * g->width <= input->width &&
+	       g->top + g->rows * g->height <= input->height;
+}
+
+static bool isp_hist_stats_fits(const struct v4l2_mbus_framefmt *input,
+				const void *block)
+{
+	const struct vfe170_params_hist_stats *cfg = block;
+	const struct vfe170_hist_config *h = &cfg->config;
+
+	return h->left + h->width <= input->width &&
+	       h->top + h->height <= input->height;
+}
+
+static bool isp_focus_stats_fits(const struct v4l2_mbus_framefmt *input,
+				 const void *block)
+{
+	const struct vfe170_params_focus_stats *cfg = block;
+	unsigned int i;
+
+	for (i = 0; i < cfg->num_regions; i++) {
+		const struct vfe170_focus_region *r = &cfg->regions[i];
+
+		if (r->width > input->width / 2 || r->height > input->height / 2 ||
+		    r->left + r->width + 12 > input->width ||
+		    r->top + r->height + 4 > input->height)
+			return false;
+	}
+
+	return true;
+}
+
+struct isp_block {
+	int (*check)(struct device *dev, const struct v4l2_isp_block_header *block);
+	bool (*fits)(const struct v4l2_mbus_framefmt *input, const void *block);
+	void (*apply)(struct vfe170_isp *isp, const void *block);
+	/* State without parameters, one of them */
+	const void *def;
+	void (*apply_default)(struct vfe170_isp *isp);
+};
+
+static const struct isp_block isp_blocks[] = {
+	[VFE170_PARAMS_LINEARIZATION] = {
+		.check = isp_check_linearization,
+		.apply = isp_linearization,
+		.apply_default = isp_default_linearization,
+	},
+	[VFE170_PARAMS_BLACK_LEVEL] = {
+		.check = isp_check_black_level,
+		.apply = isp_black_level,
+		.def = &isp_no_black_level,
+	},
+	[VFE170_PARAMS_PHASE_PIXELS] = {
+		.check = isp_check_phase_pixels,
+		.apply = isp_phase_pixels,
+		.apply_default = isp_no_phase_pixels,
+	},
+	[VFE170_PARAMS_CHANNEL_GAIN] = {
+		.check = isp_check_channel_gain,
+		.apply = isp_channel_gain,
+		.def = &isp_unity_channel_gain,
+	},
+	[VFE170_PARAMS_DEFECT_PIXELS] = {
+		.check = isp_check_defect_pixels,
+		.apply = isp_defect_pixels,
+		.apply_default = isp_no_defect_pixels,
+	},
+	[VFE170_PARAMS_NOISE_REDUCTION] = {
+		.check = isp_check_noise_reduction,
+		.apply = isp_noise_reduction,
+		.apply_default = isp_no_noise_reduction,
+	},
+	[VFE170_PARAMS_LENS_SHADING] = {
+		.check = isp_check_lens_shading,
+		.fits = isp_lens_shading_fits,
+		.apply = isp_lens_shading,
+		.apply_default = isp_no_lens_shading,
+	},
+	[VFE170_PARAMS_WHITE_BALANCE] = {
+		.check = isp_check_white_balance,
+		.apply = isp_white_balance,
+		.def = &isp_unity_white_balance,
+	},
+	[VFE170_PARAMS_COLOR_CORRECTION] = {
+		.check = isp_check_color_correction,
+		.apply = isp_color_correction,
+		.def = &isp_unity_color_correction,
+	},
+	[VFE170_PARAMS_GAMMA] = {
+		.check = isp_check_gamma,
+		.apply = isp_gamma,
+		.apply_default = isp_default_gamma,
+	},
+	[VFE170_PARAMS_COLOR_CONVERSION] = {
+		.check = isp_check_color_conversion,
+		.apply = isp_color_conversion,
+		.def = &isp_bt601,
+	},
+	[VFE170_PARAMS_AWB_STATS] = {
+		.check = isp_check_grid_stats,
+		.fits = isp_grid_stats_fits,
+		.apply = isp_awb_stats,
+		.apply_default = isp_default_awb_stats,
+	},
+	[VFE170_PARAMS_AE_STATS] = {
+		.check = isp_check_grid_stats,
+		.fits = isp_grid_stats_fits,
+		.apply = isp_ae_stats,
+		.apply_default = isp_default_ae_stats,
+	},
+	[VFE170_PARAMS_HIST_STATS] = {
+		.check = isp_check_hist_stats,
+		.fits = isp_hist_stats_fits,
+		.apply = isp_hist_stats,
+		.apply_default = isp_default_hist_stats,
+	},
+	[VFE170_PARAMS_FOCUS_STATS] = {
+		.check = isp_check_focus_stats,
+		.fits = isp_focus_stats_fits,
+		.apply = isp_focus_stats,
+		.apply_default = isp_default_focus_stats,
+	},
+};
+
+/* A block that is going to be disabled does not need any content */
+static int isp_check_block(struct device *dev,
+			   const struct v4l2_isp_block_header *block)
+{
+	if (block->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
+		return 0;
+
+	return isp_blocks[block->type].check(dev, block);
+}
+
+#define ISP_PARAMS_INFO(type, name)					\
+	[VFE170_PARAMS_##type] = {					\
+		.size = sizeof(struct vfe170_params_##name),		\
+		.block_validate = isp_check_block,			\
+	}
+
+static const struct v4l2_isp_params_block_type_info isp_params_info[] = {
+	ISP_PARAMS_INFO(LINEARIZATION, linearization),
+	ISP_PARAMS_INFO(BLACK_LEVEL, black_level),
+	ISP_PARAMS_INFO(PHASE_PIXELS, phase_pixels),
+	ISP_PARAMS_INFO(CHANNEL_GAIN, channel_gain),
+	ISP_PARAMS_INFO(DEFECT_PIXELS, defect_pixels),
+	ISP_PARAMS_INFO(NOISE_REDUCTION, noise_reduction),
+	ISP_PARAMS_INFO(LENS_SHADING, lens_shading),
+	ISP_PARAMS_INFO(WHITE_BALANCE, white_balance),
+	ISP_PARAMS_INFO(COLOR_CORRECTION, color_correction),
+	ISP_PARAMS_INFO(GAMMA, gamma),
+	ISP_PARAMS_INFO(COLOR_CONVERSION, color_conversion),
+	ISP_PARAMS_INFO(AWB_STATS, grid_stats),
+	ISP_PARAMS_INFO(AE_STATS, grid_stats),
+	ISP_PARAMS_INFO(HIST_STATS, hist_stats),
+	ISP_PARAMS_INFO(FOCUS_STATS, focus_stats),
+};
+
+static void isp_apply_default(struct vfe170_isp *isp, unsigned int type)
+{
+	const struct isp_block *block = &isp_blocks[type];
+
+	if (block->apply_default)
+		block->apply_default(isp);
+	else
+		block->apply(isp, block->def);
+}
+
+static void isp_apply_params(struct vfe170_isp *isp,
+			     const struct v4l2_isp_params_buffer *config)
+{
+	const struct v4l2_isp_block_header *header;
+	size_t offset;
+
+	for (offset = 0; offset < config->data_size; offset += header->size) {
+		const struct isp_block *block;
+
+		header = (const void *)&config->data[offset];
+		block = &isp_blocks[header->type];
+
+		if (header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE ||
+		    (block->fits && !block->fits(isp_input(isp), header)))
+			isp_apply_default(isp, header->type);
+		else
+			block->apply(isp, header);
+	}
+}
+
+/* Write the oldest parameters, to be used from frame @sequence on */
+static void isp_next_params(struct vfe170_isp *isp, u32 sequence)
+{
+	struct isp_params_buffer *buf;
+
+	buf = list_first_entry_or_null(&isp->params.pending,
+				       struct isp_params_buffer, queue);
+	if (!buf)
+		return;
+
+	list_del(&buf->queue);
+	isp_apply_params(isp, buf->config);
+
+	buf->vb.sequence = sequence;
+	buf->vb.vb2_buf.timestamp = ktime_get_ns();
+	vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+}
+
+/* -----------------------------------------------------------------------------
+ * Statistics buffers
+ */
+
+struct isp_stats_output {
+	u8 wm;
+	size_t offset;
+	size_t size;
+};
+
+#define ISP_STATS_OFFSET(field)						\
+	(offsetof(struct isp_stats_layout, field) +			\
+	 offsetof(struct v4l2_isp_buffer, data))
+
+/* All blocks with the parts the hardware writes aligned to 64 bytes */
+struct isp_stats_layout {
+	struct vfe170_stats_grid awb;
+	struct vfe170_stats_grid ae;
+	struct vfe170_stats_hist hist;
+	struct vfe170_stats_focus focus;
+};
+
+static_assert(sizeof(struct isp_stats_layout) == VFE170_STATS_MAX_SIZE);
+static_assert(ISP_STATS_OFFSET(awb.region) % 64 == 0);
+static_assert(ISP_STATS_OFFSET(ae.region) % 64 == 0);
+static_assert(ISP_STATS_OFFSET(hist.bin) % 64 == 0);
+static_assert(ISP_STATS_OFFSET(focus.hw_header) % 64 == 0);
+
+static const struct isp_stats_output isp_stats_outputs[] = {
+	{ VFE_WM_STATS_AWB_BG, ISP_STATS_OFFSET(awb.region),
+	  sizeof_field(struct vfe170_stats_grid, region) },
+	{ VFE_WM_STATS_HDR_BE, ISP_STATS_OFFSET(ae.region),
+	  sizeof_field(struct vfe170_stats_grid, region) },
+	{ VFE_WM_STATS_BHIST, ISP_STATS_OFFSET(hist.bin),
+	  sizeof_field(struct vfe170_stats_hist, bin) },
+	{ VFE_WM_STATS_BF, ISP_STATS_OFFSET(focus.hw_header),
+	  sizeof_field(struct vfe170_stats_focus, hw_header) +
+	  sizeof_field(struct vfe170_stats_focus, result) },
+};
+
+#define ISP_STATS_ALL		GENMASK(ARRAY_SIZE(isp_stats_outputs) - 1, 0)
+
+static void isp_stats_wm_start(struct vfe170_isp *isp)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(isp_stats_outputs); i++) {
+		const struct isp_stats_output *out = &isp_stats_outputs[i];
+
+		isp_write(isp, VFE_BUS_WM_HEADER_ADDR(out->wm), 0);
+		isp_write(isp, VFE_BUS_WM_HEADER_CFG(out->wm), 0);
+		isp_write(isp, VFE_BUS_WM_IMAGE_ADDR_OFFSET(out->wm), 0);
+		isp_write(isp, VFE_BUS_WM_BURST_LIMIT(out->wm), 0xf);
+		isp_write(isp, VFE_BUS_WM_BUFFER_WIDTH_CFG(out->wm), 0);
+		isp_write(isp, VFE_BUS_WM_BUFFER_HEIGHT_CFG(out->wm), 0);
+		isp_write(isp, VFE_BUS_WM_PACKER_CFG(out->wm), PACKER_FMT_PLAIN_64);
+		isp_write(isp, VFE_BUS_WM_STRIDE(out->wm), 1);
+		isp_write(isp, VFE_BUS_WM_FRAME_INC(out->wm), out->size);
+		isp_write(isp, VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(out->wm), 0);
+		isp_write(isp, VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(out->wm), 1);
+		isp_write(isp, VFE_BUS_WM_FRAMEDROP_PERIOD(out->wm), 0);
+		isp_write(isp, VFE_BUS_WM_FRAMEDROP_PATTERN(out->wm), 1);
+		isp_write(isp, VFE_BUS_WM_CFG(out->wm),
+			  BIT(WM_CFG_EN) | MODE_MIPI_RAW << WM_CFG_MODE);
+	}
+}
+
+/* Hand pending buffers to the hardware */
+static void isp_stats_fill(struct vfe170_isp *isp)
+{
+	unsigned int slot, i;
+
+	for (slot = 0; slot < ISP_STATS_ACTIVE; slot++) {
+		struct isp_stats_buffer *buf;
+
+		if (isp->active[slot])
+			continue;
+
+		buf = list_first_entry_or_null(&isp->stats.pending,
+					       struct isp_stats_buffer, queue);
+		if (!buf)
+			return;
+
+		list_del(&buf->queue);
+		buf->done = 0;
+		isp->active[slot] = buf;
+
+		for (i = 0; i < ARRAY_SIZE(isp_stats_outputs); i++)
+			isp_write(isp, VFE_BUS_WM_IMAGE_ADDR(isp_stats_outputs[i].wm),
+				  buf->addr + isp_stats_outputs[i].offset);
+
+		isp->vfe->res->hw_ops->reg_update(isp->vfe, VFE_LINE_PIX);
+	}
+}
+
+/* Describe the statistics, the results are already in place */
+static void isp_stats_finish(struct vfe170_isp *isp, struct isp_stats_buffer *buf)
+{
+	static const struct v4l2_isp_stats_block_type_info info[] = {
+		[VFE170_STATS_AWB] = { sizeof(struct vfe170_stats_grid) },
+		[VFE170_STATS_AE] = { sizeof(struct vfe170_stats_grid) },
+		[VFE170_STATS_HIST] = { sizeof(struct vfe170_stats_hist) },
+		[VFE170_STATS_FOCUS] = { sizeof(struct vfe170_stats_focus) },
+	};
+	struct v4l2_isp_buffer *data = buf->vaddr;
+	struct isp_stats_layout *layout = (void *)data->data;
+	unsigned int i;
+
+	v4l2_isp_stats_init_buffer(data, V4L2_ISP_VERSION_V1);
+	for (i = 0; i < ARRAY_SIZE(info); i++)
+		v4l2_isp_stats_init_block(isp->vfe->camss->dev, data, info,
+					  ARRAY_SIZE(info), i,
+					  VFE170_STATS_MAX_SIZE);
+
+	layout->awb.grid = buf->setup.grid[VFE170_STATS_AWB];
+	layout->ae.grid = buf->setup.grid[VFE170_STATS_AE];
+	layout->hist.config = buf->setup.hist;
+	layout->focus.num_regions = buf->setup.num_focus;
+}
+
+/* -----------------------------------------------------------------------------
+ * Interrupts
+ */
+
+u32 vfe170_isp_sequence(struct vfe_device *vfe)
+{
+	return vfe->isp->sequence;
+}
+
+/*
+ * vfe170_isp_isr_stats_done - Process finished statistics
+ * @vfe: VFE device
+ * @wms: Write masters that have finished
+ */
+void vfe170_isp_isr_stats_done(struct vfe_device *vfe, u32 wms)
+{
+	struct vfe170_isp *isp = vfe->isp;
+	struct isp_stats_buffer *ready = NULL;
+	unsigned int i, slot;
+
+	spin_lock(&vfe->output_lock);
+
+	for (i = 0; i < ARRAY_SIZE(isp_stats_outputs); i++) {
+		if (!(wms & BIT(isp_stats_outputs[i].wm)))
+			continue;
+
+		for (slot = 0; slot < ISP_STATS_ACTIVE; slot++) {
+			struct isp_stats_buffer *buf = isp->active[slot];
+
+			if (buf && !(buf->done & BIT(i))) {
+				buf->done |= BIT(i);
+				break;
+			}
+		}
+	}
+
+	if (isp->active[0] && isp->active[0]->done == ISP_STATS_ALL) {
+		ready = isp->active[0];
+		isp->active[0] = isp->active[1];
+		isp->active[1] = NULL;
+
+		ready->setup = isp->setup;
+		ready->vb.sequence = isp->sequence;
+		ready->vb.vb2_buf.timestamp = ktime_get_ns();
+
+		if (isp->streaming)
+			isp_stats_fill(isp);
+		else if (!isp->active[0])
+			complete(&isp->drained);
+	}
+
+	spin_unlock(&vfe->output_lock);
+
+	if (ready)
+		vb2_buffer_done(&ready->vb.vb2_buf, VB2_BUF_STATE_DONE);
+}
+
+/*
+ * vfe170_isp_isr_sof - Process the start of a frame
+ * @vfe: VFE device
+ */
+void vfe170_isp_isr_sof(struct vfe_device *vfe)
+{
+	struct vfe170_isp *isp = vfe->isp;
+	struct v4l2_event event = {
+		.type = V4L2_EVENT_FRAME_SYNC,
+	};
+
+	spin_lock(&vfe->output_lock);
+	isp->sequence++;
+	isp->setup = isp->next_setup;
+	event.u.frame_sync.frame_sequence = isp->sequence;
+	spin_unlock(&vfe->output_lock);
+
+	v4l2_event_queue(isp->line->subdev.devnode, &event);
+}
+
+/*
+ * vfe170_isp_isr_epoch - Prepare the next frame
+ * @vfe: VFE device
+ *
+ * The registers written for the frame in progress have been taken over by now.
+ */
+void vfe170_isp_isr_epoch(struct vfe_device *vfe)
+{
+	struct vfe170_isp *isp = vfe->isp;
+
+	spin_lock(&vfe->output_lock);
+	if (isp->streaming && !list_empty(&isp->params.pending)) {
+		isp_next_params(isp, isp->sequence + 1);
+		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+	}
+	spin_unlock(&vfe->output_lock);
+}
+
+/* -----------------------------------------------------------------------------
+ * Start and stop
+ */
+
+static u32 isp_scaler_phase_cfg(u32 in_dim, u32 out_dim)
+{
+	u32 reso;
+	u64 step;
+
+	/* More fractional bits for smaller ratios */
+	if (in_dim < 4 * out_dim)
+		reso = 3;
+	else if (in_dim < 8 * out_dim)
+		reso = 2;
+	else if (in_dim < 16 * out_dim)
+		reso = 1;
+	else
+		reso = 0;
+
+	step = div_u64((u64)in_dim << (reso + 14), out_dim);
+	return (reso << 28) | ((u32)step & 0x0fffffff);
+}
+
+static void isp_decode_bayer(u32 mbus_code, u32 *pattern, u32 *demux_even,
+			     u32 *demux_odd)
+{
+	switch (mbus_code) {
+	case MEDIA_BUS_FMT_SRGGB8_1X8:
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+	case MEDIA_BUS_FMT_SRGGB12_1X12:
+		*pattern = CFG_PIXEL_PATTERN_RGRGRG;
+		*demux_even = 0x000000c9;
+		*demux_odd = 0x000000ac;
+		break;
+	case MEDIA_BUS_FMT_SGRBG8_1X8:
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+	case MEDIA_BUS_FMT_SGRBG12_1X12:
+		*pattern = CFG_PIXEL_PATTERN_GRGRGR;
+		*demux_even = 0x0000009c;
+		*demux_odd = 0x000000ca;
+		break;
+	case MEDIA_BUS_FMT_SGBRG8_1X8:
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+	case MEDIA_BUS_FMT_SGBRG12_1X12:
+		*pattern = CFG_PIXEL_PATTERN_GBGBGB;
+		*demux_even = 0x000000ac;
+		*demux_odd = 0x000000c9;
+		break;
+	case MEDIA_BUS_FMT_SBGGR8_1X8:
+	case MEDIA_BUS_FMT_SBGGR10_1X10:
+	case MEDIA_BUS_FMT_SBGGR12_1X12:
+	default:
+		*pattern = CFG_PIXEL_PATTERN_BGBGBG;
+		*demux_even = 0x000000ca;
+		*demux_odd = 0x0000009c;
+		break;
+	}
+}
+
+static void isp_configure(struct vfe170_isp *isp)
+{
+	const struct v4l2_mbus_framefmt *sink = isp_input(isp);
+	const struct v4l2_rect *compose = &isp->line->compose;
+	const struct v4l2_rect *crop = &isp->line->crop;
+	u32 in_w = sink->width;
+	u32 in_h = sink->height;
+	u32 out_w = compose->width;
+	u32 out_h = compose->height;
+	u32 pattern, demux_even, demux_odd;
+	unsigned int i;
+
+	isp_decode_bayer(sink->code, &pattern, &demux_even, &demux_odd);
+
+	/* The LUTs can only be written with the clocks of their blocks on */
+	isp_write(isp, VFE_MODULE_LENS_CGC_OVERRIDE, ~0);
+	isp_write(isp, VFE_MODULE_STATS_CGC_OVERRIDE, ~0);
+	isp_write(isp, VFE_MODULE_COLOR_CGC_OVERRIDE, ~0);
+	isp_write(isp, VFE_MODULE_ZOOM_CGC_OVERRIDE, ~0);
+	isp_write(isp, VFE_MODULE_BUS_CGC_OVERRIDE, ~0);
+
+	/* Make sure that the clocks are on before the blocks are set up */
+	wmb();
+
+	isp->lens_en = LENS_EN_BLACK | LENS_EN_DEMUX | LENS_EN_DEMOSAIC |
+		       LENS_EN_BLACK_LEVEL;
+	isp_write(isp, VFE_MODULE_LENS_EN, isp->lens_en);
+	isp_write(isp, VFE_MODULE_STATS_EN, STATS_EN_AWB_BG | STATS_EN_HDR_BE |
+		  STATS_EN_BHIST | STATS_EN_BF);
+	isp_write(isp, VFE_MODULE_COLOR_EN,
+		  COLOR_EN_COLOR_CORRECT | COLOR_EN_RGB_LUT);
+	isp_write(isp, VFE_MODULE_ZOOM_EN,
+		  ZOOM_EN_CST | ZOOM_EN_SCALE_VID | ZOOM_EN_CROP_VID);
+	isp_write(isp, VFE_CORE_CFG, pattern);
+	isp_write(isp, VFE_DSP_TO_SEL, 0);
+
+	/* CAMIF */
+	isp_write(isp, VFE_CAMIF_CMD, CMD_CLEAR_CAMIF_STATUS);
+	isp_write(isp, VFE_CAMIF_CFG,
+		  CFG_VFE_OUTPUT_EN | CFG_BUS_OUTPUT_EN | CFG_RAW_CROP_EN);
+	isp_write(isp, VFE_CAMIF_LINE_SKIP_PATTERN, 0);
+	isp_write(isp, VFE_CAMIF_PIXEL_SKIP_PATTERN, 0);
+	isp_write(isp, VFE_CAMIF_SKIP_PERIOD, 0xf0f);
+	isp_write(isp, VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN, 1);
+	isp_write(isp, VFE_CAMIF_EPOCH_IRQ, (in_h / 2) << 16 | ISP_EPOCH_LINE);
+	isp_write(isp, VFE_CAMIF_RAW_CROP_WIDTH_CFG, 0);
+	isp_write(isp, VFE_CAMIF_RAW_CROP_HEIGHT_CFG, 0);
+
+	/* Fixed part of the blocks set up by the parameters */
+	isp_write(isp, VFE_DEMUX_CFG, 1);
+	isp_write(isp, VFE_DEMUX_EVEN_CFG, demux_even);
+	isp_write(isp, VFE_DEMUX_ODD_CFG, demux_odd);
+	isp_write(isp, VFE_BLACK_LEVEL_THR_0, 0);
+	isp_write(isp, VFE_BLACK_LEVEL_THR_1, 0);
+	isp_write(isp, VFE_DEMOSAIC_CFG, 0x100);
+	isp_write(isp, VFE_WB_OFFSET_0, 0);
+	isp_write(isp, VFE_WB_OFFSET_1, 0);
+	isp_write(isp, VFE_DEMOSAIC_CLASSIFIER_CFG, 0x8000);
+	isp_write(isp, VFE_DEMOSAIC_INTERP_CFG, 0x8000066);
+	for (i = 0; i < 6; i++)
+		isp_write(isp, VFE_STATS_BF_SCALE(i), 0);
+
+	/* Scaler, separate for luma and for the chroma at half the size */
+	isp_write(isp, VFE_SCALE_VID_Y_CFG, 0x00000003);
+	isp_write(isp, VFE_SCALE_VID_Y_H_IMAGE_SIZE_CFG,
+		  ((out_w - 1) << 16) | (in_w - 1));
+	isp_write(isp, VFE_SCALE_VID_Y_H_PHASE_CFG,
+		  isp_scaler_phase_cfg(in_w, out_w));
+	isp_write(isp, VFE_SCALE_VID_Y_H_STRIPE_CFG_0, 0);
+	isp_write(isp, VFE_SCALE_VID_Y_H_STRIPE_CFG_1, 0);
+	isp_write(isp, VFE_SCALE_VID_Y_H_PAD_CFG, in_w - 1);
+	isp_write(isp, VFE_SCALE_VID_Y_V_IMAGE_SIZE_CFG,
+		  ((out_h - 1) << 16) | (in_h - 1));
+	isp_write(isp, VFE_SCALE_VID_Y_V_PHASE_CFG,
+		  isp_scaler_phase_cfg(in_h, out_h));
+	isp_write(isp, VFE_SCALE_VID_Y_V_STRIPE_CFG_0, 0);
+	isp_write(isp, VFE_SCALE_VID_Y_V_STRIPE_CFG_1, 0);
+	isp_write(isp, VFE_SCALE_VID_Y_V_PAD_CFG, in_h - 1);
+
+	isp_write(isp, VFE_SCALE_VID_C_CFG, 0x00000003);
+	isp_write(isp, VFE_SCALE_VID_C_H_IMAGE_SIZE_CFG,
+		  (((out_w / 2) - 1) << 16) | (in_w - 1));
+	isp_write(isp, VFE_SCALE_VID_C_H_PHASE_CFG,
+		  isp_scaler_phase_cfg(in_w, out_w / 2));
+	isp_write(isp, VFE_SCALE_VID_C_H_STRIPE_CFG_0, 0);
+	isp_write(isp, VFE_SCALE_VID_C_H_STRIPE_CFG_1, 0);
+	isp_write(isp, VFE_SCALE_VID_C_H_PAD_CFG, in_w - 1);
+	isp_write(isp, VFE_SCALE_VID_C_V_IMAGE_SIZE_CFG,
+		  (((out_h / 2) - 1) << 16) | (in_h - 1));
+	isp_write(isp, VFE_SCALE_VID_C_V_PHASE_CFG,
+		  isp_scaler_phase_cfg(in_h, out_h / 2));
+	isp_write(isp, VFE_SCALE_VID_C_V_STRIPE_CFG_0, 0);
+	isp_write(isp, VFE_SCALE_VID_C_V_STRIPE_CFG_1, 0);
+	isp_write(isp, VFE_SCALE_VID_C_V_PAD_CFG, in_h - 1);
+
+	/* Crop, rounding and clamping to 8 bit */
+	isp_write(isp, VFE_FULL_OUT_Y_CROP_RND_CLAMP_CFG, 0x00000e00);
+	isp_write(isp, VFE_FULL_OUT_Y_CROP_LINE_CFG,
+		  (crop->top << 16) | (crop->top + crop->height - 1));
+	isp_write(isp, VFE_FULL_OUT_Y_CROP_PIXEL_CFG,
+		  (crop->left << 16) | (crop->left + crop->width - 1));
+	isp_write(isp, VFE_FULL_OUT_Y_CH0_CLAMP_CFG, 0x0ff00000);
+	isp_write(isp, VFE_FULL_OUT_Y_CH0_ROUND_CFG, 0x00000016);
+
+	isp_write(isp, VFE_FULL_OUT_C_CROP_RND_CLAMP_CFG, 0x00000e00);
+	isp_write(isp, VFE_FULL_OUT_C_CROP_LINE_CFG,
+		  ((crop->top / 2) << 16) | (((crop->top + crop->height) / 2) - 1));
+	isp_write(isp, VFE_FULL_OUT_C_CROP_PIXEL_CFG,
+		  (crop->left << 16) | (crop->left + crop->width - 1));
+	isp_write(isp, VFE_FULL_OUT_C_CH0_CLAMP_CFG, 0x0ff00000);
+	isp_write(isp, VFE_FULL_OUT_C_CH0_ROUND_CFG, 0x00000017);
+}
+
+/*
+ * vfe170_isp_start - Set up the pipeline for a new stream
+ * @line: PIX line
+ *
+ * Starts with neutral settings and the first parameters queued so far.
+ */
+void vfe170_isp_start(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe170_isp *isp = vfe->isp;
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+
+	isp->sequence = ~0;
+	reinit_completion(&isp->drained);
+
+	isp_configure(isp);
+	for (i = 0; i < ARRAY_SIZE(isp_blocks); i++)
+		isp_apply_default(isp, i);
+	isp_next_params(isp, 0);
+
+	isp_stats_wm_start(isp);
+	isp->streaming = true;
+	isp_stats_fill(isp);
+
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
+/*
+ * vfe170_isp_disable - Turn off the pipeline from the next frame on
+ * @vfe: VFE device
+ *
+ * Called with the output lock held.
+ */
+void vfe170_isp_disable(struct vfe_device *vfe)
+{
+	struct vfe170_isp *isp = vfe->isp;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(isp_stats_outputs); i++)
+		isp_write(isp, VFE_BUS_WM_CFG(isp_stats_outputs[i].wm), 0);
+
+	isp_write(isp, VFE_CAMIF_CFG, 0);
+	isp_write(isp, VFE_MODULE_LENS_EN, 0);
+	isp_write(isp, VFE_MODULE_STATS_EN, 0);
+	isp_write(isp, VFE_MODULE_COLOR_EN, 0);
+	isp_write(isp, VFE_MODULE_ZOOM_EN, 0);
+}
+
+/*
+ * vfe170_isp_drain - Stop feeding the hardware with buffers
+ * @vfe: VFE device
+ * @wait: Wait for the ones it already has
+ */
+void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
+{
+	struct vfe170_isp *isp = vfe->isp;
+	unsigned long flags;
+	bool busy;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	isp->streaming = false;
+	busy = isp->active[0];
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (wait && busy &&
+	    !wait_for_completion_timeout(&isp->drained,
+					 msecs_to_jiffies(ISP_DRAIN_TIMEOUT_MS)))
+		dev_warn(vfe->camss->dev, "VFE%u: statistics did not complete\n",
+			 vfe->id);
+}
+
+/*
+ * vfe170_isp_stopped - Take back the buffers the hardware did not fill
+ * @vfe: VFE device
+ */
+void vfe170_isp_stopped(struct vfe_device *vfe)
+{
+	struct vfe170_isp *isp = vfe->isp;
+	unsigned long flags;
+	int slot;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	for (slot = ISP_STATS_ACTIVE - 1; slot >= 0; slot--) {
+		if (!isp->active[slot])
+			continue;
+
+		list_add(&isp->active[slot]->queue, &isp->stats.pending);
+		isp->active[slot] = NULL;
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
+/* -----------------------------------------------------------------------------
+ * Video nodes
+ */
+
+static struct isp_params_buffer *to_params_buffer(struct vb2_buffer *vb)
+{
+	return container_of(to_vb2_v4l2_buffer(vb), struct isp_params_buffer, vb);
+}
+
+static struct isp_stats_buffer *to_stats_buffer(struct vb2_buffer *vb)
+{
+	return container_of(to_vb2_v4l2_buffer(vb), struct isp_stats_buffer, vb);
+}
+
+static int isp_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
+			   unsigned int *num_planes, unsigned int sizes[],
+			   struct device *alloc_devs[])
+{
+	struct isp_node *node = vb2_get_drv_priv(q);
+
+	if (*num_planes)
+		return *num_planes != 1 || sizes[0] < node->size ? -EINVAL : 0;
+
+	*num_planes = 1;
+	sizes[0] = node->size;
+
+	return 0;
+}
+
+static int isp_params_buf_init(struct vb2_buffer *vb)
+{
+	struct isp_params_buffer *buf = to_params_buffer(vb);
+
+	buf->config = kvmalloc(ISP_PARAMS_SIZE, GFP_KERNEL);
+
+	return buf->config ? 0 : -ENOMEM;
+}
+
+static void isp_params_buf_cleanup(struct vb2_buffer *vb)
+{
+	kvfree(to_params_buffer(vb)->config);
+}
+
+static int isp_params_buf_prepare(struct vb2_buffer *vb)
+{
+	struct isp_node *node = vb2_get_drv_priv(vb->vb2_queue);
+	struct isp_params_buffer *buf = to_params_buffer(vb);
+	struct v4l2_isp_params_buffer *config = buf->config;
+	struct device *dev = node->isp->vfe->camss->dev;
+	const struct v4l2_isp_block_header *header;
+	size_t offset;
+	int ret;
+
+	ret = v4l2_isp_params_validate_buffer_size(dev, vb, ISP_PARAMS_SIZE);
+	if (ret)
+		return ret;
+
+	/* Check what is going to be used, userspace can still write its copy */
+	memcpy(config, vb2_plane_vaddr(vb, 0), vb2_get_plane_payload(vb, 0));
+
+	ret = v4l2_isp_params_validate_buffer(dev, vb, config, isp_params_info,
+					      ARRAY_SIZE(isp_params_info));
+	if (ret)
+		return ret;
+
+	for (offset = 0; offset < config->data_size; offset += header->size) {
+		const struct isp_block *block;
+
+		header = (const void *)&config->data[offset];
+		block = &isp_blocks[header->type];
+
+		if (!(header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) &&
+		    block->fits && !block->fits(isp_input(node->isp), header)) {
+			dev_dbg(dev, "ISP parameters of type %u do not fit the image size\n",
+				header->type);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
+static void isp_params_buf_queue(struct vb2_buffer *vb)
+{
+	struct isp_node *node = vb2_get_drv_priv(vb->vb2_queue);
+	spinlock_t *lock = &node->isp->vfe->output_lock;
+	unsigned long flags;
+
+	spin_lock_irqsave(lock, flags);
+	list_add_tail(&to_params_buffer(vb)->queue, &node->pending);
+	spin_unlock_irqrestore(lock, flags);
+}
+
+static void isp_params_stop_streaming(struct vb2_queue *q)
+{
+	struct isp_node *node = vb2_get_drv_priv(q);
+	spinlock_t *lock = &node->isp->vfe->output_lock;
+	struct isp_params_buffer *buf, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(lock, flags);
+	list_for_each_entry_safe(buf, tmp, &node->pending, queue) {
+		list_del(&buf->queue);
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+	}
+	spin_unlock_irqrestore(lock, flags);
+}
+
+static const struct vb2_ops isp_params_queue_ops = {
+	.queue_setup = isp_queue_setup,
+	.buf_init = isp_params_buf_init,
+	.buf_cleanup = isp_params_buf_cleanup,
+	.buf_prepare = isp_params_buf_prepare,
+	.buf_queue = isp_params_buf_queue,
+	.stop_streaming = isp_params_stop_streaming,
+};
+
+static int isp_stats_buf_init(struct vb2_buffer *vb)
+{
+	struct isp_stats_buffer *buf = to_stats_buffer(vb);
+	struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, 0);
+
+	buf->addr = sg_dma_address(sgt->sgl);
+	buf->vaddr = vb2_plane_vaddr(vb, 0);
+
+	return buf->vaddr ? 0 : -EINVAL;
+}
+
+static int isp_stats_buf_prepare(struct vb2_buffer *vb)
+{
+	if (vb2_plane_size(vb, 0) < ISP_STATS_SIZE)
+		return -EINVAL;
+
+	vb2_set_plane_payload(vb, 0, ISP_STATS_SIZE);
+
+	return 0;
+}
+
+static void isp_stats_buf_finish(struct vb2_buffer *vb)
+{
+	struct isp_node *node = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (vb->state == VB2_BUF_STATE_DONE)
+		isp_stats_finish(node->isp, to_stats_buffer(vb));
+}
+
+static void isp_stats_buf_queue(struct vb2_buffer *vb)
+{
+	struct isp_node *node = vb2_get_drv_priv(vb->vb2_queue);
+	struct vfe170_isp *isp = node->isp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&isp->vfe->output_lock, flags);
+	list_add_tail(&to_stats_buffer(vb)->queue, &node->pending);
+	if (isp->streaming)
+		isp_stats_fill(isp);
+	spin_unlock_irqrestore(&isp->vfe->output_lock, flags);
+}
+
+static bool isp_stats_idle(struct vfe170_isp *isp)
+{
+	unsigned long flags;
+	bool idle;
+
+	spin_lock_irqsave(&isp->vfe->output_lock, flags);
+	idle = !isp->active[0];
+	spin_unlock_irqrestore(&isp->vfe->output_lock, flags);
+
+	return idle;
+}
+
+static void isp_stats_stop_streaming(struct vb2_queue *q)
+{
+	struct isp_node *node = vb2_get_drv_priv(q);
+	struct vfe170_isp *isp = node->isp;
+	struct isp_stats_buffer *buf, *tmp;
+	unsigned long flags;
+	LIST_HEAD(pending);
+	bool idle;
+
+	spin_lock_irqsave(&isp->vfe->output_lock, flags);
+	list_splice_init(&node->pending, &pending);
+	spin_unlock_irqrestore(&isp->vfe->output_lock, flags);
+
+	list_for_each_entry_safe(buf, tmp, &pending, queue) {
+		list_del(&buf->queue);
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+	}
+
+	/* The image can go on, its next frames fill the buffers in use */
+	if (read_poll_timeout(isp_stats_idle, idle, idle, 5000,
+			      ISP_DRAIN_TIMEOUT_MS * USEC_PER_MSEC, false, isp))
+		dev_warn(isp->vfe->camss->dev,
+			 "VFE%u: statistics did not complete\n", isp->vfe->id);
+}
+
+static const struct vb2_ops isp_stats_queue_ops = {
+	.queue_setup = isp_queue_setup,
+	.buf_init = isp_stats_buf_init,
+	.buf_prepare = isp_stats_buf_prepare,
+	.buf_finish = isp_stats_buf_finish,
+	.buf_queue = isp_stats_buf_queue,
+	.stop_streaming = isp_stats_stop_streaming,
+};
+
+static int isp_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
+{
+	strscpy(cap->driver, "qcom-camss", sizeof(cap->driver));
+	strscpy(cap->card, "Qualcomm Camera Subsystem", sizeof(cap->card));
+
+	return 0;
+}
+
+static int isp_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+{
+	struct isp_node *node = video_drvdata(file);
+
+	if (f->index || f->type != node->queue.type)
+		return -EINVAL;
+
+	f->pixelformat = node->format;
+
+	return 0;
+}
+
+static int isp_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct isp_node *node = video_drvdata(file);
+
+	if (f->type != node->queue.type)
+		return -EINVAL;
+
+	f->fmt.meta = (struct v4l2_meta_format) {
+		.dataformat = node->format,
+		.buffersize = node->size,
+	};
+
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops isp_ioctl_ops = {
+	.vidioc_querycap = isp_querycap,
+	.vidioc_enum_fmt_meta_out = isp_enum_fmt,
+	.vidioc_g_fmt_meta_out = isp_g_fmt,
+	.vidioc_s_fmt_meta_out = isp_g_fmt,
+	.vidioc_try_fmt_meta_out = isp_g_fmt,
+	.vidioc_enum_fmt_meta_cap = isp_enum_fmt,
+	.vidioc_g_fmt_meta_cap = isp_g_fmt,
+	.vidioc_s_fmt_meta_cap = isp_g_fmt,
+	.vidioc_try_fmt_meta_cap = isp_g_fmt,
+	.vidioc_reqbufs = vb2_ioctl_reqbufs,
+	.vidioc_create_bufs = vb2_ioctl_create_bufs,
+	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+	.vidioc_querybuf = vb2_ioctl_querybuf,
+	.vidioc_qbuf = vb2_ioctl_qbuf,
+	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
+	.vidioc_streamon = vb2_ioctl_streamon,
+	.vidioc_streamoff = vb2_ioctl_streamoff,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+};
+
+static const struct v4l2_file_operations isp_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = video_ioctl2,
+	.open = v4l2_fh_open,
+	.release = vb2_fop_release,
+	.poll = vb2_fop_poll,
+	.mmap = vb2_fop_mmap,
+};
+
+/* There is only one format */
+static int isp_link_validate(struct media_link *link)
+{
+	return 0;
+}
+
+static const struct media_entity_operations isp_media_ops = {
+	.link_validate = isp_link_validate,
+};
+
+static void isp_node_release(struct video_device *vdev)
+{
+	struct isp_node *node = video_get_drvdata(vdev);
+	struct camss *camss = node->isp->vfe->camss;
+
+	media_entity_cleanup(&vdev->entity);
+	mutex_destroy(&node->lock);
+
+	if (atomic_dec_and_test(&camss->ref_count))
+		camss_delete(camss);
+}
+
+static int isp_node_register(struct vfe170_isp *isp, struct isp_node *node,
+			     const char *name, struct v4l2_device *v4l2_dev)
+{
+	struct camss *camss = isp->vfe->camss;
+	struct video_device *vdev = &node->vdev;
+	struct vb2_queue *q = &node->queue;
+	bool output = node == &isp->params;
+	struct media_entity *pix = &isp->line->subdev.entity;
+	int ret;
+
+	node->isp = isp;
+	mutex_init(&node->lock);
+	INIT_LIST_HEAD(&node->pending);
+
+	q->type = output ? V4L2_BUF_TYPE_META_OUTPUT : V4L2_BUF_TYPE_META_CAPTURE;
+	q->io_modes = VB2_MMAP | VB2_DMABUF;
+	q->drv_priv = node;
+	q->lock = &node->lock;
+	q->dev = camss->dev;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+	if (output) {
+		q->ops = &isp_params_queue_ops;
+		q->mem_ops = &vb2_vmalloc_memops;
+		q->buf_struct_size = sizeof(struct isp_params_buffer);
+	} else {
+		q->ops = &isp_stats_queue_ops;
+		q->mem_ops = &vb2_dma_sg_memops;
+		q->buf_struct_size = sizeof(struct isp_stats_buffer);
+	}
+	ret = vb2_queue_init(q);
+	if (ret)
+		goto error_mutex;
+
+	node->pad.flags = output ? MEDIA_PAD_FL_SOURCE : MEDIA_PAD_FL_SINK;
+	ret = media_entity_pads_init(&vdev->entity, 1, &node->pad);
+	if (ret)
+		goto error_mutex;
+
+	snprintf(vdev->name, sizeof(vdev->name), "msm_vfe%u_pix_%s",
+		 isp->vfe->id, name);
+	vdev->entity.ops = &isp_media_ops;
+	vdev->fops = &isp_fops;
+	vdev->ioctl_ops = &isp_ioctl_ops;
+	vdev->release = isp_node_release;
+	vdev->v4l2_dev = v4l2_dev;
+	vdev->vfl_dir = output ? VFL_DIR_TX : VFL_DIR_RX;
+	vdev->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_IO_MC |
+			    (output ? V4L2_CAP_META_OUTPUT : V4L2_CAP_META_CAPTURE);
+	vdev->queue = q;
+	vdev->lock = &node->lock;
+	video_set_drvdata(vdev, node);
+
+	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	if (ret)
+		goto error_entity;
+
+	atomic_inc(&camss->ref_count);
+
+	if (output)
+		ret = media_create_pad_link(&vdev->entity, 0, pix,
+					    MSM_VFE_PAD_PARAMS, 0);
+	else
+		ret = media_create_pad_link(pix, MSM_VFE_PAD_STATS,
+					    &vdev->entity, 0, 0);
+	if (ret)
+		vb2_video_unregister_device(vdev);
+
+	return ret;
+
+error_entity:
+	media_entity_cleanup(&vdev->entity);
+error_mutex:
+	mutex_destroy(&node->lock);
+
+	return ret;
+}
+
+/*
+ * vfe170_isp_register - Register the nodes for parameters and statistics
+ * @vfe: VFE device
+ * @v4l2_dev: V4L2 device
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int vfe170_isp_register(struct vfe_device *vfe, struct v4l2_device *v4l2_dev)
+{
+	struct device *dev = vfe->camss->dev;
+	struct vfe170_isp *isp;
+	int ret;
+
+	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
+	if (!isp)
+		return -ENOMEM;
+
+	isp->vfe = vfe;
+	isp->line = &vfe->line[VFE_LINE_PIX];
+	init_completion(&isp->drained);
+
+	isp->params.format = V4L2_META_FMT_QCOM_VFE170_PARAMS;
+	isp->params.size = ISP_PARAMS_SIZE;
+	ret = isp_node_register(isp, &isp->params, "params", v4l2_dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to register ISP parameters\n");
+
+	isp->stats.format = V4L2_META_FMT_QCOM_VFE170_STATS;
+	isp->stats.size = ISP_STATS_SIZE;
+	ret = isp_node_register(isp, &isp->stats, "stats", v4l2_dev);
+	if (ret) {
+		vb2_video_unregister_device(&isp->params.vdev);
+		return dev_err_probe(dev, ret, "Failed to register ISP statistics\n");
+	}
+
+	vfe->isp = isp;
+
+	return 0;
+}
+
+void vfe170_isp_unregister(struct vfe_device *vfe)
+{
+	struct vfe170_isp *isp = vfe->isp;
+
+	if (!isp)
+		return;
+
+	vb2_video_unregister_device(&isp->params.vdev);
+	vb2_video_unregister_device(&isp->stats.vdev);
+}
