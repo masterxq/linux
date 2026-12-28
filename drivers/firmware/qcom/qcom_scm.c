@@ -123,6 +123,7 @@ enum qcom_scm_qseecom_tz_cmd_app {
 	QSEECOM_TZ_CMD_APP_START		= 1,
 	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+	QSEECOM_TZ_CMD_LOAD_SERVICES		= 7,
 };
 
 enum qcom_scm_qseecom_tz_cmd_listener {
@@ -2520,6 +2521,28 @@ int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load);
+
+/**
+ * qcom_scm_qseecom_services_load() - Load the QSEE services library.
+ * @img:     Image in TZ memory, as for qcom_scm_qseecom_app_load().
+ * @mdt_len: Length of the .mdt part.
+ * @img_len: Total length of the image.
+ *
+ * Applications are linked against this library ("cmnlib" for 32-bit ones). It
+ * stays loaded until reboot. On some platforms the bootloader has loaded it
+ * already; the secure world then rejects the image.
+ *
+ * Return: Zero on success, -EIO if the secure world rejects the image, another
+ * negative errno on failure.
+ */
+int qcom_scm_qseecom_services_load(void *img, size_t mdt_len, size_t img_len)
+{
+	struct qcom_scm_qseecom_resp res = {};
+
+	return qcom_scm_qseecom_load_image(QSEECOM_TZ_CMD_LOAD_SERVICES, img,
+					   mdt_len, img_len, &res);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_services_load);
 
 /**
  * qcom_scm_qseecom_app_shutdown() - Unload a QSEE app.
