@@ -106,9 +106,16 @@ static int __nci_request(struct nci_dev *ndev,
 
 	reinit_completion(&ndev->req_completion);
 	req(ndev, opt);
-	completion_rc =
-		wait_for_completion_interruptible_timeout(&ndev->req_completion,
-							  timeout);
+
+	/* A killed process still has to switch off what it used */
+	if (current->flags & PF_EXITING)
+		completion_rc =
+			wait_for_completion_timeout(&ndev->req_completion,
+						    timeout);
+	else
+		completion_rc =
+			wait_for_completion_interruptible_timeout(&ndev->req_completion,
+								  timeout);
 
 	pr_debug("wait_for_completion return %ld\n", completion_rc);
 
@@ -127,7 +134,7 @@ static int __nci_request(struct nci_dev *ndev,
 			break;
 		}
 	} else {
-		pr_err("wait_for_completion_interruptible_timeout failed %ld\n",
+		pr_err("waiting for the controller failed %ld\n",
 		       completion_rc);
 
 		rc = ((completion_rc == 0) ? (-ETIMEDOUT) : (completion_rc));
