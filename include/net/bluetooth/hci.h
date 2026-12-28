@@ -375,6 +375,17 @@ enum {
 	 */
 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
 
+	/* When this quirk is set, the links stay up over a system suspend as
+	 * long as the controller may wake the system. This is intended for
+	 * controllers that stay powered, keep their links without the host and
+	 * wake it when they have something to deliver. Page scan goes on as
+	 * well; LE scans, discovery and advertising are paused as usual.
+	 *
+	 * This quirk can be set before hci_register_dev is called or
+	 * during the hdev->setup vendor callback.
+	 */
+	HCI_QUIRK_KEEP_LINKS_ON_SUSPEND,
+
 	__HCI_NUM_QUIRKS,
 };
 

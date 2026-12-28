@@ -7013,11 +7013,38 @@ static int hci_pause_scan_sync(struct hci_dev *hdev)
 	return 0;
 }
 
+/* Pause everything that searches for LE devices, but keep the page scan */
+static void hci_pause_le_scan_sync(struct hci_dev *hdev)
+{
+	struct hci_conn *conn;
+
+	if (hdev->scanning_paused)
+		return;
+
+	hci_scan_disable_sync(hdev);
+
+	hdev->scanning_paused = true;
+
+	/* The controller scans for the peer while it initiates a connection */
+	rcu_read_lock();
+	conn = hci_lookup_le_connect(hdev);
+	if (conn)
+		conn = hci_conn_get(conn);
+	rcu_read_unlock();
+
+	if (conn) {
+		hci_abort_conn_sync(hdev, conn, HCI_ERROR_REMOTE_POWER_OFF);
+		hci_conn_put(conn);
+	}
+}
+
 /* This function performs the HCI suspend procedures in the follow order:
  *
  * Pause discovery (active scanning/inquiry)
  * Pause Directed Advertising/Advertising
  * Pause Scanning (passive scanning in case discovery was not active)
+ * If the links stay up over the suspend, set suspend_status to
+ * BT_SUSPEND_CONFIGURE_WAKE and leave the rest as it is, otherwise:
  * Disconnect all connections
  * Set suspend_status to BT_SUSPEND_DISCONNECT if hdev cannot wakeup
  * otherwise:
@@ -7045,6 +7072,13 @@ int hci_suspend_sync(struct hci_dev *hdev)
 
 	/* Suspend monitor filters */
 	hci_suspend_monitor_sync(hdev);
+
+	/* The controller keeps the links and wakes the host by itself */
+	if (hci_suspend_keeps_links(hdev)) {
+		hci_pause_le_scan_sync(hdev);
+		hdev->suspend_state = BT_SUSPEND_CONFIGURE_WAKE;
+		return 0;
+	}
 
 	/* Prevent disconnects from causing scanning to be re-enabled */
 	hci_pause_scan_sync(hdev);

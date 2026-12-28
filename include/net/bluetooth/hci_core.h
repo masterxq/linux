@@ -1790,6 +1790,14 @@ void hci_unregister_dev(struct hci_dev *hdev);
 void hci_release_dev(struct hci_dev *hdev);
 int hci_register_suspend_notifier(struct hci_dev *hdev);
 int hci_unregister_suspend_notifier(struct hci_dev *hdev);
+
+/* Whether a system suspend leaves the links of the controller alone */
+static inline bool hci_suspend_keeps_links(struct hci_dev *hdev)
+{
+	return hci_test_quirk(hdev, HCI_QUIRK_KEEP_LINKS_ON_SUSPEND) &&
+	       hdev->wakeup && hdev->wakeup(hdev);
+}
+
 int hci_suspend_dev(struct hci_dev *hdev);
 int hci_resume_dev(struct hci_dev *hdev);
 int __hci_reset_dev(struct hci_dev *hdev, u8 hw_err_code);

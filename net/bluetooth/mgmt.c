@@ -10480,7 +10480,7 @@ void mgmt_device_disconnected(struct hci_dev *hdev, bdaddr_t *bdaddr,
 	ev.reason = reason;
 
 	/* Report disconnects due to suspend */
-	if (hdev->suspended)
+	if (hdev->suspended && !hci_suspend_keeps_links(hdev))
 		ev.reason = MGMT_DEV_DISCONN_LOCAL_HOST_SUSPEND;
 
 	mgmt_event(MGMT_EV_DEVICE_DISCONNECTED, hdev, &ev, sizeof(ev), sk);
