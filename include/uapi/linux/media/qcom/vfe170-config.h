@@ -692,25 +692,26 @@ struct vfe170_stats_hist {
  * The fields are those of the hardware, the masks and shifts below give the
  * valid bits.
  *
+ * @h_luma_lo: Sum of the input of the horizontal filter, bits 31:0
+ * @h_luma_hi: Bits 4:0: bits 36:32 of the sum, bits 29:7: number of samples in
+ *	the sums
  * @h_sharpness_lo: Sum of the horizontal filter output, bits 31:0
- * @h_sharpness_hi: Bits 4:0: bits 36:32 of the sum, bits 29:7: number of
- *	samples in the sum
- * @h_luma_lo: Sum of the input, bits 31:0
- * @h_luma_hi: Bits 7:0: bits 39:32 of the sum, bits 29:22: number of the region
+ * @h_sharpness_hi: Bits 7:0: bits 39:32 of the sum, bits 29:22: number of the
+ *	region
+ * @v_luma_lo: Sum of the input of the vertical filter, bits 31:0
+ * @v_luma_hi: As @h_luma_hi
  * @v_sharpness_lo: Sum of the vertical filter output, bits 31:0
- * @v_sharpness_hi: As @h_sharpness_hi
- * @v_luma_lo: Sum of the input, bits 31:0
- * @v_luma_hi: Bits 7:0: bits 39:32 of the sum
+ * @v_sharpness_hi: Bits 7:0: bits 39:32 of the sum
  */
 struct vfe170_focus_result {
-	__u32 h_sharpness_lo;
-	__u32 h_sharpness_hi;
 	__u32 h_luma_lo;
 	__u32 h_luma_hi;
-	__u32 v_sharpness_lo;
-	__u32 v_sharpness_hi;
+	__u32 h_sharpness_lo;
+	__u32 h_sharpness_hi;
 	__u32 v_luma_lo;
 	__u32 v_luma_hi;
+	__u32 v_sharpness_lo;
+	__u32 v_sharpness_hi;
 };
 
 /**
