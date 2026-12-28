@@ -20,8 +20,14 @@
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4400000>;
 
-		/* Estimate for a cold or aged battery, not measured yet */
-		factory-internal-resistance-micro-ohms = <200000>;
+		/*
+		 * Measured at 26 degC and 71 % between loads of 0.1 and 1.7 A
+		 * that lasted for 10 to 20 s, with the battery of a used phone.
+		 * The rise in the cold is an approximation, taken from the data
+		 * of the battery of another phone.
+		 */
+		factory-internal-resistance-micro-ohms = <235000>;
+		resistance-temp-table = <25 100>, <10 151>, <0 243>, <(-10) 547>;
 
 		/* Limit of the switching charger, Dash Charge bypasses it */
 		constant-charge-current-max-microamp = <1950000>;
