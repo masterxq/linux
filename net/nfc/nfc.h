@@ -41,6 +41,10 @@ struct nfc_sock_list {
 #define to_rawsock_sk(_tx_work) \
 	((struct sock *) container_of(_tx_work, struct nfc_rawsock, tx_work))
 
+int cesock_init(void);
+void cesock_exit(void);
+void nfc_ce_detach(struct nfc_dev *dev, int err);
+
 struct nfc_llcp_sdp_tlv;
 
 void nfc_llcp_mac_is_down(struct nfc_dev *dev);

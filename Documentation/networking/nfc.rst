@@ -130,3 +130,31 @@ commands and their responses.
 The first received package is the response to the first sent package and so
 on. In order to allow valid "empty" responses, every data received has a NULL
 header of 1 byte.
+
+Card emulation
+--------------
+
+A device whose driver supports it can act as a contactless card (ISO-DEP on
+NFC-A) that is implemented by a program. The program creates a socket of type
+SOCK_SEQPACKET and protocol NFC_SOCKPROTO_CE, which needs CAP_NET_ADMIN, and
+binds it to the device, with nfc_protocol set to NFC_PROTO_ISO14443 and
+target_idx to 0.
+
+The device listens for readers from 'bind' until the socket is closed. It has to
+be powered, can have only one such socket, and neither polls nor accepts
+START_POLL meanwhile. 'bind' fails with EBUSY if the device is in use or if the
+controller already routes readers to a secure element.
+
+The first byte of every received packet is its type:
+
+* NFC_CE_MSG_ACTIVATED - a reader selected the card, a session begins
+* NFC_CE_MSG_DATA - a command of the reader (APDU) follows
+* NFC_CE_MSG_DEACTIVATED - the session is over
+
+Every command is answered by sending one response, without a type byte. 'send'
+fails with ENOTCONN if there is no command to answer or if its session is over,
+so that a late response never reaches another reader. Commands and responses
+have at most NFC_CE_MAX_LEN bytes, longer commands are dropped.
+
+When the device is switched off, by DEV_DOWN or rfkill, or removed, the socket
+reports ENETDOWN or ENODEV and has to be closed.

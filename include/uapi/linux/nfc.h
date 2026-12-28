@@ -287,9 +287,21 @@ struct sockaddr_nfc_llcp {
 /* NFC socket protocols */
 #define NFC_SOCKPROTO_RAW	0
 #define NFC_SOCKPROTO_LLCP	1
-#define NFC_SOCKPROTO_MAX	2
+#define NFC_SOCKPROTO_CE	2
+#define NFC_SOCKPROTO_MAX	3
 
 #define NFC_HEADER_SIZE 1
+
+/*
+ * Card emulation, first byte of every packet received from a socket of type
+ * NFC_SOCKPROTO_CE. Packets sent to the socket have no such byte.
+ */
+#define NFC_CE_MSG_DATA		0	/* A command of the reader follows */
+#define NFC_CE_MSG_ACTIVATED	1	/* A reader selected the card */
+#define NFC_CE_MSG_DEACTIVATED	2	/* The reader or its field is gone */
+
+/* Largest command and response, without the first byte */
+#define NFC_CE_MAX_LEN		4096
 
 /*
  * Pseudo-header info for raw socket packets

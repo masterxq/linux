@@ -152,6 +152,9 @@ int nfc_dev_down(struct nfc_dev *dev)
 		goto error;
 	}
 
+	/* The card emulation ends with the device, also on rfkill */
+	nfc_ce_detach(dev, ENETDOWN);
+
 	if (dev->polling || dev->active_target) {
 		rc = -EBUSY;
 		goto error;
@@ -253,6 +256,11 @@ int nfc_stop_poll(struct nfc_dev *dev)
 
 	if (!dev->polling) {
 		rc = -EINVAL;
+		goto error;
+	}
+
+	if (dev->ce_sk) {
+		rc = -EBUSY;
 		goto error;
 	}
 
@@ -1079,6 +1087,7 @@ struct nfc_dev *nfc_allocate_device(const struct nfc_ops *ops,
 	dev->tx_headroom = tx_headroom;
 	dev->tx_tailroom = tx_tailroom;
 	INIT_LIST_HEAD(&dev->secure_elements);
+	spin_lock_init(&dev->ce_lock);
 
 	nfc_genl_data_init(&dev->genl_data);
 
@@ -1168,6 +1177,7 @@ void nfc_unregister_rfkill(struct nfc_dev *dev)
 		dev->rfkill = NULL;
 	}
 	dev->shutting_down = true;
+	nfc_ce_detach(dev, ENODEV);
 	device_unlock(&dev->dev);
 
 	if (rfk) {
@@ -1231,6 +1241,10 @@ static int __init nfc_init(void)
 	if (rc)
 		goto err_rawsock;
 
+	rc = cesock_init();
+	if (rc)
+		goto err_cesock;
+
 	rc = nfc_llcp_init();
 	if (rc)
 		goto err_llcp_sock;
@@ -1244,6 +1258,8 @@ static int __init nfc_init(void)
 err_af_nfc:
 	nfc_llcp_exit();
 err_llcp_sock:
+	cesock_exit();
+err_cesock:
 	rawsock_exit();
 err_rawsock:
 	nfc_genl_exit();
@@ -1256,6 +1272,7 @@ static void __exit nfc_exit(void)
 {
 	af_nfc_exit();
 	nfc_llcp_exit();
+	cesock_exit();
 	rawsock_exit();
 	nfc_genl_exit();
 	class_unregister(&nfc_class);

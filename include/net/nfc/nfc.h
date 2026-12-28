@@ -62,6 +62,9 @@ struct nfc_ops {
 			     struct sk_buff *skb, data_exchange_cb_t cb,
 			     void *cb_context);
 	int (*tm_send)(struct nfc_dev *dev, struct sk_buff *skb);
+	int (*ce_start)(struct nfc_dev *dev);
+	void (*ce_stop)(struct nfc_dev *dev);
+	int (*ce_send)(struct nfc_dev *dev, struct sk_buff *skb);
 	int (*check_presence)(struct nfc_dev *dev, struct nfc_target *target);
 	int (*fw_download)(struct nfc_dev *dev, const char *firmware_name);
 
@@ -177,6 +180,11 @@ struct nfc_dev {
 	bool polling;
 	struct nfc_target *active_target;
 	bool dep_link_up;
+
+	/* Card emulation: protects ce_sk and the state of its session */
+	spinlock_t ce_lock;
+	struct sock *ce_sk;
+
 	struct nfc_genl_data genl_data;
 	u32 supported_protocols;
 
@@ -290,6 +298,10 @@ int nfc_tm_activated(struct nfc_dev *dev, u32 protocol, u8 comm_mode,
 		     const u8 *gb, size_t gb_len);
 int nfc_tm_deactivated(struct nfc_dev *dev);
 int nfc_tm_data_received(struct nfc_dev *dev, struct sk_buff *skb);
+
+void nfc_ce_activated(struct nfc_dev *dev);
+void nfc_ce_deactivated(struct nfc_dev *dev);
+void nfc_ce_data_received(struct nfc_dev *dev, struct sk_buff *skb);
 
 void nfc_driver_failure(struct nfc_dev *dev, int err);
 
