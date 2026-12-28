@@ -13,12 +13,15 @@
  * SCO audio does not travel over HCI on this controller; btmtkstp_sco.c serves it through the
  * packet interface of the Bluetooth subsystem and presents it as HCI SCO packets.
  *
- * The controller address: if the controller reports none (zero or all ones), a stable
- * locally administered one derived from the serial number of the bootloader command line is
- * set (bdaddr_mode=1, default) or the device stays unconfigured until user space sets one
- * (bdaddr_mode=0, "btmgmt public-addr"). The address is never logged.
+ * The controller has no address of its own: after power-on it reports the same default on every
+ * device. The factory address comes from the bootloader (androidboot.btmacaddr on its command
+ * line); if that is missing or unusable, a stable locally administered one is derived from the
+ * serial number. The core sets it at every open, before the controller is used; without any
+ * address the device stays unconfigured. The address is never logged.
  */
 
+#include <linux/etherdevice.h>
+#include <linux/hex.h>
 #include <linux/jhash.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -36,8 +39,8 @@
 #define VERSION "0.3"
 
 static int bdaddr_mode = 1;
-module_param(bdaddr_mode, int, 0644);
-MODULE_PARM_DESC(bdaddr_mode, "controller without an address: 1 = set a stable locally administered one (default), 0 = stay unconfigured (btmgmt public-addr); 2 = always set the locally administered one");
+module_param(bdaddr_mode, int, 0444);
+MODULE_PARM_DESC(bdaddr_mode, "device address: 1 = from the bootloader, else a stable locally administered one (default), 2 = always the locally administered one, 0 = none, stay unconfigured (btmgmt public-addr)");
 
 static bool sleep_mode = true;
 module_param(sleep_mode, bool, 0644);
@@ -341,6 +344,25 @@ static bool btmtkstp_bootarg(const char *key, char *val, size_t len)
 	return false;
 }
 
+/*
+ * Factory address from the bootloader, "aa:bb:cc:dd:ee:ff". An unprogrammed device may hand over
+ * the default of the chip vendor, which is not unique either.
+ */
+static bool btmtkstp_factory_addr(bdaddr_t *ba)
+{
+	static const u8 default_oui[] = { 0x00, 0x00, 0x46 };
+	u8 mac[ETH_ALEN];
+	char buf[64];
+
+	if (!btmtkstp_bootarg("androidboot.btmacaddr=", buf, sizeof(buf)))
+		return false;
+	if (strlen(buf) != 3 * ETH_ALEN - 1 || !mac_pton(buf, mac) ||
+	    !is_valid_ether_addr(mac) || !memcmp(mac, default_oui, sizeof(default_oui)))
+		return false;
+	baswap(ba, (bdaddr_t *)mac);
+	return true;
+}
+
 /* stable locally administered address from the serial number (other salts than WLAN) */
 static bool btmtkstp_laa(bdaddr_t *ba)
 {
@@ -359,6 +381,31 @@ static bool btmtkstp_laa(bdaddr_t *ba)
 	ba->b[1] = h1;
 	ba->b[0] = h2;
 	return true;
+}
+
+/*
+ * The address the core sets after each setup. The quirk marks the one of the controller as
+ * invalid, so that the device stays unconfigured if there is none here.
+ */
+static void btmtkstp_init_bdaddr(struct device *dev, struct hci_dev *hdev)
+{
+	bdaddr_t ba;
+
+	hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
+	if (bdaddr_mode == 0) {
+		dev_info(dev, "no address set, unconfigured (btmgmt public-addr)\n");
+		return;
+	}
+	if (bdaddr_mode != 2 && btmtkstp_factory_addr(&ba)) {
+		dev_info(dev, "address from the bootloader\n");
+	} else if (btmtkstp_laa(&ba)) {
+		dev_info(dev, "stable locally administered address (%s)\n",
+			 bdaddr_mode == 2 ? "bdaddr_mode=2" : "none from the bootloader");
+	} else {
+		dev_warn(dev, "neither an address nor a serial number from the bootloader, unconfigured\n");
+		return;
+	}
+	bacpy(&hdev->public_addr, &ba);
 }
 
 /*
@@ -381,12 +428,8 @@ static int btmtkstp_set_sleep(struct hci_dev *hdev)
 
 static int btmtkstp_setup(struct hci_dev *hdev)
 {
-	static const bdaddr_t bdaddr_ones = {{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }};
 	struct hci_rp_read_local_version *ver;
-	struct hci_rp_read_bd_addr *rp;
 	struct sk_buff *skb;
-	bool invalid;
-	bdaddr_t ba;
 
 	/* the BT part was just switched on: start from a reset controller */
 	skb = __hci_cmd_sync(hdev, HCI_OP_RESET, 0, NULL, HCI_INIT_TIMEOUT);
@@ -417,37 +460,7 @@ static int btmtkstp_setup(struct hci_dev *hdev)
 	}
 	kfree_skb(skb);
 
-	skb = __hci_cmd_sync(hdev, HCI_OP_READ_BD_ADDR, 0, NULL, HCI_INIT_TIMEOUT);
-	if (IS_ERR(skb)) {
-		bt_dev_err(hdev, "reading the address failed: %ld", PTR_ERR(skb));
-		return PTR_ERR(skb);
-	}
-	if (skb->len < sizeof(*rp)) {
-		kfree_skb(skb);
-		return -EIO;
-	}
-	rp = (void *)skb->data;
-	bacpy(&ba, &rp->bdaddr);
-	kfree_skb(skb);
-	invalid = !bacmp(&ba, BDADDR_ANY) || !bacmp(&ba, &bdaddr_ones);
-
-	if (!invalid && bdaddr_mode != 2) {
-		bt_dev_info(hdev, "address from the controller");
-		return 0;
-	}
-	if (bdaddr_mode == 0) {
-		bt_dev_warn(hdev, "controller has no address, unconfigured (set one with btmgmt public-addr)");
-		hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
-		return 0;
-	}
-	if (!btmtkstp_laa(&ba)) {
-		bt_dev_warn(hdev, "no serial number for a locally administered address, unconfigured");
-		hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
-		return 0;
-	}
-	bt_dev_info(hdev, "%s: stable locally administered address",
-		    invalid ? "controller has no address" : "bdaddr_mode=2");
-	return btmtkstp_set_bdaddr(hdev, &ba);
+	return 0;
 }
 
 /* ---------------------------------------------------------------- probe */
@@ -509,6 +522,7 @@ static int btmtkstp_probe(struct platform_device *pdev)
 		hci_set_quirk(hdev, quirks[i]);
 		dev_info(dev, "quirk %d set (module parameter)\n", quirks[i]);
 	}
+	btmtkstp_init_bdaddr(dev, hdev);
 	SET_HCIDEV_DEV(hdev, dev);
 	platform_set_drvdata(pdev, bdev);
 
