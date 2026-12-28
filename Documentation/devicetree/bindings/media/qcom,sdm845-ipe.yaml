@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/qcom,sdm845-ipe.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm SDM845 Image Processing Engine (IPE)
+
+maintainers:
+  - masterxq <masterxq@users.noreply.github.com>
+
+description:
+  The image processing engine is the second part of the Titan 170 camera
+  subsystem. It reads the images of the camera interface from memory, reduces
+  noise, maps tones, corrects colours, sharpens and scales. Two cores are
+  controlled by a Cortex-A5 with its own firmware, the image control processor
+  (ICP). The Bayer processing segment (BPS) has to be powered, because the
+  firmware resets it at its start.
+
+properties:
+  compatible:
+    const: qcom,sdm845-ipe
+
+  reg:
+    items:
+      - description: Control registers of the processor
+      - description: Top level registers of the camera subsystem
+      - description: Network on chip of the camera subsystem
+
+  reg-names:
+    items:
+      - const: icp
+      - const: cpas
+      - const: camnoc
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 20
+
+  clock-names:
+    items:
+      - const: gcc_ahb
+      - const: gcc_axi
+      - const: slow_ahb
+      - const: fast_ahb
+      - const: soc_ahb
+      - const: cpas_ahb
+      - const: camnoc_axi
+      - const: icp
+      - const: ipe0_ahb
+      - const: ipe0_areg
+      - const: ipe0_axi
+      - const: ipe0
+      - const: ipe1_ahb
+      - const: ipe1_areg
+      - const: ipe1_axi
+      - const: ipe1
+      - const: bps_ahb
+      - const: bps_areg
+      - const: bps_axi
+      - const: bps
+
+  interconnects:
+    maxItems: 2
+
+  interconnect-names:
+    items:
+      - const: config
+      - const: memory
+
+  iommus:
+    maxItems: 5
+
+  memory-region:
+    maxItems: 1
+    description:
+      Memory for the firmware, which is linked to address 0 of its address
+      space.
+
+  firmware-name:
+    maxItems: 1
+
+  operating-points-v2: true
+
+  opp-table:
+    type: object
+
+  power-domains:
+    maxItems: 5
+
+  power-domain-names:
+    items:
+      - const: top
+      - const: ipe0
+      - const: ipe1
+      - const: bps
+      - const: cx
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - clocks
+  - clock-names
+  - interconnects
+  - interconnect-names
+  - iommus
+  - memory-region
+  - operating-points-v2
+  - power-domains
+  - power-domain-names
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/qcom,camcc-sdm845.h>
+    #include <dt-bindings/clock/qcom,gcc-sdm845.h>
+    #include <dt-bindings/interconnect/qcom,sdm845.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/power/qcom-rpmpd.h>
+
+    video-processor@ac10000 {
+        compatible = "qcom,sdm845-ipe";
+        reg = <0x0ac10000 0x8000>,
+              <0x0ac40000 0x1000>,
+              <0x0ac42000 0x5000>;
+        reg-names = "icp", "cpas", "camnoc";
+
+        interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
+
+        clocks = <&gcc GCC_CAMERA_AHB_CLK>,
+                 <&gcc GCC_CAMERA_AXI_CLK>,
+                 <&clock_camcc CAM_CC_SLOW_AHB_CLK_SRC>,
+                 <&clock_camcc CAM_CC_FAST_AHB_CLK_SRC>,
+                 <&clock_camcc CAM_CC_SOC_AHB_CLK>,
+                 <&clock_camcc CAM_CC_CPAS_AHB_CLK>,
+                 <&clock_camcc CAM_CC_CAMNOC_AXI_CLK>,
+                 <&clock_camcc CAM_CC_ICP_CLK>,
+                 <&clock_camcc CAM_CC_IPE_0_AHB_CLK>,
+                 <&clock_camcc CAM_CC_IPE_0_AREG_CLK>,
+                 <&clock_camcc CAM_CC_IPE_0_AXI_CLK>,
+                 <&clock_camcc CAM_CC_IPE_0_CLK>,
+                 <&clock_camcc CAM_CC_IPE_1_AHB_CLK>,
+                 <&clock_camcc CAM_CC_IPE_1_AREG_CLK>,
+                 <&clock_camcc CAM_CC_IPE_1_AXI_CLK>,
+                 <&clock_camcc CAM_CC_IPE_1_CLK>,
+                 <&clock_camcc CAM_CC_BPS_AHB_CLK>,
+                 <&clock_camcc CAM_CC_BPS_AREG_CLK>,
+                 <&clock_camcc CAM_CC_BPS_AXI_CLK>,
+                 <&clock_camcc CAM_CC_BPS_CLK>;
+        clock-names = "gcc_ahb", "gcc_axi", "slow_ahb", "fast_ahb",
+                      "soc_ahb", "cpas_ahb", "camnoc_axi", "icp",
+                      "ipe0_ahb", "ipe0_areg", "ipe0_axi", "ipe0",
+                      "ipe1_ahb", "ipe1_areg", "ipe1_axi", "ipe1",
+                      "bps_ahb", "bps_areg", "bps_axi", "bps";
+
+        interconnects = <&gladiator_noc MASTER_APPSS_PROC 0
+                         &config_noc SLAVE_CAMERA_CFG 0>,
+                        <&mmss_noc MASTER_CAMNOC_SF 0
+                         &mem_noc SLAVE_EBI1 0>;
+        interconnect-names = "config", "memory";
+
+        iommus = <&apps_smmu 0x1020 0x8>,
+                 <&apps_smmu 0x1030 0x0>,
+                 <&apps_smmu 0x1040 0x8>,
+                 <&apps_smmu 0x1050 0x0>,
+                 <&apps_smmu 0x1078 0x2>;
+
+        memory-region = <&camera_mem>;
+        firmware-name = "qcom/sdm845/vendor/device/camera_icp.elf";
+
+        operating-points-v2 = <&ipe_opp_table>;
+
+        power-domains = <&clock_camcc TITAN_TOP_GDSC>,
+                        <&clock_camcc IPE_0_GDSC>,
+                        <&clock_camcc IPE_1_GDSC>,
+                        <&clock_camcc BPS_GDSC>,
+                        <&rpmhpd SDM845_CX>;
+        power-domain-names = "top", "ipe0", "ipe1", "bps", "cx";
+    };
