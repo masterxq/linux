@@ -66,6 +66,18 @@ enum isp_lut {
 	ISP_NUM_LUTS
 };
 
+#define ISP_NUM_BLOCKS			(VFE170_PARAMS_TONE_MAPPING + 1)
+
+/* The registers set by the parameters are all below this offset */
+#define ISP_NUM_REGS			(0x1000 / 4)
+
+/* Content of a block in the hardware */
+enum isp_block_state {
+	ISP_BLOCK_UNKNOWN,
+	ISP_BLOCK_DEFAULT,
+	ISP_BLOCK_PARAMS,
+};
+
 /* Setup of the statistics as reported along with them */
 struct isp_stats_setup {
 	struct vfe170_grid grid[2];
@@ -123,6 +135,13 @@ struct vfe170_isp {
 	u8 bank[ISP_NUM_LUTS];
 	u32 phase_map[VFE170_PHASE_MAP_SIZE];
 	bool phase_map_valid;
+	/* Values of the registers and those of them still to be written */
+	u32 reg[ISP_NUM_REGS];
+	DECLARE_BITMAP(reg_valid, ISP_NUM_REGS);
+	DECLARE_BITMAP(reg_dirty, ISP_NUM_REGS);
+	/* Last parameters of each block */
+	enum isp_block_state block_state[ISP_NUM_BLOCKS];
+	void *block_params[ISP_NUM_BLOCKS];
 	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
 	struct completion drained;
 	struct isp_stats_setup setup;
@@ -136,6 +155,29 @@ struct vfe170_isp {
 static void isp_write(struct vfe170_isp *isp, u32 reg, u32 val)
 {
 	writel_relaxed(val, isp->vfe->base + reg);
+}
+
+/* Set a register that takes effect with the register update */
+static void isp_set(struct vfe170_isp *isp, u32 reg, u32 val)
+{
+	unsigned int i = reg / 4;
+
+	if (test_bit(i, isp->reg_valid) && isp->reg[i] == val)
+		return;
+
+	isp->reg[i] = val;
+	__set_bit(i, isp->reg_valid);
+	__set_bit(i, isp->reg_dirty);
+}
+
+/* Write the registers that have changed */
+static void isp_write_changed(struct vfe170_isp *isp)
+{
+	unsigned int i;
+
+	for_each_set_bit(i, isp->reg_dirty, ISP_NUM_REGS)
+		isp_write(isp, i * 4, isp->reg[i]);
+	bitmap_zero(isp->reg_dirty, ISP_NUM_REGS);
 }
 
 /*
@@ -195,7 +237,7 @@ static void isp_linearization(struct vfe170_isp *isp, const void *block)
 	/* The bank applies to the LUT only, the knee points have no second set */
 	for (ch = 0; ch < VFE170_NUM_CH; ch++)
 		for (i = 0; i < VFE170_LIN_KNEES; i += 2)
-			isp_write(isp, regs[ch] + i * 2,
+			isp_set(isp, regs[ch] + i * 2,
 				  cfg->knee[ch][i] << 16 | cfg->knee[ch][i + 1]);
 
 	isp_dmi_start(isp, DMI_BLACK_LUT(bank));
@@ -205,14 +247,14 @@ static void isp_linearization(struct vfe170_isp *isp, const void *block)
 					cfg->base[ch][i]);
 	isp_dmi_end(isp);
 
-	isp_write(isp, VFE_BLACK_CFG, bank);
+	isp_set(isp, VFE_BLACK_CFG, bank);
 }
 
 static void isp_black_level(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_black_level *cfg = block;
 
-	isp_write(isp, VFE_BLACK_LEVEL_CFG,
+	isp_set(isp, VFE_BLACK_LEVEL_CFG,
 		  FIELD_PREP(BLACK_LEVEL_CFG_OFFSET, cfg->offset) |
 		  FIELD_PREP(BLACK_LEVEL_CFG_GAIN, cfg->gain));
 }
@@ -225,7 +267,7 @@ static void isp_lens_enable(struct vfe170_isp *isp, u32 module, bool enable)
 	else
 		isp->lens_en &= ~module;
 
-	isp_write(isp, VFE_MODULE_LENS_EN, isp->lens_en);
+	isp_set(isp, VFE_MODULE_LENS_EN, isp->lens_en);
 }
 
 static void isp_phase_pixels(struct vfe170_isp *isp, const void *block)
@@ -233,22 +275,22 @@ static void isp_phase_pixels(struct vfe170_isp *isp, const void *block)
 	const struct vfe170_params_phase_pixels *cfg = block;
 	unsigned int i;
 
-	isp_write(isp, VFE_PDPC_CFG, PDPC_CFG_EN |
+	isp_set(isp, VFE_PDPC_CFG, PDPC_CFG_EN |
 		  FIELD_PREP(PDPC_CFG_BLACK_LEVEL, cfg->black_level));
-	isp_write(isp, VFE_PDPC_EXPOSURE_RATIO, PDPC_EXPOSURE_RATIO_ONE);
-	isp_write(isp, VFE_PDPC_LIMIT,
+	isp_set(isp, VFE_PDPC_EXPOSURE_RATIO, PDPC_EXPOSURE_RATIO_ONE);
+	isp_set(isp, VFE_PDPC_LIMIT,
 		  FIELD_PREP(PDPC_LIMIT_MAX, cfg->max_ratio) |
 		  FIELD_PREP(PDPC_LIMIT_MIN, cfg->min_ratio));
-	isp_write(isp, VFE_PDPC_PHASE_OFFSET,
+	isp_set(isp, VFE_PDPC_PHASE_OFFSET,
 		  cfg->phase_offset[0] << 16 | cfg->phase_offset[1]);
-	isp_write(isp, VFE_PDPC_NOISE_OFFSET,
+	isp_set(isp, VFE_PDPC_NOISE_OFFSET,
 		  cfg->noise_offset[0] << 16 | cfg->noise_offset[1]);
-	isp_write(isp, VFE_PDPC_RATIO_R_G, cfg->ratio.r_g);
-	isp_write(isp, VFE_PDPC_RATIO_B_G, cfg->ratio.b_g);
-	isp_write(isp, VFE_PDPC_RATIO_G_R, cfg->ratio.g_r);
-	isp_write(isp, VFE_PDPC_RATIO_G_B, cfg->ratio.g_b);
-	isp_write(isp, VFE_PDPC_START, cfg->top << 16 | cfg->left);
-	isp_write(isp, VFE_PDPC_END, cfg->bottom << 16 | cfg->right);
+	isp_set(isp, VFE_PDPC_RATIO_R_G, cfg->ratio.r_g);
+	isp_set(isp, VFE_PDPC_RATIO_B_G, cfg->ratio.b_g);
+	isp_set(isp, VFE_PDPC_RATIO_G_R, cfg->ratio.g_r);
+	isp_set(isp, VFE_PDPC_RATIO_G_B, cfg->ratio.g_b);
+	isp_set(isp, VFE_PDPC_START, cfg->top << 16 | cfg->left);
+	isp_set(isp, VFE_PDPC_END, cfg->bottom << 16 | cfg->right);
 
 	/*
 	 * There is only one bank, a write takes effect at once. The map belongs
@@ -272,19 +314,19 @@ static void isp_defect_pixels(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_defect_pixels *cfg = block;
 
-	isp_write(isp, VFE_BPC_CFG, FIELD_PREP(BPC_CFG_FLAGS, cfg->flags) |
+	isp_set(isp, VFE_BPC_CFG, FIELD_PREP(BPC_CFG_FLAGS, cfg->flags) |
 		  FIELD_PREP(BPC_CFG_BLACK_LEVEL, cfg->black_level));
-	isp_write(isp, VFE_BPC_RATIO_R_G, cfg->ratio.r_g);
-	isp_write(isp, VFE_BPC_RATIO_B_G, cfg->ratio.b_g);
-	isp_write(isp, VFE_BPC_RATIO_G_R, cfg->ratio.g_r);
-	isp_write(isp, VFE_BPC_RATIO_G_B, cfg->ratio.g_b);
-	isp_write(isp, VFE_BPC_OFFSET,
+	isp_set(isp, VFE_BPC_RATIO_R_G, cfg->ratio.r_g);
+	isp_set(isp, VFE_BPC_RATIO_B_G, cfg->ratio.b_g);
+	isp_set(isp, VFE_BPC_RATIO_G_R, cfg->ratio.g_r);
+	isp_set(isp, VFE_BPC_RATIO_G_B, cfg->ratio.g_b);
+	isp_set(isp, VFE_BPC_OFFSET,
 		  FIELD_PREP(BPC_OFFSET_CROSS, cfg->cross_offset) |
 		  FIELD_PREP(BPC_OFFSET_SAME, cfg->same_offset));
-	isp_write(isp, VFE_BPC_LIMIT, FIELD_PREP(BPC_LIMIT_MAX, cfg->max_ratio) |
+	isp_set(isp, VFE_BPC_LIMIT, FIELD_PREP(BPC_LIMIT_MAX, cfg->max_ratio) |
 		  FIELD_PREP(BPC_LIMIT_MIN, cfg->min_ratio) |
 		  FIELD_PREP(BPC_LIMIT_THRESHOLD, cfg->threshold));
-	isp_write(isp, VFE_BPC_RESERVED, 0);
+	isp_set(isp, VFE_BPC_RESERVED, 0);
 
 	isp_lens_enable(isp, LENS_EN_BPC, true);
 }
@@ -321,30 +363,30 @@ static void isp_noise_reduction(struct vfe170_isp *isp, const void *block)
 	isp_dmi_end(isp);
 
 	for (i = 0; i < ARRAY_SIZE(cfg->preserve); i++)
-		isp_write(isp, VFE_ABF_PRESERVE(i), cfg->preserve[i]);
+		isp_set(isp, VFE_ABF_PRESERVE(i), cfg->preserve[i]);
 
 	/* The same strength in the whole image */
-	isp_write(isp, VFE_ABF_RADIAL_CENTER, 0);
-	isp_write(isp, VFE_ABF_RADIAL_R2_INIT, 0);
-	isp_write(isp, VFE_ABF_RADIAL_R2_SHIFT, 0);
+	isp_set(isp, VFE_ABF_RADIAL_CENTER, 0);
+	isp_set(isp, VFE_ABF_RADIAL_R2_INIT, 0);
+	isp_set(isp, VFE_ABF_RADIAL_R2_SHIFT, 0);
 	for (p = 0; p < 2; p++) {
-		isp_write(isp, VFE_ABF_RADIAL_ANCHOR(p), 0);
+		isp_set(isp, VFE_ABF_RADIAL_ANCHOR(p), 0);
 		for (i = 0; i < 4; i++)
-			isp_write(isp, VFE_ABF_RADIAL_SEGMENT(p, i),
+			isp_set(isp, VFE_ABF_RADIAL_SEGMENT(p, i),
 				  ABF_RADIAL_BASE);
 	}
 
 	/* Without the directional smoothing the edge detection is not used */
-	isp_write(isp, VFE_ABF_EDGE_0, 0);
-	isp_write(isp, VFE_ABF_EDGE_1,
+	isp_set(isp, VFE_ABF_EDGE_0, 0);
+	isp_set(isp, VFE_ABF_EDGE_1,
 		  FIELD_PREP(ABF_EDGE_1_BLACK_LEVEL, cfg->black_level));
-	isp_write(isp, VFE_ABF_ACTIVITY,
+	isp_set(isp, VFE_ABF_ACTIVITY,
 		  FIELD_PREP(ABF_ACTIVITY_START, cfg->activity_start) |
 		  FIELD_PREP(ABF_ACTIVITY_RANGE,
 			     cfg->activity_end - cfg->activity_start));
 
 	for (p = 0; p < 2; p++) {
-		isp_write(isp, VFE_ABF_STRENGTH(p), isp_noise_strength(cfg, p));
+		isp_set(isp, VFE_ABF_STRENGTH(p), isp_noise_strength(cfg, p));
 		val |= field_prep(ABF_CFG_DISTANCE_NEAR(p), cfg->distance[p][0]) |
 		       field_prep(ABF_CFG_DISTANCE_MID(p), cfg->distance[p][1]) |
 		       field_prep(ABF_CFG_DISTANCE_FAR(p), cfg->distance[p][2]);
@@ -353,7 +395,7 @@ static void isp_noise_reduction(struct vfe170_isp *isp, const void *block)
 		val |= ABF_CFG_CROSS_PLANE;
 	if (bank)
 		val |= ABF_CFG_BANK;
-	isp_write(isp, VFE_ABF_CFG, val);
+	isp_set(isp, VFE_ABF_CFG, val);
 
 	isp_lens_enable(isp, LENS_EN_ABF, true);
 }
@@ -380,10 +422,10 @@ static void isp_channel_gain(struct vfe170_isp *isp, const void *block)
 	}
 	blue_red = gain[VFE170_CH_R] << 16 | gain[VFE170_CH_B];
 
-	isp_write(isp, VFE_DEMUX_GAIN_0, green);
-	isp_write(isp, VFE_DEMUX_GAIN_1, blue_red);
-	isp_write(isp, VFE_DEMUX_RIGHT_GAIN_0, green);
-	isp_write(isp, VFE_DEMUX_RIGHT_GAIN_1, blue_red);
+	isp_set(isp, VFE_DEMUX_GAIN_0, green);
+	isp_set(isp, VFE_DEMUX_GAIN_1, blue_red);
+	isp_set(isp, VFE_DEMUX_RIGHT_GAIN_0, green);
+	isp_set(isp, VFE_DEMUX_RIGHT_GAIN_1, blue_red);
 }
 
 /*
@@ -452,29 +494,29 @@ static void isp_lens_shading(struct vfe170_isp *isp, const void *block)
 	val = FIELD_PREP(ROLLOFF_CFG_LAST_COLUMN, LSC_CELLS_X - 1) |
 	      FIELD_PREP(ROLLOFF_CFG_LAST_ROW, LSC_CELLS_Y - 1) |
 	      FIELD_PREP(ROLLOFF_CFG_BANK, bank);
-	isp_write(isp, VFE_ROLLOFF_CFG, val);
+	isp_set(isp, VFE_ROLLOFF_CFG, val);
 
 	val = FIELD_PREP(ROLLOFF_GRID_0_CELL_W, g.cell_w - 1) |
 	      FIELD_PREP(ROLLOFF_GRID_0_CELL_H, g.cell_h - 1);
-	isp_write(isp, VFE_ROLLOFF_GRID_CFG_0, val);
-	isp_write(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_0, val);
+	isp_set(isp, VFE_ROLLOFF_GRID_CFG_0, val);
+	isp_set(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_0, val);
 
 	val = FIELD_PREP(ROLLOFF_GRID_1_SUBDIV, g.subdiv) |
 	      FIELD_PREP(ROLLOFF_GRID_1_DELTA_Y, delta_y) |
 	      FIELD_PREP(ROLLOFF_GRID_1_SUB_H, sub_h - 1);
-	isp_write(isp, VFE_ROLLOFF_GRID_CFG_1, val);
-	isp_write(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_1, val);
+	isp_set(isp, VFE_ROLLOFF_GRID_CFG_1, val);
+	isp_set(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_1, val);
 
 	val = FIELD_PREP(ROLLOFF_GRID_2_DELTA_X, delta_x) |
 	      FIELD_PREP(ROLLOFF_GRID_2_SUB_W, sub_w - 1);
-	isp_write(isp, VFE_ROLLOFF_GRID_CFG_2, val);
-	isp_write(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_2, val);
+	isp_set(isp, VFE_ROLLOFF_GRID_CFG_2, val);
+	isp_set(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_2, val);
 
 	val = FIELD_PREP(ROLLOFF_STRIPE_0_COLUMN, off_x / g.cell_w) |
 	      FIELD_PREP(ROLLOFF_STRIPE_0_ROW, off_y / g.cell_h) |
 	      FIELD_PREP(ROLLOFF_STRIPE_0_Y_DELTA, delta_y * (off_y % sub_h));
-	isp_write(isp, VFE_ROLLOFF_STRIPE_CFG_0, val);
-	isp_write(isp, VFE_ROLLOFF_RIGHT_STRIPE_CFG_0, val);
+	isp_set(isp, VFE_ROLLOFF_STRIPE_CFG_0, val);
+	isp_set(isp, VFE_ROLLOFF_RIGHT_STRIPE_CFG_0, val);
 
 	val = FIELD_PREP(ROLLOFF_STRIPE_1_X, off_x % sub_w) |
 	      FIELD_PREP(ROLLOFF_STRIPE_1_Y, off_y % sub_h) |
@@ -482,8 +524,8 @@ static void isp_lens_shading(struct vfe170_isp *isp, const void *block)
 			 (off_x / sub_w) & (BIT(g.subdiv) - 1)) |
 	      FIELD_PREP(ROLLOFF_STRIPE_1_SUB_Y,
 			 (off_y / sub_h) & (BIT(g.subdiv) - 1));
-	isp_write(isp, VFE_ROLLOFF_STRIPE_CFG_1, val);
-	isp_write(isp, VFE_ROLLOFF_RIGHT_STRIPE_CFG_1, val);
+	isp_set(isp, VFE_ROLLOFF_STRIPE_CFG_1, val);
+	isp_set(isp, VFE_ROLLOFF_RIGHT_STRIPE_CFG_1, val);
 
 	isp_lens_enable(isp, LENS_EN_ROLLOFF, true);
 }
@@ -492,9 +534,9 @@ static void isp_white_balance(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_white_balance *cfg = block;
 
-	isp_write(isp, VFE_WB_GAIN_0, cfg->gain[isp_color_order[1]] << 16 |
+	isp_set(isp, VFE_WB_GAIN_0, cfg->gain[isp_color_order[1]] << 16 |
 		  cfg->gain[isp_color_order[0]]);
-	isp_write(isp, VFE_WB_GAIN_1, cfg->gain[isp_color_order[2]]);
+	isp_set(isp, VFE_WB_GAIN_1, cfg->gain[isp_color_order[2]]);
 }
 
 static void isp_color_correction(struct vfe170_isp *isp, const void *block)
@@ -506,14 +548,14 @@ static void isp_color_correction(struct vfe170_isp *isp, const void *block)
 		const s16 *coeff = cfg->coeff[isp_color_order[row]];
 
 		for (col = 0; col < 3; col++)
-			isp_write(isp, VFE_COLOR_CORRECT_C(row * 3 + col),
+			isp_set(isp, VFE_COLOR_CORRECT_C(row * 3 + col),
 				  coeff[isp_color_order[col]] & GENMASK(11, 0));
 
-		isp_write(isp, VFE_COLOR_CORRECT_OFFSET(row),
+		isp_set(isp, VFE_COLOR_CORRECT_OFFSET(row),
 			  cfg->offset[isp_color_order[row]] & GENMASK(10, 0));
 	}
 
-	isp_write(isp, VFE_COLOR_CORRECT_SHIFT, cfg->shift);
+	isp_set(isp, VFE_COLOR_CORRECT_SHIFT, cfg->shift);
 }
 
 static void isp_tone_mapping(struct vfe170_isp *isp, const void *block)
@@ -528,9 +570,9 @@ static void isp_tone_mapping(struct vfe170_isp *isp, const void *block)
 				cfg->base[i]);
 	isp_dmi_end(isp);
 
-	isp_write(isp, VFE_TONE_MAPPING_CFG, bank);
+	isp_set(isp, VFE_TONE_MAPPING_CFG, bank);
 	isp->color_en |= COLOR_EN_TONE_MAPPING;
-	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
+	isp_set(isp, VFE_MODULE_COLOR_EN, isp->color_en);
 }
 
 static void isp_gamma(struct vfe170_isp *isp, const void *block)
@@ -555,7 +597,7 @@ static void isp_gamma(struct vfe170_isp *isp, const void *block)
 	isp_dmi_end(isp);
 
 	/* One bit per colour */
-	isp_write(isp, VFE_RGBLUT_CFG, bank ? GENMASK(2, 0) : 0);
+	isp_set(isp, VFE_RGBLUT_CFG, bank ? GENMASK(2, 0) : 0);
 }
 
 static void isp_color_conversion(struct vfe170_isp *isp, const void *block)
@@ -566,14 +608,14 @@ static void isp_color_conversion(struct vfe170_isp *isp, const void *block)
 	for (row = 0; row < 3; row++) {
 		const s16 *coeff = cfg->coeff[row];
 
-		isp_write(isp, VFE_COLOR_XFORM_CH(row, 0),
+		isp_set(isp, VFE_COLOR_XFORM_CH(row, 0),
 			  (coeff[isp_color_order[1]] & GENMASK(12, 0)) << 16 |
 			  (coeff[isp_color_order[0]] & GENMASK(12, 0)));
-		isp_write(isp, VFE_COLOR_XFORM_CH(row, 1),
+		isp_set(isp, VFE_COLOR_XFORM_CH(row, 1),
 			  coeff[isp_color_order[2]] & GENMASK(12, 0));
-		isp_write(isp, VFE_COLOR_XFORM_CH(row, 2),
+		isp_set(isp, VFE_COLOR_XFORM_CH(row, 2),
 			  cfg->offset[row] << 16);
-		isp_write(isp, VFE_COLOR_XFORM_CH(row, 3),
+		isp_set(isp, VFE_COLOR_XFORM_CH(row, 3),
 			  cfg->max[row] << 16 | cfg->min[row]);
 	}
 }
@@ -588,13 +630,13 @@ static void isp_grid_stats(struct vfe170_isp *isp, const struct vfe170_grid *gri
 	u32 min, max;
 	unsigned int i;
 
-	isp_write(isp, base + GRID_STATS_OFFSET,
+	isp_set(isp, base + GRID_STATS_OFFSET,
 		  FIELD_PREP(GRID_STATS_OFFSET_X, grid->left) |
 		  FIELD_PREP(GRID_STATS_OFFSET_Y, grid->top));
-	isp_write(isp, base + GRID_STATS_COUNT,
+	isp_set(isp, base + GRID_STATS_COUNT,
 		  FIELD_PREP(GRID_STATS_COUNT_X, grid->columns - 1) |
 		  FIELD_PREP(GRID_STATS_COUNT_Y, grid->rows - 1));
-	isp_write(isp, base + GRID_STATS_SIZE,
+	isp_set(isp, base + GRID_STATS_SIZE,
 		  FIELD_PREP(GRID_STATS_SIZE_W, grid->width - 1) |
 		  FIELD_PREP(GRID_STATS_SIZE_H, grid->height - 1));
 
@@ -603,12 +645,12 @@ static void isp_grid_stats(struct vfe170_isp *isp, const struct vfe170_grid *gri
 	min = FIELD_PREP(GRID_STATS_LEVEL_LO, grid->min_level) |
 	      FIELD_PREP(GRID_STATS_LEVEL_HI, grid->min_level);
 	for (i = 0; i < 2; i++) {
-		isp_write(isp, base + GRID_STATS_MAX(i), max);
-		isp_write(isp, base + GRID_STATS_MIN(i), min);
+		isp_set(isp, base + GRID_STATS_MAX(i), max);
+		isp_set(isp, base + GRID_STATS_MIN(i), min);
 	}
 
-	isp_write(isp, cfg_reg, GRID_STATS_CFG_FIXED);
-	isp_write(isp, y_reg, 0);
+	isp_set(isp, cfg_reg, GRID_STATS_CFG_FIXED);
+	isp_set(isp, y_reg, 0);
 }
 
 static void isp_awb_stats(struct vfe170_isp *isp, const void *block)
@@ -636,10 +678,10 @@ static void isp_hist_stats(struct vfe170_isp *isp, const void *block)
 
 	isp->next_setup.hist = *hist;
 
-	isp_write(isp, VFE_STATS_BHIST_OFFSET, hist->top << 16 | hist->left);
-	isp_write(isp, VFE_STATS_BHIST_COUNT, (hist->height / 2 - 1) << 16 |
+	isp_set(isp, VFE_STATS_BHIST_OFFSET, hist->top << 16 | hist->left);
+	isp_set(isp, VFE_STATS_BHIST_COUNT, (hist->height / 2 - 1) << 16 |
 		  (hist->width / 2 - 1));
-	isp_write(isp, VFE_STATS_INPUT_CFG, STATS_INPUT_FIXED |
+	isp_set(isp, VFE_STATS_INPUT_CFG, STATS_INPUT_FIXED |
 		  FIELD_PREP(STATS_INPUT_BHIST_CHANNEL, hist->channel));
 }
 
@@ -651,11 +693,11 @@ static u32 isp_iir_pair(s16 lo, s16 hi)
 static void isp_focus_iir(struct vfe170_isp *isp, const struct vfe170_focus_iir *iir,
 			  const u16 regs[5])
 {
-	isp_write(isp, regs[0], isp_iir_pair(iir->b1[0], iir->b1[1]));
-	isp_write(isp, regs[1], isp_iir_pair(iir->b1[2], iir->b2[2]));
-	isp_write(isp, regs[2], isp_iir_pair(iir->a1[0], iir->a1[1]));
-	isp_write(isp, regs[3], isp_iir_pair(iir->b2[0], iir->b2[1]));
-	isp_write(isp, regs[4], isp_iir_pair(iir->a2[0], iir->a2[1]));
+	isp_set(isp, regs[0], isp_iir_pair(iir->b1[0], iir->b1[1]));
+	isp_set(isp, regs[1], isp_iir_pair(iir->b1[2], iir->b2[2]));
+	isp_set(isp, regs[2], isp_iir_pair(iir->a1[0], iir->a1[1]));
+	isp_set(isp, regs[3], isp_iir_pair(iir->b2[0], iir->b2[1]));
+	isp_set(isp, regs[4], isp_iir_pair(iir->a2[0], iir->a2[1]));
 }
 
 static void isp_focus_coring(struct vfe170_isp *isp,
@@ -663,11 +705,11 @@ static void isp_focus_coring(struct vfe170_isp *isp,
 {
 	unsigned int i, val = 0;
 
-	isp_write(isp, reg, coring->threshold);
+	isp_set(isp, reg, coring->threshold);
 	for (i = 0; i < VFE170_FOCUS_CORING_POINTS; i++) {
 		val |= coring->lut[i] << (i % 5 * 6);
 		if (i % 5 == 4 || i == VFE170_FOCUS_CORING_POINTS - 1) {
-			isp_write(isp, reg + 4 + i / 5 * 4, val);
+			isp_set(isp, reg + 4 + i / 5 * 4, val);
 			val = 0;
 		}
 	}
@@ -706,34 +748,34 @@ static void isp_focus_stats(struct vfe170_isp *isp, const void *block)
 		val |= BF_CFG_H_IIR;
 	if (cfg->flags & VFE170_FOCUS_FL_V_IIR)
 		val |= BF_CFG_V_IIR;
-	isp_write(isp, VFE_STATS_BF_CFG, val);
+	isp_set(isp, VFE_STATS_BF_CFG, val);
 
-	isp_write(isp, VFE_STATS_BF_LUMA_0,
+	isp_set(isp, VFE_STATS_BF_LUMA_0,
 		  (cfg->luma[1] & GENMASK(11, 0)) << 16 |
 		  (cfg->luma[0] & GENMASK(11, 0)));
-	isp_write(isp, VFE_STATS_BF_LUMA_1, cfg->luma[2] & GENMASK(11, 0));
+	isp_set(isp, VFE_STATS_BF_LUMA_1, cfg->luma[2] & GENMASK(11, 0));
 
 	for (i = 0, val = 0; i < VFE170_FOCUS_FIR_TAPS; i++) {
 		val |= (cfg->h_fir[i] & GENMASK(5, 0)) << (i % 4 * 8);
 		if (i % 4 == 3 || i == VFE170_FOCUS_FIR_TAPS - 1) {
-			isp_write(isp, VFE_STATS_BF_H_FIR(i / 4), val);
+			isp_set(isp, VFE_STATS_BF_H_FIR(i / 4), val);
 			val = 0;
 		}
 	}
 	isp_focus_iir(isp, &cfg->h_iir, h_iir);
 	isp_focus_iir(isp, &cfg->v_iir, v_iir);
 
-	isp_write(isp, VFE_STATS_BF_SHIFT,
+	isp_set(isp, VFE_STATS_BF_SHIFT,
 		  (cfg->v_shift & GENMASK(3, 0)) << 16 |
 		  (cfg->h_shift & GENMASK(3, 0)));
 	isp_focus_coring(isp, &cfg->h_coring, VFE_STATS_BF_H_CORING(0));
 	isp_focus_coring(isp, &cfg->v_coring, VFE_STATS_BF_V_CORING(0));
-	isp_write(isp, VFE_STATS_BF_H_GAIN, cfg->h_coring.gain);
-	isp_write(isp, VFE_STATS_BF_V_GAIN, cfg->v_coring.gain);
+	isp_set(isp, VFE_STATS_BF_H_GAIN, cfg->h_coring.gain);
+	isp_set(isp, VFE_STATS_BF_V_GAIN, cfg->v_coring.gain);
 
-	isp_write(isp, VFE_STATS_BF_WINDOW_0,
+	isp_set(isp, VFE_STATS_BF_WINDOW_0,
 		  ISP_FOCUS_BORDER_Y << 16 | ISP_FOCUS_BORDER_X);
-	isp_write(isp, VFE_STATS_BF_WINDOW_1,
+	isp_set(isp, VFE_STATS_BF_WINDOW_1,
 		  (input->height - ISP_FOCUS_BORDER_Y) << 16 |
 		  (input->width - ISP_FOCUS_BORDER_X));
 
@@ -819,7 +861,7 @@ static void isp_no_lens_shading(struct vfe170_isp *isp)
 static void isp_no_tone_mapping(struct vfe170_isp *isp)
 {
 	isp->color_en &= ~COLOR_EN_TONE_MAPPING;
-	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
+	isp_set(isp, VFE_MODULE_COLOR_EN, isp->color_en);
 }
 
 static void isp_default_gamma(struct vfe170_isp *isp)
@@ -1434,14 +1476,35 @@ static const struct v4l2_isp_params_block_type_info isp_params_info[] = {
 	ISP_PARAMS_INFO(TONE_MAPPING, tone_mapping),
 };
 
+static_assert(ARRAY_SIZE(isp_params_info) == ISP_NUM_BLOCKS);
+
 static void isp_apply_default(struct vfe170_isp *isp, unsigned int type)
 {
 	const struct isp_block *block = &isp_blocks[type];
+
+	if (isp->block_state[type] == ISP_BLOCK_DEFAULT)
+		return;
 
 	if (block->apply_default)
 		block->apply_default(isp);
 	else
 		block->apply(isp, block->def);
+	isp->block_state[type] = ISP_BLOCK_DEFAULT;
+}
+
+/* Userspace may send all blocks all the time, spare those that are the same */
+static void isp_apply_block(struct vfe170_isp *isp,
+			    const struct v4l2_isp_block_header *header)
+{
+	unsigned int type = header->type;
+
+	if (isp->block_state[type] == ISP_BLOCK_PARAMS &&
+	    !memcmp(isp->block_params[type], header, header->size))
+		return;
+
+	isp_blocks[type].apply(isp, header);
+	memcpy(isp->block_params[type], header, header->size);
+	isp->block_state[type] = ISP_BLOCK_PARAMS;
 }
 
 static void isp_apply_params(struct vfe170_isp *isp,
@@ -1460,7 +1523,7 @@ static void isp_apply_params(struct vfe170_isp *isp,
 		    (block->fits && !block->fits(isp_input(isp), header)))
 			isp_apply_default(isp, header->type);
 		else
-			block->apply(isp, header);
+			isp_apply_block(isp, header);
 	}
 }
 
@@ -1476,6 +1539,7 @@ static void isp_next_params(struct vfe170_isp *isp, u32 sequence)
 
 	list_del(&buf->queue);
 	isp_apply_params(isp, buf->config);
+	isp_write_changed(isp);
 
 	buf->vb.sequence = sequence;
 	buf->vb.vb2_buf.timestamp = ktime_get_ns();
@@ -1896,11 +1960,15 @@ void vfe170_isp_start(struct vfe_line *line)
 
 	isp->sequence = ~0;
 	isp->phase_map_valid = false;
+	bitmap_zero(isp->reg_valid, ISP_NUM_REGS);
+	bitmap_zero(isp->reg_dirty, ISP_NUM_REGS);
+	memset(isp->block_state, 0, sizeof(isp->block_state));
 	reinit_completion(&isp->drained);
 
 	isp_configure(isp);
 	for (i = 0; i < ARRAY_SIZE(isp_blocks); i++)
 		isp_apply_default(isp, i);
+	isp_write_changed(isp);
 	isp_next_params(isp, 0);
 
 	isp_stats_wm_start(isp);
@@ -2357,11 +2425,19 @@ int vfe170_isp_register(struct vfe_device *vfe, struct v4l2_device *v4l2_dev)
 {
 	struct device *dev = vfe->camss->dev;
 	struct vfe170_isp *isp;
+	unsigned int i;
 	int ret;
 
 	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
 	if (!isp)
 		return -ENOMEM;
+
+	for (i = 0; i < ISP_NUM_BLOCKS; i++) {
+		isp->block_params[i] = devm_kzalloc(dev, isp_params_info[i].size,
+						    GFP_KERNEL);
+		if (!isp->block_params[i])
+			return -ENOMEM;
+	}
 
 	isp->vfe = vfe;
 	isp->line = &vfe->line[VFE_LINE_PIX];
