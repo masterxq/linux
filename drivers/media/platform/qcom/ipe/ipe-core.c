@@ -376,6 +376,20 @@ static void ipe_remove(struct platform_device *pdev)
 	ipe_hfi_cleanup(&ipe->hfi);
 }
 
+/*
+ * The IOMMU stops to translate when the system goes down. The firmware must
+ * not run any more by then, its accesses would go to physical addresses.
+ */
+static void ipe_shutdown(struct platform_device *pdev)
+{
+	struct ipe *ipe = platform_get_drvdata(pdev);
+
+	ipe_video_suspend(ipe);
+	pm_runtime_disable(ipe->dev);
+	if (!pm_runtime_status_suspended(ipe->dev))
+		ipe_power_off(ipe);
+}
+
 static const struct of_device_id ipe_of_match[] = {
 	{ .compatible = "qcom,sdm845-ipe" },
 	{ }
@@ -385,6 +399,7 @@ MODULE_DEVICE_TABLE(of, ipe_of_match);
 static struct platform_driver ipe_driver = {
 	.probe = ipe_probe,
 	.remove = ipe_remove,
+	.shutdown = ipe_shutdown,
 	.driver = {
 		.name = "qcom-ipe",
 		.of_match_table = ipe_of_match,
