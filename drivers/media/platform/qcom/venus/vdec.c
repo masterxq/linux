@@ -1522,13 +1522,21 @@ static void vdec_event_change(struct venus_inst *inst,
 	inst->height = format.fmt.pix_mp.height;
 	/*
 	 * Some versions of the firmware do not report crop information for
-	 * all codecs. For these cases, set the crop to the coded resolution.
+	 * all codecs. For these cases, set the crop to the coded resolution,
+	 * or to the size the client has set if that is the coded resolution
+	 * without the padding to whole macroblocks.
 	 */
 	if (ev_data->input_crop.width > 0 && ev_data->input_crop.height > 0) {
 		inst->crop.left = ev_data->input_crop.left;
 		inst->crop.top = ev_data->input_crop.top;
 		inst->crop.width = ev_data->input_crop.width;
 		inst->crop.height = ev_data->input_crop.height;
+	} else if (ALIGN(inst->out_width, 16) == ALIGN(ev_data->width, 16) &&
+		   ALIGN(inst->out_height, 16) == ALIGN(ev_data->height, 16)) {
+		inst->crop.left = 0;
+		inst->crop.top = 0;
+		inst->crop.width = inst->out_width;
+		inst->crop.height = inst->out_height;
 	} else {
 		inst->crop.left = 0;
 		inst->crop.top = 0;
