@@ -124,6 +124,8 @@ struct vfe170_isp {
 	u32 lens_en;
 	u32 color_en;
 	u8 bank[ISP_NUM_LUTS];
+	u32 phase_map[VFE170_PHASE_MAP_SIZE];
+	bool phase_map_valid;
 	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
 	struct completion drained;
 	struct isp_stats_setup setup;
@@ -247,11 +249,20 @@ static void isp_phase_pixels(struct vfe170_isp *isp, const void *block)
 	isp_write(isp, VFE_PDPC_START, cfg->top << 16 | cfg->left);
 	isp_write(isp, VFE_PDPC_END, cfg->bottom << 16 | cfg->right);
 
-	/* There is only one bank. The map belongs to the mode of the sensor. */
-	isp_dmi_start(isp, DMI_PDPC_MAP);
-	for (i = 0; i < VFE170_PHASE_MAP_SIZE; i++)
-		isp_dmi_write(isp, cfg->map[i]);
-	isp_dmi_end(isp);
+	/*
+	 * There is only one bank, a write takes effect at once. The map belongs
+	 * to the mode of the sensor, leave it alone while it stays the same.
+	 */
+	if (!isp->phase_map_valid ||
+	    memcmp(isp->phase_map, cfg->map, sizeof(cfg->map))) {
+		isp_dmi_start(isp, DMI_PDPC_MAP);
+		for (i = 0; i < VFE170_PHASE_MAP_SIZE; i++)
+			isp_dmi_write(isp, cfg->map[i]);
+		isp_dmi_end(isp);
+
+		memcpy(isp->phase_map, cfg->map, sizeof(cfg->map));
+		isp->phase_map_valid = true;
+	}
 
 	isp_lens_enable(isp, LENS_EN_PDPC, true);
 }
@@ -1873,6 +1884,7 @@ void vfe170_isp_start(struct vfe_line *line)
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
 	isp->sequence = ~0;
+	isp->phase_map_valid = false;
 	reinit_completion(&isp->drained);
 
 	isp_configure(isp);
