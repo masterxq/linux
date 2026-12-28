@@ -1210,6 +1210,16 @@ config CHARGER_QCOM_SMB2
 	  adds support for the SMB2 switch mode battery charger found
 	  in PMI8998 and related PMICs.
 
+config CHARGER_QCOM_SMB2_KUNIT_TEST
+	bool "KUnit tests for the PMI8998 charger driver" if !KUNIT_ALL_TESTS
+	depends on CHARGER_QCOM_SMB2 && KUNIT
+	depends on KUNIT=y || CHARGER_QCOM_SMB2=m
+	depends on BATTERY_BQ27XXX_I2C
+	default KUNIT_ALL_TESTS
+	help
+	  Tests the hand-over of the battery to a direct charger with simulated
+	  registers and a simulated fuel gauge.
+
 config FUEL_GAUGE_MM8013
 	tristate "Mitsumi MM8013 fuel gauge driver"
 	depends on I2C

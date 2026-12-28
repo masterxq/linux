@@ -10,6 +10,7 @@
 
 #include <linux/alarmtimer.h>
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/cleanup.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
@@ -22,6 +23,7 @@
 #include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
 #include <linux/of.h>
+#include <linux/power/qcom_smbx.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
@@ -96,6 +98,9 @@
 #define JEITA_EN_COLD_SL_FCV_BIT			BIT(2)
 #define JEITA_EN_HOT_SL_CCC_BIT				BIT(1)
 #define JEITA_EN_COLD_SL_CCC_BIT			BIT(0)
+
+#define CMD_OTG						0x140
+#define OTG_EN_BIT					BIT(0)
 
 #define INT_RT_STS					0x310
 #define TYPE_C_CHANGE_RT_STS_BIT			BIT(7)
@@ -244,6 +249,8 @@
 #define USBIN_LOAD_CFG					0x365
 #define USBIN_OV_CH_LOAD_OPTION_BIT			BIT(7)
 #define ICL_OVERRIDE_AFTER_APSD_BIT			BIT(4)
+/* Undocumented, set together with the collapse response */
+#define USBIN_LOAD_COLLAPSE_CFG_MASK			GENMASK(1, 0)
 
 #define USBIN_ICL_OPTIONS				0x366
 #define CFG_USB3P0_SEL_BIT				BIT(2)
@@ -385,6 +392,15 @@
 #define SMB_COOLING_MIN_UA				500000
 /* Time to detect the source before the system may sleep again */
 #define SMB_PLUGIN_AWAKE_MS				5000
+
+/* Direct charging: input voltage at which it ends */
+#define DIRECT_VBUS_MAX_UV				5500000
+/* ... and below which the port is taken as unplugged after it */
+#define DIRECT_VBUS_PRESENT_UV				2500000
+#define DIRECT_REVERSE_BOOST_SUSPEND_MS			1000
+/* ... and how often and when to look again for a source found to be an SDP */
+#define DIRECT_APSD_RETRIES				5
+#define DIRECT_APSD_RETRY_MS				3000
 /* clang-format on */
 
 enum smb_apsd_state {
@@ -395,6 +411,7 @@ enum smb_apsd_state {
 
 /* chip->events */
 #define SMB_EVENT_PLUGIN				0
+#define SMB_EVENT_DIRECT_END				1
 
 enum charger_status {
 	TRICKLE_CHARGE = 0,
@@ -458,6 +475,34 @@ struct smb_init_register {
 	u8 val;
 };
 
+/*
+ * While a source charges the battery directly, VBUS follows the battery
+ * voltage. Suspend the input on this collapse instead of searching for a new
+ * input current limit again and again.
+ */
+static const struct smb_init_register smb_direct_charge_seq[] = {
+	{ .addr = USBIN_5V_AICL_THRESHOLD_CFG,
+	  .mask = USBIN_5V_AICL_THRESHOLD_CFG_MASK,
+	  .val = 0x3 },
+	{ .addr = USBIN_CONT_AICL_THRESHOLD_CFG,
+	  .mask = USBIN_CONT_AICL_THRESHOLD_CFG_MASK,
+	  .val = 0x3 },
+	{ .addr = USBIN_AICL_OPTIONS_CFG,
+	  .mask = SUSPEND_ON_COLLAPSE_USBIN_BIT | USBIN_AICL_RERUN_EN_BIT |
+		  USBIN_HV_COLLAPSE_RESPONSE_BIT |
+		  USBIN_LV_COLLAPSE_RESPONSE_BIT,
+	  .val = SUSPEND_ON_COLLAPSE_USBIN_BIT |
+		 USBIN_HV_COLLAPSE_RESPONSE_BIT |
+		 USBIN_LV_COLLAPSE_RESPONSE_BIT },
+	{ .addr = USBIN_LOAD_CFG,
+	  .mask = USBIN_LOAD_COLLAPSE_CFG_MASK,
+	  .val = USBIN_LOAD_COLLAPSE_CFG_MASK },
+	/* Last: the battery is no longer charged from here on */
+	{ .addr = CHARGING_ENABLE_CMD,
+	  .mask = CHARGING_ENABLE_CMD_BIT,
+	  .val = 0 },
+};
+
 /**
  * struct smb_chip - smb chip structure
  * @dev:		Device reference for power_supply
@@ -470,6 +515,7 @@ struct smb_init_register {
  * @events:		Events for the worker (SMB_EVENT_*)
  * @apsd_state:		APSD progress since the last plug event
  * @apsd_start:		Start of the current APSD wait, in jiffies
+ * @apsd_retries:	Further APSD runs for a source found to be an SDP
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -495,6 +541,10 @@ struct smb_init_register {
  * @end_threshold:	Charge up to this capacity in percent
  * @max_current_ua:	Highest charge current of all zones
  * @cooling_state:	State set by the thermal framework
+ * @direct_charge:	The battery is charged past this charger, which leaves the
+ *			registers of smb_direct_charge_seq, the charge limits and
+ *			the input current limit alone. Written under @guard_lock.
+ * @direct_saved:	Registers of smb_direct_charge_seq before direct charging
  */
 struct smb_chip {
 	struct device *dev;
@@ -508,6 +558,7 @@ struct smb_chip {
 	unsigned long events;
 	enum smb_apsd_state apsd_state;
 	unsigned long apsd_start;
+	unsigned int apsd_retries;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -536,6 +587,9 @@ struct smb_chip {
 	int end_threshold;
 	u32 max_current_ua;
 	unsigned long cooling_state;
+
+	bool direct_charge;
+	u8 direct_saved[ARRAY_SIZE(smb_direct_charge_seq)];
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -546,6 +600,7 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
 };
@@ -563,6 +618,20 @@ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
 
 	*val = (stat & P_PATH_USE_USBIN_BIT) &&
 	       (stat & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT);
+	return 0;
+}
+
+/* VBUS is there, also while the input is suspended */
+static int smb_get_prop_usb_present(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat);
+	if (rc < 0)
+		return rc;
+
+	*val = !!(stat & USBIN_PLUGIN_RT_STS_BIT);
 	return 0;
 }
 
@@ -727,6 +796,38 @@ static bool smb_apsd_wait(struct smb_chip *chip)
 }
 
 /*
+ * An adapter that has just charged the battery directly is no SDP, but it can
+ * take some time to look like a dedicated charger again. Returns true if APSD
+ * has been restarted.
+ */
+static bool smb_apsd_retry(struct smb_chip *chip, int charger_type)
+{
+	unsigned long next = chip->apsd_start +
+			     msecs_to_jiffies(DIRECT_APSD_RETRY_MS);
+
+	if (charger_type != POWER_SUPPLY_USB_TYPE_SDP)
+		chip->apsd_retries = 0;
+	if (!chip->apsd_retries)
+		return false;
+
+	if (time_before(jiffies, next)) {
+		schedule_delayed_work(&chip->status_change_work, next - jiffies);
+		return false;
+	}
+
+	dev_dbg(chip->dev, "SDP after direct charging, rerunning APSD\n");
+	chip->apsd_retries--;
+	chip->apsd_state = SMB_APSD_WAIT;
+	chip->apsd_start = jiffies;
+	regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+			   APSD_RERUN_BIT, APSD_RERUN_BIT);
+	schedule_delayed_work(&chip->status_change_work,
+			      msecs_to_jiffies(APSD_POLL_MS));
+
+	return true;
+}
+
+/*
  * A Type-C port linked through "power-supplies" reports the current its
  * partner offers: the USB PD contract current, or the Rp advertisement
  * (0 for USB default power) when there is no contract.
@@ -816,10 +917,13 @@ static unsigned int smb_input_current_limit(struct smb_chip *chip,
  */
 static bool smb_usb_present(struct smb_chip *chip)
 {
-	unsigned int stat;
+	int present;
 
-	return !regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat) &&
-	       (stat & USBIN_PLUGIN_RT_STS_BIT);
+	/* VBUS can drop below the plug-in threshold then */
+	if (READ_ONCE(chip->direct_charge))
+		return true;
+
+	return !smb_get_prop_usb_present(chip, &present) && present;
 }
 
 static void smb_guard_sample(struct smb_chip *chip,
@@ -1039,7 +1143,8 @@ static struct smb_zone smb_guard_limits(struct smb_chip *chip)
 
 /*
  * Bring the hardware in line with the zone and the holds. This runs on every
- * check, so a register that changed behind the driver is restored.
+ * check, so a register that changed behind the driver is restored. During
+ * direct charging the holds only count for smb_direct_charge_check().
  */
 static int smb_guard_apply(struct smb_chip *chip, bool present, bool expected)
 {
@@ -1048,6 +1153,9 @@ static int smb_guard_apply(struct smb_chip *chip, bool present, bool expected)
 	struct smb_zone want;
 
 	lockdep_assert_held(&chip->guard_lock);
+
+	if (chip->direct_charge)
+		return 0;
 
 	if (!on) {
 		enable = smb_guard_set_charging(chip, false);
@@ -1366,7 +1474,17 @@ static void smb_status_change_work(struct work_struct *work)
 	if (test_and_clear_bit(SMB_EVENT_PLUGIN, &chip->events)) {
 		chip->apsd_state = SMB_APSD_WAIT;
 		chip->apsd_start = jiffies;
+		chip->apsd_retries = 0;
 	}
+	if (test_and_clear_bit(SMB_EVENT_DIRECT_END, &chip->events)) {
+		chip->apsd_state = SMB_APSD_WAIT;
+		chip->apsd_start = jiffies;
+		chip->apsd_retries = DIRECT_APSD_RETRIES;
+	}
+
+	/* The end of direct charging queues the worker again */
+	if (READ_ONCE(chip->direct_charge))
+		return;
 
 	smb_get_prop_usb_online(chip, &usb_online);
 	if (!usb_online)
@@ -1381,11 +1499,17 @@ static void smb_status_change_work(struct work_struct *work)
 		dev_err(chip->dev, "get charger type failed: %d\n", rc);
 		return;
 	}
+	if (smb_apsd_retry(chip, charger_type))
+		return;
 
 	current_ua = smb_input_current_limit(chip, charger_type);
 	dev_dbg(chip->dev, "input current limit %u uA\n", current_ua);
 
-	smb_set_current_limit(chip, current_ua);
+	scoped_guard(mutex, &chip->guard_lock) {
+		if (chip->direct_charge)
+			return;
+		smb_set_current_limit(chip, current_ua);
+	}
 	power_supply_changed(chip->chg_psy);
 }
 
@@ -1462,6 +1586,37 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 	return 0;
 }
 
+/*
+ * During direct charging the registers describe a charger that does nothing on
+ * a suspended input. For everybody else it is the same dedicated charger as
+ * before, and it charges the battery.
+ */
+static int smb_get_direct_property(struct smb_chip *chip,
+				   enum power_supply_property psp, int *val)
+{
+	int present, rc;
+
+	rc = smb_get_prop_usb_present(chip, &present);
+	if (rc < 0)
+		return rc;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		*val = present;
+		return 0;
+	case POWER_SUPPLY_PROP_STATUS:
+		*val = present ? POWER_SUPPLY_STATUS_CHARGING :
+				 POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		*val = present ? POWER_SUPPLY_USB_TYPE_DCP :
+				 POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int smb_get_property(struct power_supply *psy,
 			     enum power_supply_property psp,
 			     union power_supply_propval *val)
@@ -1483,13 +1638,21 @@ static int smb_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		return smb_get_iio_chan(chip, chip->usb_in_v_chan,
 					 &val->intval);
+	case POWER_SUPPLY_PROP_PRESENT:
+		return smb_get_prop_usb_present(chip, &val->intval);
 	case POWER_SUPPLY_PROP_ONLINE:
+		if (READ_ONCE(chip->direct_charge))
+			return smb_get_direct_property(chip, psp, &val->intval);
 		return smb_get_prop_usb_online(chip, &val->intval);
 	case POWER_SUPPLY_PROP_STATUS:
+		if (READ_ONCE(chip->direct_charge))
+			return smb_get_direct_property(chip, psp, &val->intval);
 		return smb_get_prop_status(chip, &val->intval);
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
+		if (READ_ONCE(chip->direct_charge))
+			return smb_get_direct_property(chip, psp, &val->intval);
 		return smb_apsd_get_charger_type(chip, &val->intval);
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
@@ -1502,6 +1665,10 @@ static int smb_set_property(struct power_supply *psy,
 			     const union power_supply_propval *val)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
+
+	guard(mutex)(&chip->guard_lock);
+	if (chip->direct_charge)
+		return -EBUSY;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -1526,6 +1693,302 @@ static int smb_property_is_writable(struct power_supply *psy,
 		return 0;
 	}
 }
+
+static struct smb_chip *smb_chip_from_psy(struct power_supply *psy)
+{
+	if (psy->desc->get_property != smb_get_property)
+		return NULL;
+
+	return power_supply_get_drvdata(psy);
+}
+
+/* Unlike the property this also measures while the charger is off */
+static int smb_read_vbus(struct smb_chip *chip, int *uv)
+{
+	int rc = iio_read_channel_processed(chip->usb_in_v_chan, uv);
+
+	return rc < 0 ? rc : 0;
+}
+
+/*
+ * The guard keeps running during direct charging. Where it would charge with
+ * less than the full current or not at all, direct charging is out of place.
+ */
+static int smb_direct_charge_check_guard(struct smb_chip *chip, int capacity)
+{
+	lockdep_assert_held(&chip->guard_lock);
+
+	if (!chip->zones)
+		return 0;
+	if (chip->zone < 0)
+		return -ENODATA;
+	if (chip->holds || chip->cooling_state)
+		return -EPERM;
+	/* Regardless of the start threshold, and before the guard notices */
+	if (chip->end_threshold < 100 && capacity >= chip->end_threshold)
+		return -EPERM;
+
+	return 0;
+}
+
+static int smb_direct_charge_check(struct smb_chip *chip, int capacity)
+{
+	unsigned int stat;
+	int vbus_uv, rc;
+
+	rc = smb_direct_charge_check_guard(chip, capacity);
+	if (rc < 0)
+		return rc;
+
+	/* This port supplies VBUS */
+	rc = regmap_read(chip->regmap, chip->base + CMD_OTG, &stat);
+	if (rc < 0)
+		return rc;
+	if (stat & OTG_EN_BIT)
+		return -EBUSY;
+
+	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
+			 &stat);
+	if (rc < 0)
+		return rc;
+	if (stat & (CHARGER_ERROR_STATUS_BAT_OV_BIT |
+		    CHARGER_ERROR_STATUS_BAT_TERM_MISSING_BIT))
+		return -ERANGE;
+
+	rc = regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat);
+	if (rc < 0)
+		return rc;
+	if (stat & USBIN_OV_RT_STS_BIT)
+		return -ERANGE;
+
+	/*
+	 * The ADC may have no result while the input is suspended. This is not
+	 * a reason to stop: VBUS is then connected to the battery, whose
+	 * voltage the caller supervises.
+	 */
+	rc = smb_read_vbus(chip, &vbus_uv);
+	if (rc < 0)
+		return chip->direct_charge ? 0 : rc;
+
+	return vbus_uv > DIRECT_VBUS_MAX_UV ? -ERANGE : 0;
+}
+
+/* Not under the guard lock, which the threshold properties of the gauge take */
+static int smb_direct_charge_capacity(struct smb_chip *chip, int *capacity)
+{
+	union power_supply_propval val;
+	int rc;
+
+	if (!chip->zones)
+		return 0;
+
+	rc = power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_CAPACITY,
+				       &val);
+	if (!rc)
+		*capacity = val.intval;
+
+	return rc;
+}
+
+/**
+ * qcom_smbx_direct_charge_check() - may the battery be charged directly?
+ * @psy: power supply of the charger
+ *
+ * To be asked before and regularly during direct charging. Everything that
+ * keeps this charger from charging the battery is a reason here, too, and so is
+ * a charge current reduced by the thermal framework.
+ *
+ * Return: 0 if it may, -EPERM if the battery must not be charged now, -ENODATA
+ * if its state is unknown, or another negative error code.
+ */
+int qcom_smbx_direct_charge_check(struct power_supply *psy)
+{
+	struct smb_chip *chip = smb_chip_from_psy(psy);
+	int capacity = 0, rc;
+
+	if (!chip)
+		return -EINVAL;
+
+	rc = smb_direct_charge_capacity(chip, &capacity);
+	if (rc < 0)
+		return rc;
+
+	guard(mutex)(&chip->guard_lock);
+
+	return smb_direct_charge_check(chip, capacity);
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_direct_charge_check);
+
+static void smb_direct_charge_restore(struct smb_chip *chip, int num)
+{
+	int rc, i;
+
+	/* The charge enable is the last entry: the input is set up before it */
+	for (i = 0; i < num; i++) {
+		rc = regmap_update_bits(chip->regmap,
+					chip->base + smb_direct_charge_seq[i].addr,
+					smb_direct_charge_seq[i].mask,
+					chip->direct_saved[i]);
+		if (rc < 0)
+			dev_err(chip->dev, "Couldn't restore 0x%x: %d\n",
+				smb_direct_charge_seq[i].addr, rc);
+	}
+}
+
+/**
+ * qcom_smbx_direct_charge_start() - hand the battery over to a direct charger
+ * @psy: power supply of the charger
+ *
+ * Stops charging the battery and prepares the input for a VBUS that drops to
+ * the battery voltage. The input stays connected and supplies the system as
+ * long as VBUS allows it. Until qcom_smbx_direct_charge_stop() this driver
+ * writes none of the registers involved.
+ *
+ * The caller has to make sure that the charger stays bound to its driver, e.g.
+ * with a device link, until it calls qcom_smbx_direct_charge_stop().
+ *
+ * Return: 0, or a negative error code. The charger is unchanged on errors.
+ */
+int qcom_smbx_direct_charge_start(struct power_supply *psy)
+{
+	struct smb_chip *chip = smb_chip_from_psy(psy);
+	int charger_type, capacity = 0, rc, i;
+	unsigned int val;
+
+	if (!chip)
+		return -EINVAL;
+
+	rc = smb_direct_charge_capacity(chip, &capacity);
+	if (rc < 0)
+		return rc;
+
+	guard(mutex)(&chip->guard_lock);
+	if (chip->direct_charge)
+		return -EBUSY;
+
+	rc = smb_apsd_get_charger_type(chip, &charger_type);
+	if (rc < 0)
+		return rc;
+	if (charger_type != POWER_SUPPLY_USB_TYPE_DCP)
+		return -ENODEV;
+
+	rc = smb_direct_charge_check(chip, capacity);
+	if (rc < 0)
+		return rc;
+
+	for (i = 0; i < ARRAY_SIZE(smb_direct_charge_seq); i++) {
+		const struct smb_init_register *reg = &smb_direct_charge_seq[i];
+
+		rc = regmap_read(chip->regmap, chip->base + reg->addr, &val);
+		if (rc < 0)
+			goto err_restore;
+		chip->direct_saved[i] = val & reg->mask;
+
+		rc = regmap_update_bits(chip->regmap, chip->base + reg->addr,
+					reg->mask, reg->val);
+		if (!rc)
+			rc = regmap_read(chip->regmap, chip->base + reg->addr,
+					 &val);
+		if (!rc && (val & reg->mask) != reg->val)
+			rc = -EIO;
+		if (rc < 0) {
+			i++;
+			goto err_restore;
+		}
+	}
+
+	WRITE_ONCE(chip->direct_charge, true);
+	chip->charging = false;
+	power_supply_changed(chip->chg_psy);
+
+	return 0;
+
+err_restore:
+	dev_err(chip->dev, "Couldn't prepare direct charging: %d\n", rc);
+	smb_direct_charge_restore(chip, i);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_direct_charge_start);
+
+/*
+ * With VBUS close to the battery voltage the converter can end up running
+ * backwards: it takes power from the battery and holds VBUS up, so that even
+ * unplugging goes unnoticed. VBUS is there then, but not used as an input.
+ * Suspending the input for a while ends this.
+ */
+static void smb_end_reverse_boost(struct smb_chip *chip)
+{
+	int present, vbus_uv, rc;
+	unsigned int stat;
+
+	rc = smb_get_prop_usb_present(chip, &present);
+	if (rc < 0 || !present)
+		return;
+
+	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &stat);
+	if (rc < 0 || (stat & (P_PATH_USE_USBIN_BIT | P_PATH_USE_DCIN_BIT)))
+		return;
+
+	msleep(50);
+	/* Without a measurement assume the worst, the suspend does no harm */
+	rc = smb_read_vbus(chip, &vbus_uv);
+	if (!rc && vbus_uv < DIRECT_VBUS_PRESENT_UV)
+		return;
+
+	dev_info(chip->dev, "VBUS present but unused, suspending the input\n");
+	regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
+			   USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);
+	msleep(DIRECT_REVERSE_BOOST_SUSPEND_MS);
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
+				USBIN_SUSPEND_BIT, 0);
+	if (rc < 0)
+		dev_err(chip->dev, "Couldn't resume the input: %d\n", rc);
+}
+
+/**
+ * qcom_smbx_direct_charge_stop() - charge the battery with this charger again
+ * @psy: power supply of the charger
+ *
+ * To be called once the source is no longer connected to the battery and had
+ * the time to return to 5 V. With temperature zones the charger stays off until
+ * the guard has checked the battery. Can sleep for more than a second.
+ */
+void qcom_smbx_direct_charge_stop(struct power_supply *psy)
+{
+	struct smb_chip *chip = smb_chip_from_psy(psy);
+	int num = ARRAY_SIZE(smb_direct_charge_seq);
+	int present;
+
+	if (!chip || !READ_ONCE(chip->direct_charge))
+		return;
+
+	/* Nobody else writes to the input as long as @direct_charge is set */
+	smb_end_reverse_boost(chip);
+
+	/* The last one is the charge enable, which is up to the guard */
+	if (chip->zones)
+		num--;
+
+	scoped_guard(mutex, &chip->guard_lock) {
+		smb_direct_charge_restore(chip, num);
+		WRITE_ONCE(chip->direct_charge, false);
+
+		/*
+		 * The data lines were not connected to this charger, so what it
+		 * may have detected in the meantime is worthless.
+		 */
+		if (!smb_get_prop_usb_present(chip, &present) && present)
+			regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+					   APSD_RERUN_BIT, APSD_RERUN_BIT);
+	}
+
+	smb_guard_kick(chip);
+	set_bit(SMB_EVENT_DIRECT_END, &chip->events);
+	power_supply_changed(chip->chg_psy);
+	schedule_delayed_work(&chip->status_change_work,
+			      msecs_to_jiffies(1500));
+}
+EXPORT_SYMBOL_GPL(qcom_smbx_direct_charge_stop);
 
 static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 {
@@ -2173,6 +2636,9 @@ static void smb_shutdown(struct platform_device *pdev)
 
 	guard(mutex)(&chip->guard_lock);
 	smb_guard_set_charging(chip, false);
+	/* The source may still be connected to the battery */
+	if (chip->direct_charge)
+		return;
 	if ((!smb_usb_present(chip) || !chip->holds) &&
 	    smb_guard_set_limits(chip, &chip->idle_limits) >= 0)
 		smb_guard_set_charging(chip, true);
@@ -2187,6 +2653,10 @@ static int smb_suspend(struct device *dev)
 {
 	struct smb_chip *chip = dev_get_drvdata(dev);
 	unsigned int delay_s;
+
+	/* Its driver suspends first and has to end it */
+	if (READ_ONCE(chip->direct_charge))
+		return -EBUSY;
 
 	if (!chip->zones)
 		return 0;
@@ -2243,3 +2713,7 @@ MODULE_AUTHOR("Casey Connolly <casey.connolly@linaro.org>");
 MODULE_DESCRIPTION("Qualcomm SMB2 Charger Driver");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("IIO_CONSUMER");
+
+#if IS_ENABLED(CONFIG_CHARGER_QCOM_SMB2_KUNIT_TEST)
+#include "qcom_smbx_test.c"
+#endif
