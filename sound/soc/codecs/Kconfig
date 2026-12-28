@@ -2499,6 +2499,16 @@ config SND_SOC_WCD934X
 	  The WCD9340/9341 is a audio codec IC Integrated in
 	  Qualcomm SoCs like SDM845.
 
+config SND_SOC_WCN3990
+	tristate "WCN3990 Bluetooth voice over SLIMbus"
+	depends on SLIMBUS
+	select REGMAP_SLIMBUS
+	help
+	  Voice interface of the WCN3990 Bluetooth chip. The chip passes the
+	  audio of hands-free connections (SCO) to the audio DSP over SLIMbus
+	  and not to the host over HCI. Say Y or M for calls over Bluetooth
+	  headsets on phones and laptops with SDM845.
+
 config SND_SOC_WCD937X
 	depends on SND_SOC_WCD937X_SDW
 	tristate
