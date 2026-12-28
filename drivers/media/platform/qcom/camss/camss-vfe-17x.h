@@ -54,6 +54,7 @@
 #define		STATS_EN_TINTLESS_BG		BIT(8)
 #define VFE_MODULE_COLOR_EN			(0x048)
 #define		COLOR_EN_COLOR_CORRECT		BIT(1)
+#define		COLOR_EN_TONE_MAPPING		BIT(2)
 #define		COLOR_EN_RGB_LUT		BIT(3)
 #define VFE_MODULE_ZOOM_EN			(0x04c)
 #define		ZOOM_EN_CST			BIT(0)
@@ -246,6 +247,7 @@
 #define VFE_COLOR_CORRECT_C(n)			(0x760 + (n) * 4)
 #define VFE_COLOR_CORRECT_OFFSET(n)		(0x784 + (n) * 4)
 #define VFE_COLOR_CORRECT_SHIFT			(0x790)
+#define VFE_TONE_MAPPING_CFG			(0x794)
 #define VFE_RGBLUT_CFG				(0x798)
 
 #define VFE_SCALE_VID_Y_CFG			(0xa3c)
@@ -359,6 +361,7 @@
 #define		DMI_ABF_CURVE(bank)		(12 + (bank))
 #define		DMI_ROLLOFF_GR_R(bank)		(14 + (bank) * 4)
 #define		DMI_ROLLOFF_GB_B(bank)		(15 + (bank) * 4)
+#define		DMI_TONE_MAPPING(bank)		(24 + (bank))
 #define		DMI_RGBLUT_G(bank)		(26 + (bank))
 #define		DMI_RGBLUT_B(bank)		(28 + (bank))
 #define		DMI_RGBLUT_R(bank)		(30 + (bank))

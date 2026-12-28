@@ -63,6 +63,7 @@ enum isp_lut {
 	ISP_LUT_LINEARIZATION,
 	ISP_LUT_NOISE_CURVE,
 	ISP_LUT_LENS_SHADING,
+	ISP_LUT_TONE_MAPPING,
 	ISP_LUT_GAMMA,
 	ISP_LUT_FOCUS_ROI,
 	ISP_NUM_LUTS
@@ -121,6 +122,7 @@ struct vfe170_isp {
 	bool streaming;
 	u32 sequence;
 	u32 lens_en;
+	u32 color_en;
 	u8 bank[ISP_NUM_LUTS];
 	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
 	struct completion drained;
@@ -502,6 +504,23 @@ static void isp_color_correction(struct vfe170_isp *isp, const void *block)
 	isp_write(isp, VFE_COLOR_CORRECT_SHIFT, cfg->shift);
 }
 
+static void isp_tone_mapping(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_tone_mapping *cfg = block;
+	u8 bank = isp_next_bank(isp, ISP_LUT_TONE_MAPPING);
+	unsigned int i;
+
+	isp_dmi_start(isp, DMI_TONE_MAPPING(bank));
+	for (i = 0; i < VFE170_TONE_SEGMENTS; i++)
+		isp_dmi_write64(isp, (u64)(cfg->slope[i] & GENMASK(25, 0)) << 32 |
+				cfg->base[i]);
+	isp_dmi_end(isp);
+
+	isp_write(isp, VFE_TONE_MAPPING_CFG, bank);
+	isp->color_en |= COLOR_EN_TONE_MAPPING;
+	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
+}
+
 static void isp_gamma(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_gamma *cfg = block;
@@ -783,6 +802,12 @@ static void isp_no_noise_reduction(struct vfe170_isp *isp)
 static void isp_no_lens_shading(struct vfe170_isp *isp)
 {
 	isp_lens_enable(isp, LENS_EN_ROLLOFF, false);
+}
+
+static void isp_no_tone_mapping(struct vfe170_isp *isp)
+{
+	isp->color_en &= ~COLOR_EN_TONE_MAPPING;
+	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
 }
 
 static void isp_default_gamma(struct vfe170_isp *isp)
@@ -1069,6 +1094,24 @@ static int isp_check_color_correction(struct device *dev,
 	       isp_check_signed(dev, "colour offset", cfg->offset, 3, 11);
 }
 
+static int isp_check_tone_mapping(struct device *dev,
+				  const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_tone_mapping *cfg =
+		container_of(block, typeof(*cfg), header);
+	unsigned int i;
+
+	for (i = 0; i < VFE170_TONE_SEGMENTS; i++) {
+		if (cfg->base[i] > GENMASK(17, 0))
+			return isp_invalid(dev, "tone mapping gain");
+		if (cfg->slope[i] < -(int)BIT(25) ||
+		    cfg->slope[i] >= (int)BIT(25))
+			return isp_invalid(dev, "tone mapping slope");
+	}
+
+	return 0;
+}
+
 static int isp_check_gamma(struct device *dev,
 			   const struct v4l2_isp_block_header *block)
 {
@@ -1337,6 +1380,11 @@ static const struct isp_block isp_blocks[] = {
 		.apply = isp_focus_stats,
 		.apply_default = isp_default_focus_stats,
 	},
+	[VFE170_PARAMS_TONE_MAPPING] = {
+		.check = isp_check_tone_mapping,
+		.apply = isp_tone_mapping,
+		.apply_default = isp_no_tone_mapping,
+	},
 };
 
 /* A block that is going to be disabled does not need any content */
@@ -1371,6 +1419,7 @@ static const struct v4l2_isp_params_block_type_info isp_params_info[] = {
 	ISP_PARAMS_INFO(AE_STATS, grid_stats),
 	ISP_PARAMS_INFO(HIST_STATS, hist_stats),
 	ISP_PARAMS_INFO(FOCUS_STATS, focus_stats),
+	ISP_PARAMS_INFO(TONE_MAPPING, tone_mapping),
 };
 
 static void isp_apply_default(struct vfe170_isp *isp, unsigned int type)
@@ -1719,13 +1768,13 @@ static void isp_configure(struct vfe170_isp *isp)
 	/* Make sure that the clocks are on before the blocks are set up */
 	wmb();
 
+	isp->color_en = COLOR_EN_COLOR_CORRECT | COLOR_EN_RGB_LUT;
 	isp->lens_en = LENS_EN_BLACK | LENS_EN_DEMUX | LENS_EN_DEMOSAIC |
 		       LENS_EN_BLACK_LEVEL;
 	isp_write(isp, VFE_MODULE_LENS_EN, isp->lens_en);
 	isp_write(isp, VFE_MODULE_STATS_EN, STATS_EN_AWB_BG | STATS_EN_HDR_BE |
 		  STATS_EN_BHIST | STATS_EN_BF);
-	isp_write(isp, VFE_MODULE_COLOR_EN,
-		  COLOR_EN_COLOR_CORRECT | COLOR_EN_RGB_LUT);
+	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
 	isp_write(isp, VFE_MODULE_ZOOM_EN,
 		  ZOOM_EN_CST | ZOOM_EN_SCALE_VID | ZOOM_EN_CROP_VID);
 	isp_write(isp, VFE_CORE_CFG, pattern);

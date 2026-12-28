@@ -5,7 +5,7 @@
  * The image processing pipeline of the PIX path works on 14 bit Bayer data in
  * this order: linearization, phase detection pixels, channel gains, defective
  * pixels, noise reduction, black level, lens shading, white balance, demosaic,
- * colour correction, gamma, colour conversion, scaler.
+ * colour correction, tone mapping, gamma, colour conversion, scaler.
  *
  * The statistics are taken at these points:
  *
@@ -67,6 +67,7 @@ enum vfe170_channel {
  * @VFE170_PARAMS_AE_STATS: struct vfe170_params_grid_stats, exposure
  * @VFE170_PARAMS_HIST_STATS: struct vfe170_params_hist_stats
  * @VFE170_PARAMS_FOCUS_STATS: struct vfe170_params_focus_stats
+ * @VFE170_PARAMS_TONE_MAPPING: struct vfe170_params_tone_mapping
  *
  * A block stays in effect until another one of its type is queued. A block
  * with the V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag restores the state at stream
@@ -89,6 +90,7 @@ enum vfe170_params_block_type {
 	VFE170_PARAMS_AE_STATS,
 	VFE170_PARAMS_HIST_STATS,
 	VFE170_PARAMS_FOCUS_STATS,
+	VFE170_PARAMS_TONE_MAPPING,
 };
 
 #define VFE170_LIN_KNEES	8
@@ -341,6 +343,27 @@ struct vfe170_params_color_correction {
 	__u16 reserved[3];
 } __attribute__((aligned(8)));
 
+#define VFE170_TONE_SEGMENTS	64
+
+/**
+ * struct vfe170_params_tone_mapping - Gain depending on the luminance
+ *
+ * The same gain is applied to all colours of a pixel, which keeps their ratio.
+ * It is a piecewise linear function of the 14 bit luminance
+ * x = (R + 2 * G + B) / 4. The segments start at inputs that are fixed in the
+ * hardware and get wider towards the highlights. Segment n returns
+ * base[n] + (x - start) * slope[n].
+ *
+ * @header: Block header, type VFE170_PARAMS_TONE_MAPPING
+ * @base: Gain at the start of each segment, unsigned Q12, 18 bit
+ * @slope: Change of the gain per input step, signed Q20, 26 bit
+ */
+struct vfe170_params_tone_mapping {
+	struct v4l2_isp_block_header header;
+	__u32 base[VFE170_TONE_SEGMENTS];
+	__s32 slope[VFE170_TONE_SEGMENTS];
+} __attribute__((aligned(8)));
+
 #define VFE170_GAMMA_POINTS	65
 
 /**
@@ -570,7 +593,8 @@ struct vfe170_params_focus_stats {
 	 sizeof(struct vfe170_params_color_conversion) +	\
 	 sizeof(struct vfe170_params_grid_stats) * 2 +		\
 	 sizeof(struct vfe170_params_hist_stats) +		\
-	 sizeof(struct vfe170_params_focus_stats))
+	 sizeof(struct vfe170_params_focus_stats) +		\
+	 sizeof(struct vfe170_params_tone_mapping))
 
 /* -----------------------------------------------------------------------------
  * Statistics
