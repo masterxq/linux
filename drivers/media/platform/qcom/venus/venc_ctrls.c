@@ -319,9 +319,11 @@ static int venc_op_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_COLORIMETRY_HDR10_CLL_INFO:
 		ctr->cll = *ctrl->p_new.p_hdr10_cll;
+		ctr->cll_valid = true;
 		break;
 	case V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY:
 		ctr->mastering = *ctrl->p_new.p_hdr10_mastering;
+		ctr->mastering_valid = true;
 		break;
 	case V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE:
 		ctr->intra_refresh_type = ctrl->val;
@@ -429,6 +431,8 @@ static const struct v4l2_ctrl_ops venc_ctrl_ops = {
 
 int venc_ctrl_init(struct venus_inst *inst)
 {
+	struct venc_controls *ctr = &inst->controls.enc;
+	struct v4l2_ctrl *cll, *mastering;
 	int ret;
 	struct v4l2_ctrl_hdr10_mastering_display p_hdr10_mastering = {
 		{ 34000, 13250, 7500 },
@@ -660,18 +664,23 @@ int venc_ctrl_init(struct venus_inst *inst)
 			  V4L2_CID_MPEG_VIDEO_FRAME_LTR_INDEX, 0,
 			  (MAX_LTR_FRAME_COUNT - 1), 1, 0);
 
-	v4l2_ctrl_new_std_compound(&inst->ctrl_handler, &venc_ctrl_ops,
-				   V4L2_CID_COLORIMETRY_HDR10_CLL_INFO,
-				   v4l2_ctrl_ptr_create(&p_hdr10_cll),
-				   v4l2_ctrl_ptr_create(NULL),
-				   v4l2_ctrl_ptr_create(NULL));
+	cll = v4l2_ctrl_new_std_compound(&inst->ctrl_handler, &venc_ctrl_ops,
+					 V4L2_CID_COLORIMETRY_HDR10_CLL_INFO,
+					 v4l2_ctrl_ptr_create(&p_hdr10_cll),
+					 v4l2_ctrl_ptr_create(NULL),
+					 v4l2_ctrl_ptr_create(NULL));
 
-	v4l2_ctrl_new_std_compound(&inst->ctrl_handler, &venc_ctrl_ops,
-				   V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY,
-				   v4l2_ctrl_ptr_create((void *)&p_hdr10_mastering),
-				   v4l2_ctrl_ptr_create(NULL),
-				   v4l2_ctrl_ptr_create(NULL));
+	mastering = v4l2_ctrl_new_std_compound(&inst->ctrl_handler, &venc_ctrl_ops,
+					       V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY,
+					       v4l2_ctrl_ptr_create((void *)&p_hdr10_mastering),
+					       v4l2_ctrl_ptr_create(NULL),
+					       v4l2_ctrl_ptr_create(NULL));
 
+	/* Notice a client that sets just the default values, too */
+	if (cll)
+		cll->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	if (mastering)
+		mastering->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 
 	v4l2_ctrl_new_std_menu(&inst->ctrl_handler, &venc_ctrl_ops,
 			       V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE,
@@ -732,6 +741,10 @@ int venc_ctrl_init(struct venus_inst *inst)
 	ret = v4l2_ctrl_handler_setup(&inst->ctrl_handler);
 	if (ret)
 		goto err;
+
+	/* So far these are the defaults, not properties of the content */
+	ctr->cll_valid = false;
+	ctr->mastering_valid = false;
 
 	return 0;
 err:

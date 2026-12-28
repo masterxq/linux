@@ -342,6 +342,9 @@ struct venc_controls {
 	u32 ltr_count;
 	struct v4l2_ctrl_hdr10_cll_info cll;
 	struct v4l2_ctrl_hdr10_mastering_display mastering;
+	/* set by the client, what is above are defaults otherwise */
+	bool cll_valid;
+	bool mastering_valid;
 };
 
 struct venus_buffer {

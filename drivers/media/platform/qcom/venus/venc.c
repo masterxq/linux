@@ -790,8 +790,9 @@ static int venc_set_properties(struct venus_inst *inst)
 	}
 
 	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_HEVC &&
-	    ctr->profile.hevc == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10) {
-		struct hfi_hdr10_pq_sei hdr10;
+	    ctr->profile.hevc == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 &&
+	    ctr->mastering_valid) {
+		struct hfi_hdr10_pq_sei hdr10 = {};
 		unsigned int c;
 
 		ptype = HFI_PROPERTY_PARAM_VENC_HDR10_PQ_SEI;
@@ -810,9 +811,13 @@ static int venc_set_properties(struct venus_inst *inst)
 		hdr10.mastering.min_display_mastering_luminance =
 			ctr->mastering.min_display_mastering_luminance;
 
-		hdr10.cll.max_content_light = ctr->cll.max_content_light_level;
-		hdr10.cll.max_pic_average_light =
-			ctr->cll.max_pic_average_light_level;
+		/* Zero means unknown */
+		if (ctr->cll_valid) {
+			hdr10.cll.max_content_light =
+				ctr->cll.max_content_light_level;
+			hdr10.cll.max_pic_average_light =
+				ctr->cll.max_pic_average_light_level;
+		}
 
 		ret = hfi_session_set_property(inst, ptype, &hdr10);
 		if (ret)
