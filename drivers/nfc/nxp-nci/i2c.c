@@ -350,6 +350,24 @@ static void nxp_nci_i2c_remove(struct i2c_client *client)
 	free_irq(client->irq, phy);
 }
 
+/*
+ * The controller may raise its interrupt at any time, also while the I2C
+ * adapter is suspended. What it has to say then waits for the resume.
+ */
+static int nxp_nci_i2c_suspend(struct device *dev)
+{
+	disable_irq(to_i2c_client(dev)->irq);
+	return 0;
+}
+
+static int nxp_nci_i2c_resume(struct device *dev)
+{
+	enable_irq(to_i2c_client(dev)->irq);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(nxp_nci_i2c_pm_ops, nxp_nci_i2c_suspend, nxp_nci_i2c_resume);
+
 static const struct i2c_device_id nxp_nci_i2c_id_table[] = {
 	{ .name = "nxp-nci_i2c" },
 	{ }
@@ -377,6 +395,7 @@ static struct i2c_driver nxp_nci_i2c_driver = {
 		   .name = NXP_NCI_I2C_DRIVER_NAME,
 		   .acpi_match_table = ACPI_PTR(acpi_id),
 		   .of_match_table = of_nxp_nci_i2c_match,
+		   .pm = pm_sleep_ptr(&nxp_nci_i2c_pm_ops),
 		  },
 	.probe = nxp_nci_i2c_probe,
 	.id_table = nxp_nci_i2c_id_table,
