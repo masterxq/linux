@@ -312,6 +312,8 @@ struct mt6382 {
 	struct gpio_desc *nfc_clkreq;
 	int nfc_clkreq_irq;
 	bool nfc_clk_on;
+	bool xo_nfc;				/* reference held for the NFC output, bridge off */
+	bool nfc_out_open;			/* bridge off, output left enabled */
 };
 
 static struct mt6382 *mt6382_dev;		/* single instance, for the "drm" parameter */
@@ -1209,8 +1211,8 @@ static void mt6382_debugfs_init(struct mt6382 *m)
  *    display off and sleep in through the TX command queue, panel bias off
  *  - after the host has stopped its link (hw_done of the commit, the CRTC is disabled after the
  *    bridge chain): the vendor bdg_common_deinit sequence (TX lanes to ULPS, analog macros, PLL,
- *    MTCMOS and LDOs off) and the 26 MHz reference clock is released (XO_EXTBUF3 of the PMIC, it
- *    stays on while the NFC output needs it)
+ *    MTCMOS and LDOs off) and the 26 MHz reference clock is released (XO_EXTBUF3 of the PMIC); the
+ *    NFC output stays enabled and from then on the reference follows the NFC clock request
  * Display on brings both up again with the vendor sequence: reference clock, host LP-11 (CRTC
  * enable) -> bridge power, TX/DSC/RDMA/MUTEX/MIPI-TX, RX PHY and MAC -> RX stop state -> panel
  * power and init through the TX command queue -> check of the panel power mode -> TX video -> host
@@ -1946,6 +1948,9 @@ static int mt6382_reinit_reset(struct mt6382 *m)
 					    (m->nfc_clk_on ? MT6382_CKBUF_NFC_CK_OUT_EN : 0));
 		m->ckbuf_known = !ret;
 	}
+	/* the display holds the reference clock again */
+	m->nfc_out_open = false;
+	mt6382_xo_hold(m, &m->xo_nfc, false);
 	mutex_unlock(&m->lock);
 
 	if (ret)
@@ -2094,6 +2099,29 @@ static void mt6382_monitor_stop(struct mt6382 *m)
  */
 #define MT6382_OFF_WAIT_MS		1000
 
+/*
+ * Leave the NFC output enabled in the powered-down bridge, while the reference
+ * clock still runs: the SPI slave does not work without it.
+ */
+static void mt6382_nfc_output_open_locked(struct mt6382 *m)
+{
+	int ret;
+
+	if (!m->nfc_clkreq || m->bridge_lost)
+		return;
+
+	m->scoped_write = true;
+	ret = mt6382_write32_locked(m, MT6382_REG_CKBUF_CTRL,
+				    MT6382_CKBUF_INIT | MT6382_CKBUF_NFC_CK_OUT_EN);
+	m->scoped_write = false;
+	if (ret) {
+		dev_warn(m->dev, "power-down: no NFC clock while the display is off: %d\n", ret);
+		return;
+	}
+	m->nfc_out_open = true;
+	mt6382_xo_hold(m, &m->xo_nfc, m->nfc_clk_on);
+}
+
 static void mt6382_power_off_work(struct work_struct *work)
 {
 	struct mt6382 *m = container_of(work, struct mt6382, power_off_work);
@@ -2121,6 +2149,7 @@ static void mt6382_power_off_work(struct work_struct *work)
 	m->recovering = false;
 	mutex_lock(&m->lock);
 	m->powered_down = true;
+	mt6382_nfc_output_open_locked(m);
 	mt6382_xo_hold(m, &m->xo_display, false);
 	mutex_unlock(&m->lock);
 	dev_info(m->dev, "power-down: bridge off%s, reference clock released (%lld us)\n",
@@ -2496,6 +2525,7 @@ static void mt6382_xo_release(void *data)
 	struct mt6382 *m = data;
 
 	mt6382_xo_hold(m, &m->xo_display, false);
+	mt6382_xo_hold(m, &m->xo_nfc, false);
 }
 
 static void mt6382_debugfs_remove(void *data)
@@ -2555,10 +2585,10 @@ static void mt6382_dump_regs(struct mt6382 *m)
  * a GPIO. CKBUF_CTRL is written as a whole like the vendor driver does
  * (0x02 or 0x22), under m->lock.
  *
- * The output needs a powered bridge: with the bridge powered down (display
- * off) the NFC controller does not get a usable clock even with the reference
- * clock on, and the SPI slave reads garbage without it. The request is then
- * only recorded; the bring-up sets the output from the request line again.
+ * With the bridge powered down (display off) the output stays enabled and the
+ * reference clock itself follows the request: the SPI slave needs that clock,
+ * so CKBUF_CTRL is out of reach while it is off. The bring-up sets the output
+ * from the request line again.
  *
  * The request line is a level interrupt whose polarity is the opposite of the
  * level followed last. A change during the update, while the interrupt is
@@ -2577,8 +2607,11 @@ static int mt6382_nfc_clk_follow_locked(struct mt6382 *m, int *raw)
 	on = *raw ^ gpiod_is_active_low(m->nfc_clkreq);
 	want = MT6382_CKBUF_INIT | (on ? MT6382_CKBUF_NFC_CK_OUT_EN : 0);
 
-	if (m->powered_down)
+	if (m->powered_down) {
+		if (m->nfc_out_open)
+			mt6382_xo_hold(m, &m->xo_nfc, on);
 		goto done;
+	}
 	if (m->ckbuf_known) {
 		if (on == m->nfc_clk_on)
 			goto done;
@@ -2669,9 +2702,9 @@ err:
  * The SPI controller is suspended after and resumed before the bridge. Keep
  * the clock request interrupt off in between, so that its thread does not
  * access a suspended controller; a change in the meantime stays pending at
- * the level interrupt and is followed on resume. The NFC output and its
- * reference clock stay as last requested. The display was switched off in
- * the prepare phase (DRM); its power-down ends here at the latest.
+ * the level interrupt and is followed on resume. The display was switched off
+ * in the prepare phase (DRM); its power-down ends here at the latest. A
+ * reference clock held for the NFC output is released during the sleep.
  */
 static int mt6382_suspend(struct device *dev)
 {
@@ -2681,6 +2714,9 @@ static int mt6382_suspend(struct device *dev)
 		flush_work(&m->power_off_work);
 	if (m->nfc_clkreq_irq)
 		disable_irq(m->nfc_clkreq_irq);
+	mutex_lock(&m->lock);
+	mt6382_xo_hold(m, &m->xo_nfc, false);
+	mutex_unlock(&m->lock);
 	return 0;
 }
 
@@ -2688,8 +2724,11 @@ static int mt6382_resume(struct device *dev)
 {
 	struct mt6382 *m = dev_get_drvdata(dev);
 
-	if (m->nfc_clkreq_irq)
+	if (m->nfc_clkreq_irq) {
+		/* a request that lasted through the sleep raises no interrupt */
+		mt6382_nfc_clkreq_thread(m->nfc_clkreq_irq, m);
 		enable_irq(m->nfc_clkreq_irq);
+	}
 	return 0;
 }
 
