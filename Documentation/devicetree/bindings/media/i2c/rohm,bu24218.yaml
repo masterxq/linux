@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/rohm,bu24218.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: ROHM BU24218GWL Optical Image Stabilisation Controller
+
+maintainers:
+  - masterxq <masterxq@users.noreply.github.com>
+
+description:
+  The BU24218GWL moves the lens of a camera module against the motion measured
+  by its gyroscope. It has only RAM; program, coefficients and the calibration
+  of the module have to be written after each power on.
+
+properties:
+  compatible:
+    const: rohm,bu24218
+
+  reg:
+    maxItems: 1
+
+  vdd-supply:
+    description: Supply of the controller and of the lens coils
+
+  vio-supply:
+    description: Supply of the I2C interface
+
+  nvmem-cells:
+    maxItems: 1
+
+  nvmem-cell-names:
+    const: calibration
+
+  firmware-name:
+    maxItems: 1
+
+  rohm,camera-sensor:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Camera sensor behind the stabilised lens
+
+required:
+  - compatible
+  - reg
+  - vdd-supply
+  - vio-supply
+  - nvmem-cells
+  - nvmem-cell-names
+  - firmware-name
+  - rohm,camera-sensor
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        ois@3e {
+            compatible = "rohm,bu24218";
+            reg = <0x3e>;
+            vdd-supply = <&main_cam_ois>;
+            vio-supply = <&cam_vio>;
+            nvmem-cells = <&ois_calibration>;
+            nvmem-cell-names = "calibration";
+            firmware-name = "vendor/device/bu24218.bin";
+            rohm,camera-sensor = <&rear_cam>;
+        };
+    };
+
+...
