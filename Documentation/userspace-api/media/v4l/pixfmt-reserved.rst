@@ -259,6 +259,21 @@ please make a proposal on the linux-media mailing list.
         and it is used by various multimedia hardware blocks like GPU, display
         controllers, ISP and video accelerators.
         It contains four planes for progressive video.
+    * .. _V4L2-PIX-FMT-QCOM-P010-DS:
+
+      - ``V4L2_PIX_FMT_QCOM_P010_DS``
+      - 'QPDS'
+      - Image that the camera ISP of Qualcomm platforms (VFE) writes for the
+        Image Processing Engine (IPE). An image in
+        :ref:`V4L2_PIX_FMT_P010 <V4L2-PIX-FMT-P010>` is followed by the same
+        image with a quarter and with a sixteenth of the width and height.
+
+        Width and height of the larger reduced image are those of the image,
+        rounded up to a multiple of 8 and divided by 4, those of the smaller
+        one result from the larger one in the same way. In the reduced images
+        8 bytes hold 2x2 pixels, four luma and two chroma samples of 10 bits
+        each. The bytes per line are the width times 4, rounded up to a multiple
+        of 64.
     * .. _V4L2-PIX-FMT-AJPG:
 
       - ``V4L2_PIX_FMT_AJPG``
