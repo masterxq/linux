@@ -30,6 +30,9 @@
 #define SLIM_MAX_TX_PORTS 16
 #define SLIM_MAX_RX_PORTS 13
 #define WCD934X_DEFAULT_MCLK_RATE	9600000
+/* SLIMbus channels of the WCN3990 Bluetooth chip */
+#define WCN3990_SCO_RX_CH	157
+#define WCN3990_SCO_TX_CH	161
 /* WCD934x RXn Digital Volume: 1 dB steps from -84 dB, step 84 is 0 dB */
 #define WCD934X_RX_VOL_0DB		84
 
@@ -38,6 +41,7 @@ struct sdm845_snd_data {
 	bool jack_setup;
 	bool slim_port_setup;
 	bool stream_prepared[AFE_PORT_MAX];
+	unsigned int bt_sco_rate;
 	uint32_t pri_mi2s_clk_count;
 	uint32_t sec_mi2s_clk_count;
 	uint32_t quat_mi2s_clk_count;
@@ -210,6 +214,7 @@ static int sdm845_snd_hw_params(struct snd_pcm_substream *substream,
 		ret = sdm845_tdm_snd_hw_params(substream, params);
 		break;
 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+	case SLIMBUS_7_RX...SLIMBUS_7_TX:
 		ret = sdm845_slim_snd_hw_params(substream, params);
 		break;
 	case QUATERNARY_MI2S_RX:
@@ -332,6 +337,12 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 		pdata->slim_port_setup = true;
 
 		break;
+	case SLIMBUS_7_RX:
+		return snd_soc_dai_set_channel_map(codec_dai, 0, NULL, 1,
+						   (unsigned int[]){ WCN3990_SCO_RX_CH });
+	case SLIMBUS_7_TX:
+		return snd_soc_dai_set_channel_map(codec_dai, 1,
+						   (unsigned int[]){ WCN3990_SCO_TX_CH }, 0, NULL);
 	default:
 		break;
 	}
@@ -448,6 +459,7 @@ static int sdm845_snd_startup(struct snd_pcm_substream *substream)
 		}
 		break;
 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+	case SLIMBUS_7_RX...SLIMBUS_7_TX:
 		break;
 
 	default:
@@ -504,6 +516,7 @@ static void  sdm845_snd_shutdown(struct snd_pcm_substream *substream)
 		break;
 
 	case SLIMBUS_0_RX...SLIMBUS_6_TX:
+	case SLIMBUS_7_RX...SLIMBUS_7_TX:
 		break;
 
 	default:
@@ -540,17 +553,38 @@ static const struct snd_soc_ops sdm845_be_ops = {
 	.shutdown = sdm845_snd_shutdown,
 };
 
+/*
+ * The Bluetooth chip converts between the codec on the air and linear PCM, the
+ * rate on SLIMbus has to fit: 8 kHz for CVSD, 16 kHz for mSBC. Only userspace
+ * knows which one the headset agreed on. A front end at 16 kHz takes the ports
+ * along; for all others the control "BT SCO Rate" decides. A new rate applies
+ * to the next start of the ports.
+ */
+static const unsigned int bt_sco_rates[] = { 8000, 16000 };
+
 static int sdm845_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				struct snd_pcm_hw_params *params)
 {
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_interval *rate = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_RATE);
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
-	rate->min = rate->max = DEFAULT_SAMPLE_RATE_48K;
-	channels->min = channels->max = 2;
+	switch (snd_soc_rtd_to_cpu(rtd, 0)->id) {
+	case SLIMBUS_7_RX:
+	case SLIMBUS_7_TX:
+		/* The front end of the voice DSP is always at 8 kHz */
+		if (rate->min != bt_sco_rates[1] || rate->max != bt_sco_rates[1])
+			rate->min = rate->max = data->bt_sco_rate;
+		channels->min = channels->max = 1;
+		break;
+	default:
+		rate->min = rate->max = DEFAULT_SAMPLE_RATE_48K;
+		channels->min = channels->max = 2;
+		break;
+	}
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
@@ -564,7 +598,40 @@ static const struct snd_soc_dapm_widget sdm845_snd_widgets[] = {
 	SND_SOC_DAPM_MIC("Int Mic", NULL),
 };
 
+static const char * const bt_sco_rate_text[] = { "8000", "16000" };
+static SOC_ENUM_SINGLE_EXT_DECL(bt_sco_rate_enum, bt_sco_rate_text);
+
+static int bt_sco_rate_get(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+
+	ucontrol->value.enumerated.item[0] = data->bt_sco_rate == bt_sco_rates[1];
+
+	return 0;
+}
+
+static int bt_sco_rate_put(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct sdm845_snd_data *data = snd_soc_card_get_drvdata(card);
+	unsigned int item = ucontrol->value.enumerated.item[0];
+
+	if (item >= ARRAY_SIZE(bt_sco_rates))
+		return -EINVAL;
+
+	if (data->bt_sco_rate == bt_sco_rates[item])
+		return 0;
+
+	data->bt_sco_rate = bt_sco_rates[item];
+
+	return 1;
+}
+
 static const struct snd_kcontrol_new sdm845_snd_controls[] = {
+	SOC_ENUM_EXT("BT SCO Rate", bt_sco_rate_enum, bt_sco_rate_get, bt_sco_rate_put),
 	SOC_DAPM_PIN_SWITCH("Headphone Jack"),
 	SOC_DAPM_PIN_SWITCH("Headset Mic"),
 };
@@ -598,6 +665,8 @@ static int sdm845_snd_platform_probe(struct platform_device *pdev)
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
+
+	data->bt_sco_rate = bt_sco_rates[0];
 
 	card->driver_name = DRIVER_NAME;
 	card->dapm_widgets = sdm845_snd_widgets;
