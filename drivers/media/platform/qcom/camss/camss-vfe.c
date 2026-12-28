@@ -1065,6 +1065,88 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
 }
 
 /*
+ * vfe_line_pixel_clock - Rate at which a line receives pixels
+ * @line: VFE line
+ *
+ * Return the rate, 0 when it is not known
+ */
+static u64 vfe_line_pixel_clock(struct vfe_line *line)
+{
+	u64 rate;
+
+	if (camss_get_pixel_clock(&line->subdev.entity, &rate))
+		return 0;
+
+	return rate;
+}
+
+/*
+ * vfe_pix_clock_average - Pixel rate of the PIX line spread over the lines
+ * @line: PIX line
+ * @rate: Pixel rate of the sensor
+ *
+ * The pixel rate of a sensor counts the horizontal blanking as well. With the
+ * pixels buffered on their way, the VFE has the time of a whole line for those
+ * that are really there.
+ */
+static u64 vfe_pix_clock_average(struct vfe_line *line, u64 rate)
+{
+	struct media_pad *pad = camss_find_sensor_pad(&line->subdev.entity);
+	u32 width = line->fmt[MSM_VFE_PAD_SINK].width;
+	struct v4l2_ctrl *ctrl;
+	struct v4l2_subdev *sd;
+
+	if (!pad)
+		return rate;
+
+	sd = media_entity_to_v4l2_subdev(pad->entity);
+	ctrl = v4l2_ctrl_find(sd->ctrl_handler, V4L2_CID_HBLANK);
+	if (!ctrl)
+		return rate;
+
+	return div_u64(rate * width, width + v4l2_ctrl_g_ctrl(ctrl));
+}
+
+/*
+ * vfe_min_clock_rate - Lowest rate of the VFE clock for the linked sensors
+ * @vfe: VFE device
+ * @clock: Clock
+ *
+ * Return the rate, 0 when the pixel clock of the sensors is not known
+ */
+static u64 vfe_min_clock_rate(struct vfe_device *vfe, struct camss_clock *clock)
+{
+	u64 max_rate = clock->freq[clock->nfreqs - 1];
+	u64 min_rate = 0;
+	int i;
+
+	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
+		struct vfe_line *line = &vfe->line[i];
+		u64 rate = vfe_line_pixel_clock(line);
+
+		if (vfe_line_is_pix(line)) {
+			camss_add_clock_margin(&rate);
+			if (vfe_line_has_isp(line) && rate >= max_rate) {
+				rate = vfe_pix_clock_average(line,
+							     vfe_line_pixel_clock(line));
+				camss_add_clock_margin(&rate);
+			}
+		} else {
+			u8 bpp;
+
+			bpp = camss_format_get_bpp(line->formats, line->nformats,
+						   line->fmt[MSM_VFE_PAD_SINK].code);
+			rate = div_u64(rate * bpp, 64);
+			camss_add_clock_margin(&rate);
+		}
+
+		min_rate = max(min_rate, rate);
+	}
+
+	return min_rate;
+}
+
+/*
  * vfe_set_clock_rates - Calculate and set clock rates on VFE module
  * @vfe: VFE device
  *
@@ -1073,44 +1155,15 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
 static int vfe_set_clock_rates(struct vfe_device *vfe)
 {
 	struct device *dev = vfe->camss->dev;
-	u64 pixel_clock[VFE_LINE_NUM_MAX];
 	int i, j;
 	int ret;
-
-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
-		ret = camss_get_pixel_clock(&vfe->line[i].subdev.entity,
-					    &pixel_clock[i]);
-		if (ret)
-			pixel_clock[i] = 0;
-	}
 
 	for (i = 0; i < vfe->nclocks; i++) {
 		struct camss_clock *clock = &vfe->clock[i];
 
 		if (vfe_match_clock_names(vfe, clock) && vfe_check_clock_levels(clock)) {
-			u64 min_rate = 0;
+			u64 min_rate = vfe_min_clock_rate(vfe, clock);
 			long rate;
-
-			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
-				u32 tmp;
-				u8 bpp;
-
-				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
-				} else {
-					struct vfe_line *l = &vfe->line[j];
-
-					bpp = camss_format_get_bpp(l->formats,
-								   l->nformats,
-								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
-				}
-
-				if (min_rate < tmp)
-					min_rate = tmp;
-			}
-
-			camss_add_clock_margin(&min_rate);
 
 			for (j = 0; j < clock->nfreqs; j++)
 				if (min_rate < clock->freq[j])
@@ -1154,44 +1207,14 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
  */
 static int vfe_check_clock_rates(struct vfe_device *vfe)
 {
-	u64 pixel_clock[VFE_LINE_NUM_MAX];
-	int i, j;
-	int ret;
-
-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
-		ret = camss_get_pixel_clock(&vfe->line[i].subdev.entity,
-					    &pixel_clock[i]);
-		if (ret)
-			pixel_clock[i] = 0;
-	}
+	int i;
 
 	for (i = 0; i < vfe->nclocks; i++) {
 		struct camss_clock *clock = &vfe->clock[i];
 
 		if (vfe_match_clock_names(vfe, clock) && vfe_check_clock_levels(clock)) {
-			u64 min_rate = 0;
+			u64 min_rate = vfe_min_clock_rate(vfe, clock);
 			unsigned long rate;
-
-			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
-				u32 tmp;
-				u8 bpp;
-
-				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
-				} else {
-					struct vfe_line *l = &vfe->line[j];
-
-					bpp = camss_format_get_bpp(l->formats,
-								   l->nformats,
-								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
-				}
-
-				if (min_rate < tmp)
-					min_rate = tmp;
-			}
-
-			camss_add_clock_margin(&min_rate);
 
 			rate = clk_get_rate(clock->clk);
 			if (rate < min_rate)
