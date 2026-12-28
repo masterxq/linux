@@ -808,6 +808,55 @@ __csid_get_format(struct csid_device *csid,
 	return &csid->fmt[pad];
 }
 
+static bool csid_has_ipp_crop(struct csid_device *csid, unsigned int pad)
+{
+	return !csid_is_lite(csid) &&
+	       csid->res->hw_ops == &csid_ops_gen2 &&
+	       pad == MSM_CSID_PAD_FIRST_SRC + VFE_LINE_PIX;
+}
+
+static struct v4l2_rect *
+__csid_get_crop(struct csid_device *csid,
+		struct v4l2_subdev_state *sd_state,
+		enum v4l2_subdev_format_whence which)
+{
+	if (which == V4L2_SUBDEV_FORMAT_TRY)
+		return v4l2_subdev_state_get_crop(sd_state,
+						  MSM_CSID_PAD_FIRST_SRC + VFE_LINE_PIX);
+
+	return &csid->ipp_crop;
+}
+
+static void csid_try_crop(struct csid_device *csid,
+			  struct v4l2_subdev_state *sd_state,
+			  struct v4l2_rect *rect,
+			  enum v4l2_subdev_format_whence which)
+{
+	struct v4l2_mbus_framefmt *sink;
+
+	sink = __csid_get_format(csid, sd_state, MSM_CSID_PAD_SINK, which);
+
+	rect->left &= ~0x1;
+	rect->top &= ~0x1;
+	rect->width &= ~0x1;
+	rect->height &= ~0x1;
+
+	if (rect->width < 2)
+		rect->width = 2;
+	if (rect->height < 2)
+		rect->height = 2;
+
+	if (rect->width > sink->width)
+		rect->width = sink->width;
+	if (rect->height > sink->height)
+		rect->height = sink->height;
+
+	if (rect->left + rect->width > sink->width)
+		rect->left = (sink->width - rect->width) & ~0x1;
+	if (rect->top + rect->height > sink->height)
+		rect->top = (sink->height - rect->height) & ~0x1;
+}
+
 /*
  * csid_try_format - Handle try format by pad subdev method
  * @csid: CSID device
@@ -844,7 +893,7 @@ static void csid_try_format(struct csid_device *csid,
 
 		break;
 
-	case MSM_CSID_PAD_SRC:
+	default:
 		if (csid->testgen.nmodes == CSID_PAYLOAD_MODE_DISABLED ||
 		    csid->testgen_mode->cur.val == 0) {
 			/* Test generator is disabled, */
@@ -852,8 +901,16 @@ static void csid_try_format(struct csid_device *csid,
 			u32 code = fmt->code;
 
 			*fmt = *__csid_get_format(csid, sd_state,
-						      MSM_CSID_PAD_SINK, which);
+						  MSM_CSID_PAD_SINK, which);
 			fmt->code = csid->res->hw_ops->src_pad_code(csid, fmt->code, 0, code);
+			if (csid_has_ipp_crop(csid, pad)) {
+				struct v4l2_rect *crop = __csid_get_crop(csid, sd_state, which);
+
+				if (crop && crop->width && crop->height) {
+					fmt->width = crop->width;
+					fmt->height = crop->height;
+				}
+			}
 		} else {
 			/* Test generator is enabled, set format on source */
 			/* pad to allow test generator usage */
@@ -1005,12 +1062,96 @@ static int csid_set_format(struct v4l2_subdev *sd,
 
 	/* Propagate the format from sink to source pads */
 	if (fmt->pad == MSM_CSID_PAD_SINK) {
+		if (!csid_is_lite(csid) && csid->res->hw_ops == &csid_ops_gen2) {
+			struct v4l2_rect *crop = __csid_get_crop(csid, sd_state, fmt->which);
+
+			if (crop) {
+				crop->left = 0;
+				crop->top = 0;
+				crop->width = fmt->format.width;
+				crop->height = fmt->format.height;
+			}
+		}
+
 		for (i = MSM_CSID_PAD_FIRST_SRC; i < MSM_CSID_PADS_NUM; ++i) {
 			format = __csid_get_format(csid, sd_state, i, fmt->which);
 
 			*format = fmt->format;
 			csid_try_format(csid, sd_state, i, format, fmt->which);
 		}
+	} else if (csid_has_ipp_crop(csid, fmt->pad) &&
+		   csid->testgen.nmodes != CSID_PAYLOAD_MODE_DISABLED &&
+		   csid->testgen_mode->cur.val != 0) {
+		struct v4l2_rect *crop = __csid_get_crop(csid, sd_state, fmt->which);
+
+		if (crop) {
+			crop->left = 0;
+			crop->top = 0;
+			crop->width = fmt->format.width;
+			crop->height = fmt->format.height;
+		}
+	}
+
+	return 0;
+}
+
+static int csid_get_selection(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *sd_state,
+			      struct v4l2_subdev_selection *sel)
+{
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	struct v4l2_mbus_framefmt *sink;
+	struct v4l2_rect *crop;
+
+	if (!csid_has_ipp_crop(csid, sel->pad))
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		sink = __csid_get_format(csid, sd_state, MSM_CSID_PAD_SINK, sel->which);
+		if (!sink)
+			return -EINVAL;
+
+		sel->r.left = 0;
+		sel->r.top = 0;
+		sel->r.width = sink->width;
+		sel->r.height = sink->height;
+		return 0;
+	case V4L2_SEL_TGT_CROP:
+		crop = __csid_get_crop(csid, sd_state, sel->which);
+		if (!crop)
+			return -EINVAL;
+
+		sel->r = *crop;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int csid_set_selection(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *sd_state,
+			      struct v4l2_subdev_selection *sel)
+{
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	struct v4l2_mbus_framefmt *fmt;
+	struct v4l2_rect *crop;
+
+	if (!csid_has_ipp_crop(csid, sel->pad) ||
+	    sel->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+
+	crop = __csid_get_crop(csid, sd_state, sel->which);
+	if (!crop)
+		return -EINVAL;
+
+	csid_try_crop(csid, sd_state, &sel->r, sel->which);
+	*crop = sel->r;
+
+	fmt = __csid_get_format(csid, sd_state, sel->pad, sel->which);
+	if (fmt) {
+		fmt->width = crop->width;
+		fmt->height = crop->height;
 	}
 
 	return 0;
@@ -1337,6 +1478,8 @@ static const struct v4l2_subdev_pad_ops csid_pad_ops = {
 	.enum_frame_size = csid_enum_frame_size,
 	.get_fmt = csid_get_format,
 	.set_fmt = csid_set_format,
+	.get_selection = csid_get_selection,
+	.set_selection = csid_set_selection,
 };
 
 static const struct v4l2_subdev_ops csid_v4l2_ops = {

@@ -24,6 +24,11 @@
 #define MSM_VFE_PADS_NUM 2
 
 #define MSM_VFE_IMAGE_MASTERS_NUM 7
+
+/* Write masters of the full size YUV output of the VFE 170 PIX path */
+#define VFE_WM_FULL_Y 3
+#define VFE_WM_FULL_C 4
+
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
 
 /* VFE halt timeout */
@@ -240,6 +245,7 @@ extern const struct camss_formats vfe_formats_rdi_8x96;
 extern const struct camss_formats vfe_formats_pix_8x96;
 extern const struct camss_formats vfe_formats_rdi_845;
 extern const struct camss_formats vfe_formats_pix_845;
+extern const struct camss_formats vfe_formats_pix_170;
 
 extern const struct vfe_hw_ops vfe_ops_4_1;
 extern const struct vfe_hw_ops vfe_ops_4_7;
@@ -262,6 +268,13 @@ void vfe_put(struct vfe_device *vfe);
  * Return whether VFE is VFE lite
  */
 bool vfe_is_lite(struct vfe_device *vfe);
+
+static inline bool vfe_line_is_pix(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+
+	return line->id == VFE_LINE_PIX && !vfe->res->is_lite;
+}
 
 /*
  * vfe_hw_version - Process write master done interrupt

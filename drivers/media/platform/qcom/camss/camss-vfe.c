@@ -272,6 +272,28 @@ const struct camss_formats vfe_formats_pix_8x96 = {
 	.formats = formats_pix_8x96
 };
 
+static const struct camss_format_info formats_pix_170[] = {
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV21, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+};
+
+static const u32 formats_pix_sink_170[] = {
+	MEDIA_BUS_FMT_SBGGR12_1X12,
+	MEDIA_BUS_FMT_SGBRG12_1X12,
+	MEDIA_BUS_FMT_SGRBG12_1X12,
+	MEDIA_BUS_FMT_SRGGB12_1X12,
+	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SGRBG10_1X10,
+	MEDIA_BUS_FMT_SRGGB10_1X10,
+	MEDIA_BUS_FMT_SBGGR8_1X8,
+	MEDIA_BUS_FMT_SGBRG8_1X8,
+	MEDIA_BUS_FMT_SGRBG8_1X8,
+	MEDIA_BUS_FMT_SRGGB8_1X8,
+};
+
 const struct camss_formats vfe_formats_rdi_845 = {
 	.nformats = ARRAY_SIZE(formats_rdi_845),
 	.formats = formats_rdi_845
@@ -281,6 +303,11 @@ const struct camss_formats vfe_formats_rdi_845 = {
 const struct camss_formats vfe_formats_pix_845 = {
 	.nformats = ARRAY_SIZE(formats_rdi_845),
 	.formats = formats_rdi_845
+};
+
+const struct camss_formats vfe_formats_pix_170 = {
+	.nformats = ARRAY_SIZE(formats_pix_170),
+	.formats = formats_pix_170
 };
 
 static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
@@ -340,6 +367,36 @@ static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 			return sink_code;
 		}
 		break;
+	case CAMSS_845:
+		if (vfe_line_is_pix(line)) {
+			switch (sink_code) {
+			case MEDIA_BUS_FMT_SBGGR8_1X8:
+			case MEDIA_BUS_FMT_SGBRG8_1X8:
+			case MEDIA_BUS_FMT_SGRBG8_1X8:
+			case MEDIA_BUS_FMT_SRGGB8_1X8:
+			case MEDIA_BUS_FMT_SBGGR10_1X10:
+			case MEDIA_BUS_FMT_SGBRG10_1X10:
+			case MEDIA_BUS_FMT_SGRBG10_1X10:
+			case MEDIA_BUS_FMT_SRGGB10_1X10:
+			case MEDIA_BUS_FMT_SBGGR12_1X12:
+			case MEDIA_BUS_FMT_SGBRG12_1X12:
+			case MEDIA_BUS_FMT_SGRBG12_1X12:
+			case MEDIA_BUS_FMT_SRGGB12_1X12:
+			{
+				u32 src_code[] = {
+					MEDIA_BUS_FMT_YUYV8_1_5X8,
+				};
+
+				return camss_format_find_code(src_code,
+							      ARRAY_SIZE(src_code),
+							      index,
+							      src_req_code);
+			}
+			default:
+				break;
+			}
+		}
+		fallthrough;
 	case CAMSS_660:
 	case CAMSS_2290:
 	case CAMSS_6150:
@@ -349,7 +406,6 @@ static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 	case CAMSS_8250:
 	case CAMSS_8280XP:
 	case CAMSS_8300:
-	case CAMSS_845:
 	case CAMSS_8550:
 	case CAMSS_8650:
 	case CAMSS_8775P:
@@ -484,9 +540,12 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	output->buf[index] = vfe_buf_get_pending(output);
 
 	if (output->buf[index]) {
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[index]->addr[0],
-				   line);
+		unsigned int w;
+
+		for (w = 0; w < output->wm_num; w++)
+			ops->vfe_wm_update(vfe, output->wm_idx[w],
+					   output->buf[index]->addr[w],
+					   line);
 		ops->reg_update(vfe, line->id);
 	} else {
 		output->gen2.active_num--;
@@ -543,15 +602,19 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
-	ops->vfe_wm_start(vfe, output->wm_idx[0], line);
+	for (i = 0; i < output->wm_num; i++)
+		ops->vfe_wm_start(vfe, output->wm_idx[i], line);
 
 	for (i = 0; i < CAMSS_INIT_BUF_COUNT; i++) {
+		unsigned int w;
+
 		output->buf[i] = vfe_buf_get_pending(output);
 		if (!output->buf[i])
 			break;
 		output->gen2.active_num++;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[i]->addr[0], line);
+		for (w = 0; w < output->wm_num; w++)
+			ops->vfe_wm_update(vfe, output->wm_idx[w],
+					   output->buf[i]->addr[w], line);
 		ops->reg_update(vfe, line->id);
 	}
 
@@ -585,9 +648,12 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 
 	if (output->state == VFE_OUTPUT_ON &&
 	    output->gen2.active_num < 2) {
+		unsigned int w;
+
 		output->buf[output->gen2.active_num++] = buf;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   buf->addr[0], line);
+		for (w = 0; w < output->wm_num; w++)
+			ops->vfe_wm_update(vfe, output->wm_idx[w],
+					   buf->addr[w], line);
 		ops->reg_update(vfe, line->id);
 	} else {
 		vfe_buf_add_pending(output, buf);
@@ -664,14 +730,25 @@ int vfe_get_output_v2(struct vfe_line *line)
 		goto error;
 	}
 
-	output->wm_num = 1;
+	if (vfe_line_is_pix(line) && vfe->camss->res->version == CAMSS_845) {
+		/*
+		 * Titan 170 IFE_OUT_FULL uses WM 3 (Y plane) and WM 4 (UV plane)
+		 * grouped in composite group 0.
+		 */
+		output->wm_num = 2;
+		output->wm_idx[0] = 3;
+		output->wm_idx[1] = 4;
+		vfe->wm_output_map[3] = line->id;
+		vfe->wm_output_map[4] = line->id;
+	} else {
+		output->wm_num = 1;
 
-	/* Correspondence between VFE line number and WM number.
-	 * line 0 -> RDI 0, line 1 -> RDI1, line 2 -> RDI2, line 3 -> PIX/RDI3
-	 * Note this 1:1 mapping will not work for PIX streams.
-	 */
-	output->wm_idx[0] = line->id;
-	vfe->wm_output_map[line->id] = line->id;
+		/* Correspondence between VFE line number and WM number.
+		 * line 0 -> RDI 0, line 1 -> RDI1, line 2 -> RDI2, line 3 -> RDI3
+		 */
+		output->wm_idx[0] = line->id;
+		vfe->wm_output_map[line->id] = line->id;
+	}
 
 	output->drop_update_idx = 0;
 
@@ -1332,6 +1409,7 @@ static void vfe_try_format(struct vfe_line *line,
 			   struct v4l2_mbus_framefmt *fmt,
 			   enum v4l2_subdev_format_whence which)
 {
+	struct vfe_device *vfe = to_vfe(line);
 	unsigned int i;
 	u32 code;
 
@@ -1339,13 +1417,23 @@ static void vfe_try_format(struct vfe_line *line,
 	case MSM_VFE_PAD_SINK:
 		/* Set format on sink pad */
 
-		for (i = 0; i < line->nformats; i++)
-			if (fmt->code == line->formats[i].code)
-				break;
+		if (vfe->camss->res->version == CAMSS_845 &&
+		    vfe_line_is_pix(line)) {
+			for (i = 0; i < ARRAY_SIZE(formats_pix_sink_170); i++)
+				if (fmt->code == formats_pix_sink_170[i])
+					break;
 
-		/* If not found, use UYVY as default */
-		if (i >= line->nformats)
-			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+			if (i >= ARRAY_SIZE(formats_pix_sink_170))
+				fmt->code = formats_pix_sink_170[0];
+		} else {
+			for (i = 0; i < line->nformats; i++)
+				if (fmt->code == line->formats[i].code)
+					break;
+
+			/* If not found, use UYVY as default */
+			if (i >= line->nformats)
+				fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
+		}
 
 		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
@@ -1364,7 +1452,7 @@ static void vfe_try_format(struct vfe_line *line,
 
 		fmt->code = vfe_src_pad_code(line, fmt->code, 0, code);
 
-		if (line->id == VFE_LINE_PIX) {
+		if (vfe_line_is_pix(line)) {
 			struct v4l2_rect *rect;
 
 			rect = __vfe_get_crop(line, sd_state, which);
@@ -1391,7 +1479,10 @@ static void vfe_try_compose(struct vfe_line *line,
 			    struct v4l2_rect *rect,
 			    enum v4l2_subdev_format_whence which)
 {
+	struct vfe_device *vfe = to_vfe(line);
 	struct v4l2_mbus_framefmt *fmt;
+	u32 ratio_max = (vfe->camss->res->version == CAMSS_845) ?
+			(SCALER_RATIO_MAX / 2) : SCALER_RATIO_MAX;
 
 	fmt = __vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
 
@@ -1401,15 +1492,16 @@ static void vfe_try_compose(struct vfe_line *line,
 	if (rect->height > fmt->height)
 		rect->height = fmt->height;
 
-	if (fmt->width > rect->width * SCALER_RATIO_MAX)
-		rect->width = (fmt->width + SCALER_RATIO_MAX - 1) /
-							SCALER_RATIO_MAX;
+	if (fmt->width > rect->width * ratio_max)
+		rect->width = (fmt->width + ratio_max - 1) / ratio_max;
 
 	rect->width &= ~0x1;
 
-	if (fmt->height > rect->height * SCALER_RATIO_MAX)
-		rect->height = (fmt->height + SCALER_RATIO_MAX - 1) /
-							SCALER_RATIO_MAX;
+	if (fmt->height > rect->height * ratio_max)
+		rect->height = (fmt->height + ratio_max - 1) / ratio_max;
+
+	if (vfe->camss->res->version == CAMSS_845)
+		rect->height &= ~0x1;
 
 	if (rect->width < 16)
 		rect->width = 16;
@@ -1430,6 +1522,7 @@ static void vfe_try_crop(struct vfe_line *line,
 			 struct v4l2_rect *rect,
 			 enum v4l2_subdev_format_whence which)
 {
+	struct vfe_device *vfe = to_vfe(line);
 	struct v4l2_rect *compose;
 
 	compose = __vfe_get_compose(line, sd_state, which);
@@ -1446,9 +1539,20 @@ static void vfe_try_crop(struct vfe_line *line,
 	if (rect->height + rect->top > compose->height)
 		rect->top = compose->height - rect->height;
 
-	/* wm in line based mode writes multiple of 16 horizontally */
-	rect->left += (rect->width & 0xf) >> 1;
-	rect->width &= ~0xf;
+	if (vfe->camss->res->version == CAMSS_845) {
+		/*
+		 * Titan 170 bus WM supports 2-pixel aligned buffer width with
+		 * independent stride alignment (avoids truncating 1928->1920).
+		 */
+		rect->left &= ~0x1;
+		rect->top &= ~0x1;
+		rect->width &= ~0x1;
+		rect->height &= ~0x1;
+	} else {
+		/* wm in line based mode writes multiple of 16 horizontally */
+		rect->left += (rect->width & 0xf) >> 1;
+		rect->width &= ~0xf;
+	}
 
 	if (rect->width < 16) {
 		rect->left = 0;
@@ -1474,12 +1578,21 @@ static int vfe_enum_mbus_code(struct v4l2_subdev *sd,
 			      struct v4l2_subdev_mbus_code_enum *code)
 {
 	struct vfe_line *line = v4l2_get_subdevdata(sd);
+	struct vfe_device *vfe = to_vfe(line);
 
 	if (code->pad == MSM_VFE_PAD_SINK) {
-		if (code->index >= line->nformats)
-			return -EINVAL;
+		if (vfe->camss->res->version == CAMSS_845 &&
+		    vfe_line_is_pix(line)) {
+			if (code->index >= ARRAY_SIZE(formats_pix_sink_170))
+				return -EINVAL;
 
-		code->code = line->formats[code->index].code;
+			code->code = formats_pix_sink_170[code->index];
+		} else {
+			if (code->index >= line->nformats)
+				return -EINVAL;
+
+			code->code = line->formats[code->index].code;
+		}
 	} else {
 		struct v4l2_mbus_framefmt *sink_fmt;
 
@@ -1595,7 +1708,7 @@ static int vfe_set_format(struct v4l2_subdev *sd,
 		vfe_try_format(line, sd_state, MSM_VFE_PAD_SRC, format,
 			       fmt->which);
 
-		if (line->id != VFE_LINE_PIX)
+		if (!vfe_line_is_pix(line))
 			return 0;
 
 		/* Reset sink pad compose selection */
@@ -1629,7 +1742,7 @@ static int vfe_get_selection(struct v4l2_subdev *sd,
 	struct v4l2_rect *rect;
 	int ret;
 
-	if (line->id != VFE_LINE_PIX)
+	if (!vfe_line_is_pix(line))
 		return -EINVAL;
 
 	if (sel->pad == MSM_VFE_PAD_SINK)
@@ -1698,7 +1811,7 @@ static int vfe_set_selection(struct v4l2_subdev *sd,
 	struct v4l2_rect *rect;
 	int ret;
 
-	if (line->id != VFE_LINE_PIX)
+	if (!vfe_line_is_pix(line))
 		return -EINVAL;
 
 	if (sel->target == V4L2_SEL_TGT_COMPOSE &&
@@ -1914,7 +2027,7 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 		init_completion(&l->output.sof);
 		init_completion(&l->output.reg_update);
 
-		if (i == VFE_LINE_PIX) {
+		if (i == VFE_LINE_PIX && !res->vfe.is_lite) {
 			l->nformats = res->vfe.formats_pix->nformats;
 			l->formats = res->vfe.formats_pix->formats;
 		} else {
@@ -2030,6 +2143,10 @@ static int vfe_bpl_align_pix(struct vfe_device *vfe)
 		 */
 		ret = 0;
 		break;
+	case CAMSS_845:
+		/* Stride required by the video encoder for buffer sharing */
+		ret = 128;
+		break;
 	default:
 		break;
 	}
@@ -2103,7 +2220,7 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		}
 
 		video_out->ops = &vfe->video_ops;
-		if (i == VFE_LINE_PIX) {
+		if (vfe_line_is_pix(&vfe->line[i])) {
 			video_out->bpl_alignment = vfe_bpl_align_pix(vfe);
 			video_out->line_based = 1;
 		} else {

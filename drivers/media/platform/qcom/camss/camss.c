@@ -1468,7 +1468,7 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 			.has_pd = true,
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_845
+			.formats_pix = &vfe_formats_pix_170
 		}
 	},
 
@@ -1496,7 +1496,7 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 			.has_pd = true,
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_845
+			.formats_pix = &vfe_formats_pix_170
 		}
 	},
 
