@@ -285,10 +285,30 @@ static void gdsc_retain_ff_on(struct gdsc *sc)
 static int gdsc_enable(struct generic_pm_domain *domain)
 {
 	struct gdsc *sc = domain_to_gdsc(domain);
+	bool hwmode = false;
+	u32 val;
 	int ret;
 
 	if (sc->pwrsts == PWRSTS_ON)
 		return gdsc_deassert_reset(sc);
+
+	/*
+	 * System sleep turns the domain off and on without its consumer. If
+	 * the consumer had it in HW mode, the domain does not come up before
+	 * the HW asks for it. Turn it on in SW mode and restore the mode then.
+	 */
+	if (sc->flags & HW_CTRL_TRIGGER) {
+		ret = regmap_read(sc->regmap, sc->gdscr, &val);
+		if (ret)
+			return ret;
+
+		hwmode = val & HW_CONTROL_MASK;
+		if (hwmode) {
+			ret = gdsc_hwctrl(sc, false);
+			if (ret)
+				return ret;
+		}
+	}
 
 	if (sc->flags & SW_RESET) {
 		gdsc_assert_reset(sc);
@@ -334,6 +354,13 @@ static int gdsc_enable(struct generic_pm_domain *domain)
 		 * We wait 1us before returning to ensure the firmware
 		 * can't immediately poll the status bits.
 		 */
+		udelay(1);
+	}
+
+	if (hwmode) {
+		ret = gdsc_hwctrl(sc, true);
+		if (ret)
+			return ret;
 		udelay(1);
 	}
 
