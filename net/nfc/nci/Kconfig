@@ -27,3 +27,14 @@ config NFC_NCI_UART
 	default n
 	help
 	  Say yes if you use an NCI driver that requires UART link layer.
+
+config NFC_NCI_KUNIT_TEST
+	tristate "KUnit tests for the NCI core" if !KUNIT_ALL_TESTS
+	depends on NFC_NCI && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Tests of the NCI core against a simulated NFC controller: the
+	  capabilities of NCI 1.x and 2.0 controllers and the discovery of
+	  NFC Execution Environments.
+
+	  If unsure, say N.
