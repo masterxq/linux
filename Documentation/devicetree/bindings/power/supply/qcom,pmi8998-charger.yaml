@@ -68,8 +68,15 @@ properties:
         - description: charge current in microampere, 0 to not charge
         - description: charge voltage in microvolt
 
+  '#cooling-cells':
+    const: 2
+    description:
+      Each cooling state takes 250 mA from the highest charge current of
+      qcom,charge-temperature-zones, down to 500 mA.
+
 dependentRequired:
   qcom,charge-temperature-zones: [ 'qcom,battery-gauge' ]
+  '#cooling-cells': [ 'qcom,charge-temperature-zones' ]
 
 required:
   - compatible
@@ -117,5 +124,6 @@ examples:
             <10000 1500000 4400000>,
             <45000 750000 4100000>,
             <55000 0 0>;
+        #cooling-cells = <2>;
       };
     };
