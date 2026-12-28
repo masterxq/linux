@@ -1741,11 +1741,10 @@ static bool qca_wakeup(struct hci_dev *hdev)
 	if (!hu->serdev)
 		return true;
 
-	/* BT SoC attached through the serial bus is handled by the serdev driver.
-	 * So we need to use the device handle of the serdev driver to get the
-	 * status of device may wakeup.
+	/* The wakeup interrupt belongs to the UART the BT SoC is attached to,
+	 * so its wakeup setting is the one that counts.
 	 */
-	wakeup = device_may_wakeup(&hu->serdev->ctrl->dev);
+	wakeup = device_may_wakeup(hu->serdev->ctrl->host);
 	bt_dev_dbg(hu->hdev, "wakeup status : %d", wakeup);
 
 	return wakeup;
@@ -2064,7 +2063,7 @@ retry:
 		hu->hdev->hw_error = qca_hw_error;
 		hu->hdev->reset = qca_reset;
 		if (hu->serdev) {
-			if (device_can_wakeup(hu->serdev->ctrl->dev.parent))
+			if (device_can_wakeup(hu->serdev->ctrl->host))
 				hu->hdev->wakeup = qca_wakeup;
 		}
 	} else if (ret == -ENOENT) {
