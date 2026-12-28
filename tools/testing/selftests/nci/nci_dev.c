@@ -914,6 +914,41 @@ TEST_F(NCI, deinit)
 	EXPECT_EQ(rc, 0);
 }
 
+/* Closing the socket must not wait for the response to the last command */
+TEST_F(NCI, t4t_tag_close_pending)
+{
+	int nfc_sock, status;
+	pthread_t thread_t;
+	char buf[256];
+	int len;
+
+	status = start_polling(self->dev_idex, self->proto, self->virtual_nci_fd,
+			       self->sd, self->fid, self->pid);
+	EXPECT_EQ(status, 0);
+
+	nfc_sock = connect_tag(self->dev_idex, self->virtual_nci_fd, self->sd,
+			       self->fid, self->pid);
+	ASSERT_GT(nfc_sock, -1);
+
+	send(nfc_sock, &nci_t4t_select_cmd[3], sizeof(nci_t4t_select_cmd) - 3, 0);
+	len = read(self->virtual_nci_fd, buf, sizeof(buf));
+	ASSERT_EQ(len, sizeof(nci_t4t_select_cmd));
+
+	status = pthread_create(&thread_t, NULL, virtual_deactivate_proc,
+				(void *)&self->virtual_nci_fd);
+	ASSERT_EQ(status, 0);
+	close(nfc_sock);
+	EXPECT_EQ(join_thread_status(thread_t), 0);
+
+	/* The device can be used at once */
+	status = start_polling(self->dev_idex, self->proto, self->virtual_nci_fd,
+			       self->sd, self->fid, self->pid);
+	EXPECT_EQ(status, 0);
+	status = stop_polling(self->dev_idex, self->virtual_nci_fd, self->sd,
+			      self->fid, self->pid);
+	EXPECT_EQ(status, 0);
+}
+
 /* Card emulation: the test plays the controller and the reader behind it */
 
 #define MAX_ANSWERS	3
