@@ -286,8 +286,11 @@ static int configure(struct ipe *ipe, const struct ipe_fw_config_io *io)
 		return ret;
 	ret = ipe_hfi_config_io(&ipe->hfi, ipe->handle, ipe->io_dma,
 				&scratch_size);
-	if (!ret)
+	if (!ret) {
+		dev_dbg(ipe->dev, "firmware needs %u bytes per frame\n",
+			scratch_size);
 		ret = alloc_scratch(ipe, scratch_size);
+	}
 	if (ret) {
 		ipe_hfi_close(&ipe->hfi, ipe->handle);
 		return ret;

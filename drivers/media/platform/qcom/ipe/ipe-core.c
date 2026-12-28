@@ -297,8 +297,11 @@ static int init_power(struct ipe *ipe)
 		return dev_err_probe(dev, PTR_ERR(ipe->icc_mem),
 				     "No path to the memory\n");
 	ipe->icc_cfg = devm_of_icc_get(dev, "config");
-	return dev_err_probe(dev, PTR_ERR_OR_ZERO(ipe->icc_cfg),
-			     "No path to the registers\n");
+	if (IS_ERR(ipe->icc_cfg))
+		return dev_err_probe(dev, PTR_ERR(ipe->icc_cfg),
+				     "No path to the registers\n");
+
+	return 0;
 }
 
 static int ipe_probe(struct platform_device *pdev)

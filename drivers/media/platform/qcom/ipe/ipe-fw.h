@@ -183,6 +183,10 @@ struct ipe_fw_window {
 	__le32 height;
 };
 
+#define IPE_WARP_TAPS	3
+#define IPE_WARP_PHASES	16
+#define IPE_WARP_TAP_MASK	GENMASK(13, 0)
+
 struct ipe_fw_warp {
 	struct ipe_fw_window zoom;
 	struct ipe_fw_window ife_zoom;
@@ -192,7 +196,8 @@ struct ipe_fw_warp {
 	__le32 invalid_cb;
 	__le32 invalid_cr;
 	__le32 output_8bit;
-	__le16 opg_coeff[3][16];
+	/* Weights of the interpolation, Q12, by distance in 1/32 pixel */
+	__le16 taps[IPE_WARP_TAPS][IPE_WARP_PHASES];
 	__le32 shift_x;
 	__le32 shift_y;
 	__le32 grid_enable;

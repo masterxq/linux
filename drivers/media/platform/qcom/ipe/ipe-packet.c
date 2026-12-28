@@ -6,7 +6,9 @@
  * own.
  */
 
+#include <linux/bits.h>
 #include <linux/kernel.h>
+#include <linux/math.h>
 #include <linux/overflow.h>
 #include <linux/string.h>
 
@@ -60,6 +62,39 @@ static void set_clamp(struct ipe_fw_clamp *clamp, u32 format)
 	clamp->chroma_max = max;
 }
 
+/*
+ * The warp unit cuts out the part of the input that has the aspect ratio of
+ * the output, even if nothing is warped. It interpolates between four pixels.
+ * Cubic convolution (Catmull-Rom) gives the first three weights, the hardware
+ * derives the last one, so that the sum is 1.
+ */
+static void set_warp(struct ipe_fw_warp *warp, const struct ipe_fw_image *in)
+{
+	int i;
+
+	warp->zoom.full_width = in->width;
+	warp->zoom.full_height = in->height;
+	warp->invalid_cb = cpu_to_le32(512);
+	warp->invalid_cr = cpu_to_le32(512);
+	warp->output_8bit = cpu_to_le32(1);
+
+	/* t = i / 32, results in 1/4096 */
+	for (i = 0; i < IPE_WARP_PHASES; i++) {
+		int i2 = i * i, i3 = i2 * i;
+		int taps[IPE_WARP_TAPS] = {
+			-i3 + 64 * i2 - 1024 * i,
+			3 * i3 - 160 * i2 + 65536,
+			-3 * i3 + 128 * i2 + 1024 * i,
+		};
+		int j;
+
+		for (j = 0; j < IPE_WARP_TAPS; j++)
+			warp->taps[j][i] =
+				cpu_to_le16(DIV_ROUND_CLOSEST(taps[j], 16) &
+					    IPE_WARP_TAP_MASK);
+	}
+}
+
 /* Settings of a frame that is only scaled */
 void ipe_packet_init(struct ipe_packet *p, const struct ipe_fw_config_io *io)
 {
@@ -69,10 +104,8 @@ void ipe_packet_init(struct ipe_packet *p, const struct ipe_fw_config_io *io)
 
 	memset(p, 0, offsetof(struct ipe_packet, commands));
 
-	for (i = 0; i < 2; i++) {
-		s->warp[i].zoom.full_width = in->width;
-		s->warp[i].zoom.full_height = in->height;
-	}
+	for (i = 0; i < 2; i++)
+		set_warp(&s->warp[i], in);
 	for (i = 0; i < 3; i++) {
 		s->ds4[i].coeff7 = cpu_to_le32(125);
 		s->ds4[i].coeff16 = cpu_to_le32(91);
