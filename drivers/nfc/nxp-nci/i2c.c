@@ -211,6 +211,13 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 
 	mutex_lock(&info->info_lock);
 
+	/*
+	 * A pull-up raises the line when the controller is switched off. There
+	 * is nothing to read then, and it is no fault either.
+	 */
+	if (info->mode == NXP_NCI_MODE_COLD)
+		goto exit_irq_handled;
+
 	if (phy->hard_fault != 0)
 		goto exit_irq_handled;
 
@@ -222,7 +229,6 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 		r = nxp_nci_i2c_fw_read(phy, &skb);
 		break;
 	case NXP_NCI_MODE_COLD:
-		r = -EREMOTEIO;
 		break;
 	}
 
