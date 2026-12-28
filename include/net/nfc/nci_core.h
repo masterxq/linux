@@ -264,6 +264,13 @@ struct nci_dev {
 	__u8			manufact_id;
 	__u32			manufact_specific_info;
 
+	/* Card emulation by the host */
+	bool			ce_running;
+	bool			ce_rx_drop;	/* rest of a dropped command */
+	bool			routing_requested;
+	bool			routing_offhost; /* a route not to the host */
+	unsigned int		routing_entries;
+
 	/* received during NCI_OP_NFCEE_DISCOVER_RSP and its notifications */
 	bool			nfcee_discovering;
 	__u8			num_nfcee_announced;

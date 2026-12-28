@@ -130,6 +130,7 @@
 #define NCI_LA_SEL_INFO						0x32
 #define NCI_LF_PROTOCOL_TYPE					0x50
 #define NCI_LF_CON_BITR_F					0x54
+#define NCI_LI_A_RATS_TB1					0x58
 
 /* NCI Configuration Parameters masks */
 #define NCI_LA_SEL_INFO_ISO_DEP_MASK				0x20
@@ -140,6 +141,16 @@
 
 /* NCI 2.x Feature Enable Bit */
 #define NCI_FEATURE_DISABLE					0x00
+
+/* NFCC Features */
+#define NCI_NFCC_FEATURE_ROUTING_TECHNOLOGY			BIT(9)
+#define NCI_NFCC_FEATURE_ROUTING_PROTOCOL			BIT(10)
+
+/* Listen Mode Routing */
+#define NCI_ROUTING_TECHNOLOGY					0x00
+#define NCI_ROUTING_PROTOCOL					0x01
+#define NCI_ROUTING_DH						0x00
+#define NCI_ROUTING_POWER_ON					0x01
 
 /* NCI Reset types */
 #define NCI_RESET_TYPE_KEEP_CONFIG				0x00
@@ -283,6 +294,23 @@ struct nci_rf_disc_map_cmd {
 					[NCI_MAX_NUM_MAPPING_CONFIGS];
 } __packed;
 
+#define NCI_OP_RF_SET_LISTEN_MODE_ROUTING_CMD	nci_opcode_pack(NCI_GID_RF_MGMT, 0x01)
+struct nci_routing_entry {
+	__u8	type;
+	__u8	len;
+	__u8	route;
+	__u8	power_state;
+	__u8	value;		/* RF technology or protocol */
+} __packed;
+
+struct nci_rf_set_routing_cmd {
+	__u8	more;
+	__u8	num_entries;
+	struct nci_routing_entry	entries[2];
+} __packed;
+
+#define NCI_OP_RF_GET_LISTEN_MODE_ROUTING_CMD	nci_opcode_pack(NCI_GID_RF_MGMT, 0x02)
+
 #define NCI_OP_RF_DISCOVER_CMD		nci_opcode_pack(NCI_GID_RF_MGMT, 0x03)
 struct disc_config {
 	__u8	rf_tech_and_mode;
@@ -382,6 +410,10 @@ struct nci_core_conn_create_rsp {
 
 #define NCI_OP_RF_DISCOVER_MAP_RSP	nci_opcode_pack(NCI_GID_RF_MGMT, 0x00)
 
+#define NCI_OP_RF_SET_LISTEN_MODE_ROUTING_RSP	nci_opcode_pack(NCI_GID_RF_MGMT, 0x01)
+
+#define NCI_OP_RF_GET_LISTEN_MODE_ROUTING_RSP	nci_opcode_pack(NCI_GID_RF_MGMT, 0x02)
+
 #define NCI_OP_RF_DISCOVER_RSP		nci_opcode_pack(NCI_GID_RF_MGMT, 0x03)
 
 #define NCI_OP_RF_DISCOVER_SELECT_RSP	nci_opcode_pack(NCI_GID_RF_MGMT, 0x04)
@@ -428,6 +460,13 @@ struct nci_core_conn_credit_ntf {
 struct nci_core_intf_error_ntf {
 	__u8	status;
 	__u8	conn_id;
+} __packed;
+
+#define NCI_OP_RF_GET_LISTEN_MODE_ROUTING_NTF	nci_opcode_pack(NCI_GID_RF_MGMT, 0x02)
+struct nci_rf_get_routing_ntf {
+	__u8	more;
+	__u8	num_entries;
+	__u8	entries[];	/* type, length and value of each entry */
 } __packed;
 
 #define NCI_OP_RF_DISCOVER_NTF		nci_opcode_pack(NCI_GID_RF_MGMT, 0x03)

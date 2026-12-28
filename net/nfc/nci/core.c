@@ -614,6 +614,9 @@ static int nci_close_device(struct nci_dev *ndev)
 		nci_data_exchange_complete(ndev, NULL, ndev->cur_conn_id,
 					   -ENODEV);
 
+	/* The reset ended the card emulation, too */
+	ndev->ce_running = false;
+
 	/* Clear flags except NCI_UNREG */
 	ndev->flags &= BIT(NCI_UNREG);
 
@@ -851,6 +854,27 @@ static int nci_set_listen_parameters(struct nfc_dev *nfc_dev)
 	return nci_set_config(ndev, NCI_LF_CON_BITR_F, 1, &val);
 }
 
+/* End what is left of the last poll, unless a target is in use */
+static int nci_drop_targets(struct nci_dev *ndev)
+{
+	if (ndev->target_active_prot) {
+		pr_err("there is an active target\n");
+		return -EBUSY;
+	}
+
+	if (atomic_read(&ndev->state) == NCI_W4_HOST_SELECT ||
+	    atomic_read(&ndev->state) == NCI_POLL_ACTIVE) {
+		pr_debug("target active or w4 select, implicitly deactivate\n");
+
+		if (nci_request(ndev, nci_rf_deactivate_req,
+				(void *)NCI_DEACTIVATE_TYPE_IDLE_MODE,
+				msecs_to_jiffies(NCI_RF_DEACTIVATE_TIMEOUT)))
+			return -EBUSY;
+	}
+
+	return 0;
+}
+
 static int nci_start_poll(struct nfc_dev *nfc_dev,
 			  __u32 im_protocols, __u32 tm_protocols)
 {
@@ -864,21 +888,9 @@ static int nci_start_poll(struct nfc_dev *nfc_dev,
 		return -EBUSY;
 	}
 
-	if (ndev->target_active_prot) {
-		pr_err("there is an active target\n");
-		return -EBUSY;
-	}
-
-	if ((atomic_read(&ndev->state) == NCI_W4_HOST_SELECT) ||
-	    (atomic_read(&ndev->state) == NCI_POLL_ACTIVE)) {
-		pr_debug("target active or w4 select, implicitly deactivate\n");
-
-		rc = nci_request(ndev, nci_rf_deactivate_req,
-				 (void *)NCI_DEACTIVATE_TYPE_IDLE_MODE,
-				 msecs_to_jiffies(NCI_RF_DEACTIVATE_TIMEOUT));
-		if (rc)
-			return -EBUSY;
-	}
+	rc = nci_drop_targets(ndev);
+	if (rc)
+		return rc;
 
 	if ((im_protocols | tm_protocols) & NFC_PROTO_NFC_DEP_MASK) {
 		rc = nci_set_local_general_bytes(nfc_dev);
@@ -1113,6 +1125,211 @@ static int nci_tm_send(struct nfc_dev *nfc_dev, struct sk_buff *skb)
 	return rc;
 }
 
+/* ---- Card emulation (ISO-DEP on NFC-A) ---- */
+
+/*
+ * Frame waiting time of 39 ms, the default of 5 ms is short for software. The
+ * controller extends it by itself while the response is not there.
+ */
+#define NCI_CE_FWI	7
+
+static int nci_ce_set_config(struct nci_dev *ndev, __u8 id, __u8 val)
+{
+	struct nci_set_config_param param = {
+		.id = id,
+		.len = 1,
+		.val = &val,
+	};
+
+	return nci_request(ndev, nci_set_config_req, &param,
+			   msecs_to_jiffies(NCI_SET_CONFIG_TIMEOUT));
+}
+
+static void nci_get_routing_req(struct nci_dev *ndev, const void *opt)
+{
+	ndev->routing_offhost = false;
+	ndev->routing_entries = 0;
+	ndev->routing_requested = true;
+	nci_send_cmd(ndev, NCI_OP_RF_GET_LISTEN_MODE_ROUTING_CMD, 0, NULL);
+}
+
+/* Send the entries for the supported kinds of routing, or an empty table */
+static void nci_set_routing_req(struct nci_dev *ndev, const void *opt)
+{
+	const bool *to_host = opt;
+	struct nci_rf_set_routing_cmd cmd = {};
+	struct nci_routing_entry entry = {
+		.len = sizeof(entry) - offsetof(struct nci_routing_entry, route),
+		.route = NCI_ROUTING_DH,
+		.power_state = NCI_ROUTING_POWER_ON,
+	};
+
+	/* The PN557 wants the protocol before the technology */
+	if (*to_host &&
+	    ndev->nfcc_features & NCI_NFCC_FEATURE_ROUTING_PROTOCOL) {
+		entry.type = NCI_ROUTING_PROTOCOL;
+		entry.value = NCI_RF_PROTOCOL_ISO_DEP;
+		cmd.entries[cmd.num_entries++] = entry;
+	}
+
+	if (*to_host &&
+	    ndev->nfcc_features & NCI_NFCC_FEATURE_ROUTING_TECHNOLOGY) {
+		entry.type = NCI_ROUTING_TECHNOLOGY;
+		entry.value = NCI_NFC_RF_TECHNOLOGY_A;
+		cmd.entries[cmd.num_entries++] = entry;
+	}
+
+	nci_send_cmd(ndev, NCI_OP_RF_SET_LISTEN_MODE_ROUTING_CMD,
+		     offsetof(struct nci_rf_set_routing_cmd, entries) +
+		     cmd.num_entries * sizeof(entry), &cmd);
+}
+
+static bool nci_has_routing(const struct nci_dev *ndev)
+{
+	return ndev->max_routing_table_size &&
+	       ndev->nfcc_features & (NCI_NFCC_FEATURE_ROUTING_TECHNOLOGY |
+				      NCI_NFCC_FEATURE_ROUTING_PROTOCOL);
+}
+
+static int nci_get_routing(struct nci_dev *ndev)
+{
+	int rc;
+
+	rc = nci_request(ndev, nci_get_routing_req, NULL,
+			 msecs_to_jiffies(NCI_CMD_TIMEOUT));
+	ndev->routing_requested = false;
+
+	return rc;
+}
+
+static int nci_set_routing(struct nci_dev *ndev, bool to_host)
+{
+	return nci_request(ndev, nci_set_routing_req, &to_host,
+			   msecs_to_jiffies(NCI_CMD_TIMEOUT));
+}
+
+/*
+ * The table is empty after the reset that opens the device. Do not replace it
+ * if somebody else routes to a secure element.
+ */
+static int nci_route_to_host(struct nci_dev *ndev)
+{
+	int rc;
+
+	rc = nci_get_routing(ndev);
+	if (rc)
+		return rc;
+
+	if (ndev->routing_offhost)
+		return -EBUSY;
+
+	return nci_set_routing(ndev, true);
+}
+
+/* The PN557 reports a failure for an empty table, but takes it over */
+static int nci_clear_routing(struct nci_dev *ndev)
+{
+	int rc;
+
+	rc = nci_set_routing(ndev, false);
+	if (rc && !nci_get_routing(ndev) && !ndev->routing_entries)
+		return 0;
+
+	return rc;
+}
+
+static void nci_ce_discover_req(struct nci_dev *ndev, const void *opt)
+{
+	struct nci_rf_disc_cmd cmd;
+
+	cmd.num_disc_configs = 1;
+	cmd.disc_configs[0].rf_tech_and_mode = NCI_NFC_A_PASSIVE_LISTEN_MODE;
+	cmd.disc_configs[0].frequency = 1;
+
+	nci_send_cmd(ndev, NCI_OP_RF_DISCOVER_CMD,
+		     1 + sizeof(struct disc_config), &cmd);
+}
+
+/* Back to the state after the reset, an error leaves it to the next one */
+static void nci_ce_restore(struct nci_dev *ndev)
+{
+	if (nci_has_routing(ndev) && !ndev->routing_offhost &&
+	    nci_clear_routing(ndev))
+		pr_err("failed to clear the listen mode routing\n");
+
+	if (nci_ce_set_config(ndev, NCI_LA_SEL_INFO, 0))
+		pr_err("failed to reset the listen parameters\n");
+}
+
+static int nci_ce_start(struct nfc_dev *nfc_dev)
+{
+	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
+	int rc;
+
+	if (!memchr(ndev->supported_rf_interfaces, NCI_RF_INTERFACE_ISO_DEP,
+		    ndev->num_supported_rf_interfaces))
+		return -EOPNOTSUPP;
+
+	rc = nci_drop_targets(ndev);
+	if (rc)
+		return rc;
+
+	if (atomic_read(&ndev->state) != NCI_IDLE)
+		return -EBUSY;
+
+	ndev->routing_offhost = false;
+
+	rc = nci_ce_set_config(ndev, NCI_LA_SEL_INFO,
+			       NCI_LA_SEL_INFO_ISO_DEP_MASK);
+	if (rc)
+		return rc;
+
+	rc = nci_ce_set_config(ndev, NCI_LI_A_RATS_TB1, NCI_CE_FWI);
+	if (rc)
+		goto restore;
+
+	if (nci_has_routing(ndev)) {
+		rc = nci_route_to_host(ndev);
+		if (rc)
+			goto restore;
+	}
+
+	ndev->ce_rx_drop = false;
+	ndev->ce_running = true;
+
+	rc = nci_request(ndev, nci_ce_discover_req, NULL,
+			 msecs_to_jiffies(NCI_RF_DISC_TIMEOUT));
+	if (rc) {
+		ndev->ce_running = false;
+		goto restore;
+	}
+
+	return 0;
+
+restore:
+	nci_ce_restore(ndev);
+	return rc;
+}
+
+static void nci_ce_stop(struct nfc_dev *nfc_dev)
+{
+	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
+
+	if (nci_request(ndev, nci_rf_deactivate_req,
+			(void *)NCI_DEACTIVATE_TYPE_IDLE_MODE,
+			msecs_to_jiffies(NCI_RF_DEACTIVATE_TIMEOUT)))
+		pr_err("failed to stop listening\n");
+
+	ndev->ce_running = false;
+	nci_ce_restore(ndev);
+}
+
+static int nci_ce_send(struct nfc_dev *nfc_dev, struct sk_buff *skb)
+{
+	return nci_send_data(nfc_get_drvdata(nfc_dev), NCI_STATIC_RF_CONN_ID,
+			     skb);
+}
+
 static int nci_enable_se(struct nfc_dev *nfc_dev, u32 se_idx)
 {
 	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
@@ -1183,6 +1400,9 @@ static const struct nfc_ops nci_nfc_ops = {
 	.deactivate_target = nci_deactivate_target,
 	.im_transceive = nci_transceive,
 	.tm_send = nci_tm_send,
+	.ce_start = nci_ce_start,
+	.ce_stop = nci_ce_stop,
+	.ce_send = nci_ce_send,
 	.enable_se = nci_enable_se,
 	.disable_se = nci_disable_se,
 	.discover_se = nci_discover_se,

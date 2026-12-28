@@ -523,6 +523,47 @@ static int nci_rf_discover_ntf_packet(struct nci_dev *ndev,
 	return 0;
 }
 
+static int nci_rf_get_routing_ntf_packet(struct nci_dev *ndev,
+					 const struct sk_buff *skb)
+{
+	const struct nci_rf_get_routing_ntf *ntf;
+	const __u8 *entry, *end = skb_tail_pointer(skb);
+	int i;
+
+	if (!ndev->routing_requested)
+		return 0;
+
+	if (skb->len < sizeof(*ntf))
+		goto malformed;
+
+	ntf = (struct nci_rf_get_routing_ntf *)skb->data;
+	entry = ntf->entries;
+
+	pr_debug("more %d, num_entries %d\n", ntf->more, ntf->num_entries);
+
+	/* The value of every entry begins with the ID of the destination */
+	for (i = 0; i < ntf->num_entries; i++) {
+		if (end - entry < 3 || !entry[1] || end - entry < 2 + entry[1])
+			goto malformed;
+		if (entry[2] != NCI_ROUTING_DH)
+			ndev->routing_offhost = true;
+		ndev->routing_entries++;
+		entry += 2 + entry[1];
+	}
+
+	if (!ntf->more) {
+		ndev->routing_requested = false;
+		nci_req_complete(ndev, NCI_STATUS_OK);
+	}
+
+	return 0;
+
+malformed:
+	ndev->routing_requested = false;
+	nci_req_complete(ndev, NCI_STATUS_SYNTAX_ERROR);
+	return -EINVAL;
+}
+
 static int nci_extract_activation_params_iso_dep(struct nci_dev *ndev,
 						 struct nci_rf_intf_activated_ntf *ntf,
 						 const __u8 *data, __u8 data_len)
@@ -557,6 +598,10 @@ static int nci_extract_activation_params_iso_dep(struct nci_dev *ndev,
 			memcpy(nfcb_poll->attrib_res,
 			       data, nfcb_poll->attrib_res_len);
 		}
+		break;
+
+	case NCI_NFC_A_PASSIVE_LISTEN_MODE:
+		/* only the parameter of the RATS command, used by the NFCC */
 		break;
 
 	default:
@@ -784,7 +829,8 @@ static int nci_rf_intf_activated_ntf_packet(struct nci_dev *ndev,
 			break;
 
 		case NCI_NFC_A_PASSIVE_LISTEN_MODE:
-			/* no RF technology specific parameters */
+			/* no parameters of interest */
+			data += ntf.rf_tech_specific_params_len;
 			break;
 
 		case NCI_NFC_F_PASSIVE_LISTEN_MODE:
@@ -897,6 +943,13 @@ exit:
 listen:
 		/* Listen mode */
 		atomic_set(&ndev->state, NCI_LISTEN_ACTIVE);
+		if (ndev->ce_running) {
+			if (err == NCI_STATUS_OK &&
+			    ntf.rf_interface == NCI_RF_INTERFACE_ISO_DEP)
+				nfc_ce_activated(ndev->nfc_dev);
+			return 0;
+		}
+
 		if (err == NCI_STATUS_OK &&
 		    ntf.rf_protocol == NCI_RF_PROTOCOL_NFC_DEP) {
 			err = nfc_tm_activated(ndev->nfc_dev,
@@ -929,6 +982,12 @@ static int nci_rf_deactivate_ntf_packet(struct nci_dev *ndev,
 	if (!conn_info)
 		return 0;
 
+	/* no further response is queued once the session is over */
+	if (ndev->ce_running) {
+		nfc_ce_deactivated(ndev->nfc_dev);
+		ndev->ce_rx_drop = false;
+	}
+
 	/* drop tx data queue */
 	skb_queue_purge(&ndev->tx_q);
 
@@ -942,6 +1001,12 @@ static int nci_rf_deactivate_ntf_packet(struct nci_dev *ndev,
 	if (test_bit(NCI_DATA_EXCHANGE, &ndev->flags))
 		nci_data_exchange_complete(ndev, NULL, NCI_STATIC_RF_CONN_ID,
 					   -EIO);
+
+	/* The controller listens on, unless the host stopped it */
+	if (ndev->ce_running && ntf->type != NCI_DEACTIVATE_TYPE_IDLE_MODE) {
+		atomic_set(&ndev->state, NCI_DISCOVERY);
+		return 0;
+	}
 
 	switch (ntf->type) {
 	case NCI_DEACTIVATE_TYPE_IDLE_MODE:
@@ -1065,6 +1130,11 @@ void nci_ntf_packet(struct nci_dev *ndev, struct sk_buff *skb)
 
 	case NCI_OP_CORE_INTF_ERROR_NTF:
 		if (nci_core_conn_intf_error_ntf_packet(ndev, skb))
+			goto end;
+		break;
+
+	case NCI_OP_RF_GET_LISTEN_MODE_ROUTING_NTF:
+		if (nci_rf_get_routing_ntf_packet(ndev, skb))
 			goto end;
 		break;
 

@@ -212,6 +212,30 @@ static void nci_rf_disc_map_rsp_packet(struct nci_dev *ndev,
 	nci_req_complete(ndev, status);
 }
 
+static void nci_rf_set_routing_rsp_packet(struct nci_dev *ndev,
+					  const struct sk_buff *skb)
+{
+	__u8 status = skb->data[0];
+
+	pr_debug("status 0x%x\n", status);
+
+	nci_req_complete(ndev, status);
+}
+
+static void nci_rf_get_routing_rsp_packet(struct nci_dev *ndev,
+					  const struct sk_buff *skb)
+{
+	__u8 status = skb->data[0];
+
+	pr_debug("status 0x%x\n", status);
+
+	/* Otherwise completed by the last notification */
+	if (status != NCI_STATUS_OK) {
+		ndev->routing_requested = false;
+		nci_req_complete(ndev, status);
+	}
+}
+
 static void nci_rf_disc_rsp_packet(struct nci_dev *ndev,
 				   const struct sk_buff *skb)
 {
@@ -261,6 +285,11 @@ static void nci_rf_deactivate_rsp_packet(struct nci_dev *ndev,
 	__u8 status = skb->data[0];
 
 	pr_debug("status 0x%x\n", status);
+
+	/* A reader is still there, the notification completes the request */
+	if (status == NCI_STATUS_OK && ndev->ce_running &&
+	    atomic_read(&ndev->state) == NCI_LISTEN_ACTIVE)
+		return;
 
 	/* If target was active, complete the request only in deactivate_ntf */
 	if ((status != NCI_STATUS_OK) ||
@@ -426,6 +455,14 @@ void nci_rsp_packet(struct nci_dev *ndev, struct sk_buff *skb)
 
 	case NCI_OP_RF_DISCOVER_MAP_RSP:
 		nci_rf_disc_map_rsp_packet(ndev, skb);
+		break;
+
+	case NCI_OP_RF_SET_LISTEN_MODE_ROUTING_RSP:
+		nci_rf_set_routing_rsp_packet(ndev, skb);
+		break;
+
+	case NCI_OP_RF_GET_LISTEN_MODE_ROUTING_RSP:
+		nci_rf_get_routing_rsp_packet(ndev, skb);
 		break;
 
 	case NCI_OP_RF_DISCOVER_RSP:

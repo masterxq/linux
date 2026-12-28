@@ -218,6 +218,20 @@ static void nci_add_rx_data_frag(struct nci_dev *ndev,
 	int reassembly_len;
 	int err = 0;
 
+	if (ndev->ce_running) {
+		reassembly_len = ndev->rx_data_reassembly ?
+				 ndev->rx_data_reassembly->len : 0;
+
+		if (ndev->ce_rx_drop ||
+		    reassembly_len + skb->len > NFC_CE_MAX_LEN) {
+			kfree_skb(skb);
+			kfree_skb(ndev->rx_data_reassembly);
+			ndev->rx_data_reassembly = NULL;
+			ndev->ce_rx_drop = pbf == NCI_PBF_CONT;
+			return;
+		}
+	}
+
 	if (status) {
 		err = status;
 		goto exit;
@@ -257,7 +271,12 @@ static void nci_add_rx_data_frag(struct nci_dev *ndev,
 	}
 
 exit:
-	if (ndev->nfc_dev->rf_mode == NFC_RF_TARGET) {
+	if (ndev->ce_running) {
+		if (skb)
+			nfc_ce_data_received(ndev->nfc_dev, skb);
+		else
+			ndev->ce_rx_drop = pbf == NCI_PBF_CONT;
+	} else if (ndev->nfc_dev->rf_mode == NFC_RF_TARGET) {
 		/* Data received in Target mode, forward to nfc core */
 		err = nfc_tm_data_received(ndev->nfc_dev, skb);
 		if (err)
