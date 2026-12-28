@@ -1208,6 +1208,19 @@ pkt_session_set_property_4xx(struct hfi_session_set_property_pkt *pkt,
 	 * properties will be handled in the default case.
 	 */
 	switch (ptype) {
+	case HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT: {
+		struct hfi_profile_level *in = pdata, *pl = prop_data;
+
+		/* The firmware chooses the level if it is zero */
+		pl->level = in->level;
+		pl->profile = in->profile;
+		if (!pl->profile)
+			/* Profile not supported, falling back to high */
+			pl->profile = HFI_H264_PROFILE_HIGH;
+
+		pkt->shdr.hdr.size += sizeof(u32) + sizeof(*pl);
+		break;
+	}
 	case HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL: {
 		struct hfi_buffer_count_actual *in = pdata;
 		struct hfi_buffer_count_actual_4xx *count = prop_data;

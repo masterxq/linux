@@ -23,6 +23,11 @@
 
 #define NUM_B_FRAMES_MAX	4
 
+/* Level 1 of both H.264 and HEVC does not go beyond the latter's 36864 samples */
+#define VENC_LEVEL_1_MAX_LUMA	36864
+/* No level of any codec, passed to the firmware as unknown */
+#define VENC_LEVEL_AUTO		U32_MAX
+
 /*
  * Three resons to keep MPLANE formats (despite that the number of planes
  * currently is one):
@@ -985,6 +990,18 @@ static int venc_set_properties(struct venus_inst *inst)
 		level = 0;
 		break;
 	}
+
+	/*
+	 * The lowest level, 1 for all codecs, is what the control is set to when
+	 * the client does not care. It allows for tiny pictures only, let the
+	 * firmware choose the level for anything else.
+	 */
+	if (inst->width * inst->height > VENC_LEVEL_1_MAX_LUMA &&
+	    ((inst->hfi_codec == HFI_VIDEO_CODEC_H264 &&
+	      level == V4L2_MPEG_VIDEO_H264_LEVEL_1_0) ||
+	     (inst->hfi_codec == HFI_VIDEO_CODEC_HEVC &&
+	      level == V4L2_MPEG_VIDEO_HEVC_LEVEL_1)))
+		level = VENC_LEVEL_AUTO;
 
 	ret = venus_helper_set_profile_level(inst, profile, level);
 	if (ret)
