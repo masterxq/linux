@@ -1256,13 +1256,34 @@ static void vdec_cancel_dst_buffers(struct venus_inst *inst)
 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
 }
 
+/*
+ * Flush the session with the guarantee that vdec_requeue_empty() does not hand
+ * a capture buffer to the firmware behind the flush command.
+ */
+static int vdec_flush(struct venus_inst *inst, u32 type)
+{
+	int ret;
+
+	mutex_lock(&inst->requeue_lock);
+	inst->flushing = true;
+	mutex_unlock(&inst->requeue_lock);
+
+	ret = hfi_session_flush(inst, type, true);
+
+	mutex_lock(&inst->requeue_lock);
+	inst->flushing = false;
+	mutex_unlock(&inst->requeue_lock);
+
+	return ret;
+}
+
 static int vdec_stop_capture(struct venus_inst *inst)
 {
 	int ret = 0;
 
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_DECODING:
-		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		ret = vdec_flush(inst, HFI_FLUSH_ALL);
 		fallthrough;
 	case VENUS_DEC_STATE_DRAIN:
 		inst->codec_state = VENUS_DEC_STATE_STOPPED;
@@ -1272,7 +1293,7 @@ static int vdec_stop_capture(struct venus_inst *inst)
 		vdec_cancel_dst_buffers(inst);
 		break;
 	case VENUS_DEC_STATE_DRC:
-		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
+		ret = vdec_flush(inst, HFI_FLUSH_OUTPUT);
 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
 		venus_helper_free_dpb_bufs(inst);
 		break;
@@ -1292,12 +1313,12 @@ static int vdec_stop_output(struct venus_inst *inst)
 	case VENUS_DEC_STATE_DRAIN:
 	case VENUS_DEC_STATE_STOPPED:
 	case VENUS_DEC_STATE_DRC:
-		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		ret = vdec_flush(inst, HFI_FLUSH_ALL);
 		inst->codec_state = VENUS_DEC_STATE_SEEK;
 		break;
 	case VENUS_DEC_STATE_INIT:
 	case VENUS_DEC_STATE_CAPTURE_SETUP:
-		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		ret = vdec_flush(inst, HFI_FLUSH_ALL);
 		break;
 	default:
 		break;
@@ -1434,6 +1455,29 @@ static const struct vb2_ops vdec_vb2_ops = {
 	.buf_queue = vdec_vb2_buf_queue,
 };
 
+/*
+ * The firmware returns an empty or dropped buffer for a frame that is not to be
+ * shown, e.g. the hidden reference frames of VP9. This is not an error and
+ * nothing the client could use, so let the firmware fill the buffer with the
+ * next frame.
+ */
+static bool vdec_requeue_empty(struct venus_inst *inst,
+			       struct vb2_v4l2_buffer *vbuf)
+{
+	bool done = false;
+
+	mutex_lock(&inst->requeue_lock);
+
+	if (!inst->flushing && !inst->session_error &&
+	    (inst->codec_state == VENUS_DEC_STATE_DECODING ||
+	     inst->codec_state == VENUS_DEC_STATE_DRAIN))
+		done = !venus_helper_requeue_buf(inst, vbuf);
+
+	mutex_unlock(&inst->requeue_lock);
+
+	return done;
+}
+
 static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 			  u32 tag, u32 bytesused, u32 data_offset, u32 flags,
 			  u32 hfi_flags, u64 timestamp_us)
@@ -1455,6 +1499,15 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		venus_helper_change_dpb_owner(inst, vbuf, type, buf_type, tag);
 		return;
 	}
+
+	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME)
+		bytesused = 0;
+
+	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && !bytesused &&
+	    !(flags & V4L2_BUF_FLAG_LAST) &&
+	    !(hfi_flags & HFI_BUFFERFLAG_DATACORRUPT) &&
+	    vdec_requeue_empty(inst, vbuf))
+		return;
 
 	vbuf->flags = flags;
 	vbuf->field = V4L2_FIELD_NONE;
@@ -1491,7 +1544,8 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
 		state = VB2_BUF_STATE_ERROR;
 
-	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME) {
+	if (hfi_flags & HFI_BUFFERFLAG_DROP_FRAME &&
+	    !(vbuf->flags & V4L2_BUF_FLAG_LAST)) {
 		state = VB2_BUF_STATE_ERROR;
 		vb2_set_plane_payload(vb, 0, 0);
 		vb->timestamp = 0;
@@ -1726,6 +1780,7 @@ static int vdec_open(struct file *file)
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);
+	mutex_init(&inst->requeue_lock);
 	mutex_init(&inst->ctx_q_lock);
 
 	inst->core = core;

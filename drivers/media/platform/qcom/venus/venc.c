@@ -1492,6 +1492,7 @@ static int venc_open(struct file *file)
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);
+	mutex_init(&inst->requeue_lock);
 	mutex_init(&inst->ctx_q_lock);
 
 	inst->core = core;

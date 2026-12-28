@@ -1483,6 +1483,22 @@ void venus_helper_change_dpb_owner(struct venus_inst *inst,
 }
 EXPORT_SYMBOL_GPL(venus_helper_change_dpb_owner);
 
+int venus_helper_requeue_buf(struct venus_inst *inst,
+			     struct vb2_v4l2_buffer *vbuf)
+{
+	int ret;
+
+	v4l2_m2m_buf_queue(inst->m2m_ctx, vbuf);
+
+	ret = session_process_buf(inst, vbuf);
+	if (ret)
+		venus_helper_find_buf(inst, vbuf->vb2_buf.type,
+				      vbuf->vb2_buf.index);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(venus_helper_requeue_buf);
+
 int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);

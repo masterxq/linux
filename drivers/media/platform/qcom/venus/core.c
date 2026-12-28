@@ -725,6 +725,7 @@ void venus_close_common(struct venus_inst *inst, struct file *filp)
 
 	mutex_destroy(&inst->lock);
 	mutex_destroy(&inst->ctx_q_lock);
+	mutex_destroy(&inst->requeue_lock);
 }
 EXPORT_SYMBOL_GPL(venus_close_common);
 
