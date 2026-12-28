@@ -222,6 +222,9 @@
 #define INT5_MI2S_TX		216
 #define INT6_MI2S_RX		217
 #define INT6_MI2S_TX		218
+/* Playback ports are even, capture ports odd */
+#define SLIMBUS_7_RX		220
+#define SLIMBUS_7_TX		221
 
 #define LPASS_CLK_ID_PRI_MI2S_IBIT	1
 #define LPASS_CLK_ID_PRI_MI2S_EBIT	2
