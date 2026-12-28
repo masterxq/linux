@@ -281,6 +281,10 @@ static const struct camss_format_info formats_pix_170[] = {
 	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
 	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV21, 1,
 	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_P010, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 16) },
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_QCOM_P010_DS, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 16) },
 };
 
 static const u32 formats_pix_sink_170[] = {
@@ -735,15 +739,19 @@ int vfe_get_output_v2(struct vfe_line *line)
 	}
 
 	if (vfe_line_has_isp(line)) {
+		u32 format = line->video_out.active_fmt.fmt.pix_mp.pixelformat;
+		unsigned int i;
+
 		/*
 		 * The full size output writes luma and chroma with one write
-		 * master each, grouped in composite group 0.
+		 * master each, the reduced images have one write master each.
+		 * All are grouped in composite group 0.
 		 */
-		output->wm_num = 2;
-		output->wm_idx[0] = VFE_WM_FULL_Y;
-		output->wm_idx[1] = VFE_WM_FULL_C;
-		vfe->wm_output_map[VFE_WM_FULL_Y] = line->id;
-		vfe->wm_output_map[VFE_WM_FULL_C] = line->id;
+		output->wm_num = format == V4L2_PIX_FMT_QCOM_P010_DS ? 4 : 2;
+		for (i = 0; i < output->wm_num; i++) {
+			output->wm_idx[i] = VFE_WM_FULL_Y + i;
+			vfe->wm_output_map[VFE_WM_FULL_Y + i] = line->id;
+		}
 	} else {
 		output->wm_num = 1;
 

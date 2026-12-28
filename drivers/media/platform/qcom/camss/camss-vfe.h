@@ -32,6 +32,9 @@
 /* Write masters of the full size YUV output of the VFE 170 PIX path */
 #define VFE_WM_FULL_Y 3
 #define VFE_WM_FULL_C 4
+/* The same reduced to 1/4 and 1/16 */
+#define VFE_WM_DS4 5
+#define VFE_WM_DS16 6
 #define VFE_WM_STATS_HDR_BE 11
 #define VFE_WM_STATS_BF 14
 #define VFE_WM_STATS_AWB_BG 15
@@ -74,7 +77,7 @@ enum vfe_line_id {
 
 struct vfe_output {
 	u8 wm_num;
-	u8 wm_idx[3];
+	u8 wm_idx[4];
 
 	struct camss_buffer *buf[2];
 	struct camss_buffer *last_buffer;

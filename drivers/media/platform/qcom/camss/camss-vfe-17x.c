@@ -16,6 +16,7 @@
 #include "camss-vfe.h"
 #include "camss-vfe-17x.h"
 #include "camss-vfe-17x-isp.h"
+#include "../titan-pyramid.h"
 
 static inline void vfe_reg_set(struct vfe_device *vfe, u32 reg, u32 set_bits)
 {
@@ -56,10 +57,62 @@ static void vfe_global_reset(struct vfe_device *vfe)
 	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
 }
 
+static bool vfe_wm_is_pix(struct vfe_device *vfe, u8 wm)
+{
+	return vfe_has_isp(vfe) && BIT(wm) & COMP_GRP_0_PIX_MASK;
+}
+
+struct vfe_wm_image {
+	/* Bytes and lines to write */
+	u32 width;
+	u32 lines;
+	u32 stride;
+	u32 packer;
+};
+
+/* What a write master of the PIX line writes */
+static void vfe_pix_wm_image(struct vfe_line *line, u8 wm,
+			     struct vfe_wm_image *image)
+{
+	const struct v4l2_pix_format_mplane *pix =
+		&line->video_out.active_fmt.fmt.pix_mp;
+	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+	bool is_chroma = wm == VFE_WM_FULL_C;
+
+	image->stride = pix->plane_fmt[0].bytesperline;
+
+	if (wm >= VFE_WM_DS4) {
+		const struct titan_reduced_image *r = &reduced[wm - VFE_WM_DS4];
+
+		titan_pyramid_layout(pix->width, pix->height, image->stride,
+				     reduced);
+		image->width = ALIGN(r->width * 4, 16);
+		image->lines = r->height / 2;
+		image->stride = r->stride;
+		image->packer = PACKER_FMT_PLAIN_128;
+		return;
+	}
+
+	image->width = pix->width;
+	image->lines = is_chroma ? pix->height / 2 : pix->height;
+
+	switch (pix->pixelformat) {
+	case V4L2_PIX_FMT_P010:
+	case V4L2_PIX_FMT_QCOM_P010_DS:
+		image->width *= 2;
+		image->packer = PACKER_FMT_PLAIN_16_10BPP;
+		break;
+	case V4L2_PIX_FMT_NV21:
+		image->packer = is_chroma ? PACKER_FMT_PLAIN_8_SWAP_EVEN_ODD :
+					    PACKER_FMT_PLAIN_8_LSB_MSB_10;
+		break;
+	default:
+		image->packer = PACKER_FMT_PLAIN_8_LSB_MSB_10;
+	}
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
-	struct v4l2_pix_format_mplane *pix =
-		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 val;
 
 	/*
@@ -90,32 +143,29 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
 	if (vfe_line_has_isp(line)) {
-		bool is_chroma = wm == VFE_WM_FULL_C;
-		bool swap_uv = pix->pixelformat == V4L2_PIX_FMT_NV21;
-		u32 packer_cfg;
+		struct vfe_wm_image image;
+		unsigned int i;
 
-		/* Group WM 3 (Y) and WM 4 (UV) into composite group 0 */
-		writel_relaxed(COMP_GRP_0_PIX_FULL_MASK,
-			       vfe->base + VFE_BUS_COMP_GRP_MASK(0));
+		/* The interrupt comes when all write masters are done */
+		val = 0;
+		for (i = 0; i < line->output.wm_num; i++)
+			val |= BIT(line->output.wm_idx[i]);
+		writel_relaxed(val, vfe->base + VFE_BUS_COMP_GRP_MASK(0));
 
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_HEADER_ADDR(wm));
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_HEADER_CFG(wm));
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_IMAGE_ADDR_OFFSET(wm));
 
-		writel_relaxed(pix->width,
+		vfe_pix_wm_image(line, wm, &image);
+		writel_relaxed(image.width,
 			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
-		writel_relaxed(is_chroma ? (pix->height / 2) : pix->height,
+		writel_relaxed(image.lines,
 			       vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(image.packer,
+			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(image.stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
 
-		packer_cfg = (is_chroma && swap_uv) ?
-			     PACKER_FMT_PLAIN_8_SWAP_EVEN_ODD :
-			     PACKER_FMT_PLAIN_8_LSB_MSB_10;
-		writel_relaxed(packer_cfg, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
-
-		writel_relaxed(pix->plane_fmt[0].bytesperline,
-			       vfe->base + VFE_BUS_WM_STRIDE(wm));
-
-		/* Explicitly disable UBWC for plain linear NV12/NV21 */
+		/* Explicitly disable UBWC for plain linear images */
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_UBWC_MODE_CFG_0(wm));
 
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
@@ -163,7 +213,7 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 	/* Disable WM */
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
 
-	if (vfe_has_isp(vfe) && (wm == VFE_WM_FULL_Y || wm == VFE_WM_FULL_C)) {
+	if (vfe_wm_is_pix(vfe, wm)) {
 		writel_relaxed(0, vfe->base + VFE_BUS_COMP_GRP_MASK(0));
 		if (wm == VFE_WM_FULL_Y)
 			vfe170_isp_disable(vfe);
@@ -173,13 +223,16 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 			  struct vfe_line *line)
 {
-	struct v4l2_pix_format_mplane *pix =
+	const struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 frame_inc = pix->plane_fmt[0].bytesperline * pix->height;
 
-	/* The chroma plane has half the lines */
-	if (vfe_line_has_isp(line) && wm == VFE_WM_FULL_C)
-		frame_inc /= 2;
+	if (vfe_line_has_isp(line)) {
+		struct vfe_wm_image image;
+
+		vfe_pix_wm_image(line, wm, &image);
+		frame_inc = image.stride * image.lines;
+	}
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 	writel_relaxed(frame_inc, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
@@ -211,11 +264,11 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(0));
 	/*
-	 * With an ISP, WM 3 (Y) and WM 4 (UV) report frame completion
+	 * With an ISP, WM 3 to WM 6 report frame completion
 	 * via COMP_GRP_0 (STATUS0_COMP0_BUF_DONE); mask their individual WM
-	 * interrupts in BUS_IRQ_MASK(1) so frames are not completed 3x.
+	 * interrupts in BUS_IRQ_MASK(1) so frames are not completed more than once.
 	 */
-	writel_relaxed(vfe_has_isp(vfe) ? ~(u32)COMP_GRP_0_PIX_FULL_MASK : ~0u,
+	writel_relaxed(vfe_has_isp(vfe) ? ~(u32)COMP_GRP_0_PIX_MASK : ~0u,
 		       vfe->base + VFE_BUS_IRQ_MASK(1));
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(2));
 }
@@ -310,7 +363,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 			vfe->isr_ops.comp_done(vfe, i);
 
 	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++) {
-		if (vfe_has_isp(vfe) && (wm == VFE_WM_FULL_Y || wm == VFE_WM_FULL_C))
+		if (vfe_wm_is_pix(vfe, wm))
 			continue;
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
 			vfe->isr_ops.wm_done(vfe, wm);

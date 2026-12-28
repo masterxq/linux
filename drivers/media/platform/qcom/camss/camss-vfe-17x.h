@@ -60,6 +60,8 @@
 #define		ZOOM_EN_CST			BIT(0)
 #define		ZOOM_EN_SCALE_VID		BIT(3)
 #define		ZOOM_EN_CROP_VID		BIT(4)
+/* Scaler, crop and packer of the reduced images, 0 = 1/4, 1 = 1/16 */
+#define		ZOOM_EN_DS(n)			((BIT(10) | BIT(12) | BIT(14)) << (n))
 
 #define VFE_CORE_CFG				(0x050)
 #define		CFG_PIXEL_PATTERN_RGRGRG	(0x0)
@@ -371,17 +373,32 @@
 #define VFE_CAMIF_RAW_CROP_WIDTH_CFG		(0xce4)
 #define VFE_CAMIF_RAW_CROP_HEIGHT_CFG		(0xce8)
 
-#define VFE_FULL_OUT_Y_CROP_RND_CLAMP_CFG	(0xe0c)
-#define VFE_FULL_OUT_Y_CROP_LINE_CFG		(0xe10)
-#define VFE_FULL_OUT_Y_CROP_PIXEL_CFG		(0xe14)
-#define VFE_FULL_OUT_Y_CH0_CLAMP_CFG		(0xe18)
-#define VFE_FULL_OUT_Y_CH0_ROUND_CFG		(0xe1c)
+/* Reduced images, 0 = 1/4 of the output, 1 = 1/16 */
+#define VFE_DS_Y_CFG(n)				(0xd60 + (n) * 0x10)
+#define		DS_CFG_FIXED(n)			((n) ? 0xf00 : 0x300)
+#define		DS_CFG_HEIGHT			GENMASK(29, 16)
+#define VFE_DS_COEFF(n)				(0xd64 + (n) * 0x10)
+#define		DS_COEFF_VAL			(144 << 20 | 91 << 10 | 125)
+#define VFE_DS_C_CFG(n)				(0xd68 + (n) * 0x10)
+#define VFE_DS_PACKER_CFG(n)			(0xd6c + (n) * 0x10)
 
-#define VFE_FULL_OUT_C_CROP_RND_CLAMP_CFG	(0xe2c)
-#define VFE_FULL_OUT_C_CROP_LINE_CFG		(0xe30)
-#define VFE_FULL_OUT_C_CROP_PIXEL_CFG		(0xe34)
-#define VFE_FULL_OUT_C_CH0_CLAMP_CFG		(0xe38)
-#define VFE_FULL_OUT_C_CH0_ROUND_CFG		(0xe3c)
+/* Crop, rounding and clamping of the outputs, chroma follows luma */
+#define VFE_DS_OUT(n)				(0xd8c + (n) * 0x40)
+#define VFE_FULL_OUT				(0xe0c)
+#define		OUT_CHROMA			(0x20)
+/* Registers relative to these */
+#define OUT_CFG					(0x00)
+#define		OUT_CFG_VAL			(0xe00)
+#define OUT_CROP_LINE				(0x04)
+#define OUT_CROP_PIXEL				(0x08)
+#define		OUT_CROP_FIRST			GENMASK(31, 16)
+#define		OUT_CROP_LAST			GENMASK(15, 0)
+#define OUT_CLAMP				(0x0c)
+#define		OUT_CLAMP_MAX			GENMASK(29, 20)
+#define OUT_ROUND				(0x10)
+#define		OUT_ROUND_CHROMA		BIT(0)
+#define		OUT_ROUND_FIXED			GENMASK(2, 1)
+#define		OUT_ROUND_DROP_BITS		GENMASK(5, 3)
 
 #define VFE_DSP_TO_SEL				(0xf00)
 /* Rows Y, Cb, Cr, columns G, B, R */
@@ -391,7 +408,7 @@
 #define		WM_CGC_OVERRIDE_ALL		(0xFFFFF)
 
 #define VFE_BUS_COMP_GRP_MASK(n)		(0x2010 + (n) * 4)
-#define		COMP_GRP_0_PIX_FULL_MASK	(BIT(VFE_WM_FULL_Y) | BIT(VFE_WM_FULL_C))
+#define		COMP_GRP_0_PIX_MASK		GENMASK(VFE_WM_DS16, VFE_WM_FULL_Y)
 
 #define VFE_BUS_IRQ_REG_NUM		3
 #define VFE_BUS_IRQ_MASK(n)		(0x2044 + (n) * 4)
@@ -460,6 +477,8 @@
 
 #define VFE_BUS_WM_BUFFER_HEIGHT_CFG(n)		(0x2220 + (n) * 0x100)
 #define VFE_BUS_WM_PACKER_CFG(n)		(0x2224 + (n) * 0x100)
+#define		PACKER_FMT_PLAIN_128		(0x0)
+#define		PACKER_FMT_PLAIN_16_10BPP	(0x2)
 #define		PACKER_FMT_PLAIN_8_LSB_MSB_10	(0xe)
 #define		PACKER_FMT_PLAIN_8_SWAP_EVEN_ODD (0xf)
 

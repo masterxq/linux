@@ -17,6 +17,7 @@
 
 #include "camss-video.h"
 #include "camss.h"
+#include "../titan-pyramid.h"
 
 #define CAMSS_FRAME_MIN_WIDTH		1
 #define CAMSS_FRAME_MAX_WIDTH		8191
@@ -29,6 +30,18 @@
 /* -----------------------------------------------------------------------------
  * Helper functions
  */
+
+/*
+ * video_pyramid_size - Size of a buffer that has got reduced images as well
+ * @pix: v4l2_pix_format_mplane format
+ */
+static u32 video_pyramid_size(const struct v4l2_pix_format_mplane *pix)
+{
+	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+
+	return titan_pyramid_layout(pix->width, pix->height,
+				    pix->plane_fmt[0].bytesperline, reduced);
+}
 
 /*
  * video_mbus_to_pix_mp - Convert v4l2_mbus_framefmt to v4l2_pix_format_mplane
@@ -65,6 +78,9 @@ static int video_mbus_to_pix_mp(const struct v4l2_mbus_framefmt *mbus,
 				f->vsub[i].numerator * f->vsub[i].denominator *
 				bytesperline;
 	}
+
+	if (pix->pixelformat == V4L2_PIX_FMT_QCOM_P010_DS)
+		pix->plane_fmt[0].sizeimage = video_pyramid_size(pix);
 
 	return 0;
 }
@@ -170,10 +186,21 @@ static int video_buf_init(struct vb2_buffer *vb)
 	if (format->pixelformat == V4L2_PIX_FMT_NV12 ||
 			format->pixelformat == V4L2_PIX_FMT_NV21 ||
 			format->pixelformat == V4L2_PIX_FMT_NV16 ||
-			format->pixelformat == V4L2_PIX_FMT_NV61)
+			format->pixelformat == V4L2_PIX_FMT_NV61 ||
+			format->pixelformat == V4L2_PIX_FMT_P010 ||
+			format->pixelformat == V4L2_PIX_FMT_QCOM_P010_DS)
 		buffer->addr[1] = buffer->addr[0] +
 				format->plane_fmt[0].bytesperline *
 				format->height;
+
+	if (format->pixelformat == V4L2_PIX_FMT_QCOM_P010_DS) {
+		struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+
+		titan_pyramid_layout(format->width, format->height,
+				     format->plane_fmt[0].bytesperline, reduced);
+		for (i = 0; i < TITAN_PYRAMID_REDUCED; i++)
+			buffer->addr[2 + i] = buffer->addr[0] + reduced[i].offset;
+	}
 
 	return 0;
 }
@@ -687,6 +714,9 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 			if (p->sizeimage < sizeimage[i])
 				p->sizeimage = sizeimage[i];
 		}
+
+	if (pix_mp->pixelformat == V4L2_PIX_FMT_QCOM_P010_DS)
+		pix_mp->plane_fmt[0].sizeimage = video_pyramid_size(pix_mp);
 
 	return 0;
 }

@@ -37,6 +37,7 @@
 #include "camss-vfe.h"
 #include "camss-vfe-17x.h"
 #include "camss-vfe-17x-isp.h"
+#include "../titan-pyramid.h"
 
 /* Statistics buffers handed to the hardware in advance */
 #define ISP_STATS_ACTIVE		2
@@ -1957,11 +1958,78 @@ static void isp_decode_bayer(u32 mbus_code, u32 *pattern, u32 *demux_even,
 	}
 }
 
+static u32 isp_format(struct vfe170_isp *isp)
+{
+	return isp->line->video_out.active_fmt.fmt.pix_mp.pixelformat;
+}
+
+/* Crop the image, round and clamp it to the bits that are written */
+static void isp_crop(struct vfe170_isp *isp, u32 base, const struct v4l2_rect *crop,
+		     unsigned int bits)
+{
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		u32 reg = base + i * OUT_CHROMA;
+
+		/* Cb and Cr take turns in a line, there are half as many lines */
+		isp_write(isp, reg + OUT_CFG, OUT_CFG_VAL);
+		isp_write(isp, reg + OUT_CROP_LINE,
+			  FIELD_PREP(OUT_CROP_FIRST, crop->top >> i) |
+			  FIELD_PREP(OUT_CROP_LAST,
+				     ((crop->top + crop->height) >> i) - 1));
+		isp_write(isp, reg + OUT_CROP_PIXEL,
+			  FIELD_PREP(OUT_CROP_FIRST, crop->left) |
+			  FIELD_PREP(OUT_CROP_LAST,
+				     crop->left + crop->width - 1));
+		isp_write(isp, reg + OUT_CLAMP,
+			  FIELD_PREP(OUT_CLAMP_MAX, BIT(bits) - 1));
+		isp_write(isp, reg + OUT_ROUND, OUT_ROUND_FIXED |
+			  FIELD_PREP(OUT_ROUND_DROP_BITS, 10 - bits) |
+			  (i ? OUT_ROUND_CHROMA : 0));
+	}
+}
+
+static void isp_configure_output(struct vfe170_isp *isp)
+{
+	const struct v4l2_rect *crop = &isp->line->crop;
+	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+	u32 height = crop->height;
+	unsigned int i;
+
+	if (isp_format(isp) == V4L2_PIX_FMT_NV12 ||
+	    isp_format(isp) == V4L2_PIX_FMT_NV21) {
+		isp_crop(isp, VFE_FULL_OUT, crop, 8);
+		return;
+	}
+
+	isp_crop(isp, VFE_FULL_OUT, crop, 10);
+	if (isp_format(isp) != V4L2_PIX_FMT_QCOM_P010_DS)
+		return;
+
+	/* Each reduced image is made from the next larger one */
+	titan_pyramid_layout(crop->width, crop->height, 0, reduced);
+	for (i = 0; i < TITAN_PYRAMID_REDUCED; i++) {
+		const struct v4l2_rect all = {
+			.width = reduced[i].width,
+			.height = reduced[i].height,
+		};
+
+		isp_write(isp, VFE_DS_Y_CFG(i), DS_CFG_FIXED(i) |
+			  FIELD_PREP(DS_CFG_HEIGHT, height));
+		isp_write(isp, VFE_DS_COEFF(i), DS_COEFF_VAL);
+		isp_write(isp, VFE_DS_C_CFG(i), DS_CFG_FIXED(i) |
+			  FIELD_PREP(DS_CFG_HEIGHT, height / 2));
+		isp_write(isp, VFE_DS_PACKER_CFG(i), DS_CFG_FIXED(i));
+		isp_crop(isp, VFE_DS_OUT(i), &all, 10);
+		height = reduced[i].height;
+	}
+}
+
 static void isp_configure(struct vfe170_isp *isp)
 {
 	const struct v4l2_mbus_framefmt *sink = isp_input(isp);
 	const struct v4l2_rect *compose = &isp->line->compose;
-	const struct v4l2_rect *crop = &isp->line->crop;
 	u32 in_w = sink->width;
 	u32 in_h = sink->height;
 	u32 out_w = compose->width;
@@ -1989,7 +2057,9 @@ static void isp_configure(struct vfe170_isp *isp)
 		  STATS_EN_BHIST | STATS_EN_BF);
 	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
 	isp_write(isp, VFE_MODULE_ZOOM_EN,
-		  ZOOM_EN_CST | ZOOM_EN_SCALE_VID | ZOOM_EN_CROP_VID);
+		  ZOOM_EN_CST | ZOOM_EN_SCALE_VID | ZOOM_EN_CROP_VID |
+		  (isp_format(isp) == V4L2_PIX_FMT_QCOM_P010_DS ?
+		   ZOOM_EN_DS(0) | ZOOM_EN_DS(1) : 0));
 	isp_write(isp, VFE_CORE_CFG, pattern);
 	isp_write(isp, VFE_DSP_TO_SEL, 0);
 
@@ -2052,22 +2122,7 @@ static void isp_configure(struct vfe170_isp *isp)
 	isp_write(isp, VFE_SCALE_VID_C_V_STRIPE_CFG_1, 0);
 	isp_write(isp, VFE_SCALE_VID_C_V_PAD_CFG, in_h - 1);
 
-	/* Crop, rounding and clamping to 8 bit */
-	isp_write(isp, VFE_FULL_OUT_Y_CROP_RND_CLAMP_CFG, 0x00000e00);
-	isp_write(isp, VFE_FULL_OUT_Y_CROP_LINE_CFG,
-		  (crop->top << 16) | (crop->top + crop->height - 1));
-	isp_write(isp, VFE_FULL_OUT_Y_CROP_PIXEL_CFG,
-		  (crop->left << 16) | (crop->left + crop->width - 1));
-	isp_write(isp, VFE_FULL_OUT_Y_CH0_CLAMP_CFG, 0x0ff00000);
-	isp_write(isp, VFE_FULL_OUT_Y_CH0_ROUND_CFG, 0x00000016);
-
-	isp_write(isp, VFE_FULL_OUT_C_CROP_RND_CLAMP_CFG, 0x00000e00);
-	isp_write(isp, VFE_FULL_OUT_C_CROP_LINE_CFG,
-		  ((crop->top / 2) << 16) | (((crop->top + crop->height) / 2) - 1));
-	isp_write(isp, VFE_FULL_OUT_C_CROP_PIXEL_CFG,
-		  (crop->left << 16) | (crop->left + crop->width - 1));
-	isp_write(isp, VFE_FULL_OUT_C_CH0_CLAMP_CFG, 0x0ff00000);
-	isp_write(isp, VFE_FULL_OUT_C_CH0_ROUND_CFG, 0x00000017);
+	isp_configure_output(isp);
 }
 
 /*
