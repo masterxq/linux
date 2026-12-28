@@ -736,6 +736,21 @@
 		};
 	};
 
+	/* Calibration data of the camera modules */
+	rear_cam_eeprom: eeprom@50 {
+		compatible = "atmel,24c64";
+		reg = <0x50>;
+		vcc-supply = <&cam_vio_1p8>;
+		read-only;
+	};
+
+	front_cam_eeprom: eeprom@51 {
+		compatible = "atmel,24c64";
+		reg = <0x51>;
+		vcc-supply = <&cam_vio_1p8>;
+		read-only;
+	};
+
 	rear_cam_actuator: actuator@72 {
 		compatible = "onnn,lc898217xc";
 		reg = <0x72>;
@@ -778,6 +793,13 @@
 				link-frequencies = /bits/ 64 <500000000>;
 			};
 		};
+	};
+
+	sub_cam_eeprom: eeprom@51 {
+		compatible = "atmel,24c64";
+		reg = <0x51>;
+		vcc-supply = <&cam_vio_1p8>;
+		read-only;
 	};
 
 	sub_cam_actuator: actuator@74 {
