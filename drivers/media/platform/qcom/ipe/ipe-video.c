@@ -2,8 +2,8 @@
 /*
  * Qualcomm Titan 170 IPE - video nodes and jobs
  *
- * Each image has a node of its own. A job takes one buffer from every node
- * that is streaming.
+ * Each image has a node of its own, and so have the parameters. A job takes one
+ * buffer from every node that is streaming.
  */
 
 #include <linux/dma-mapping.h>
@@ -12,7 +12,9 @@
 #include <linux/slab.h>
 #include <media/v4l2-fh.h>
 #include <media/v4l2-ioctl.h>
+#include <media/v4l2-isp.h>
 #include <media/videobuf2-dma-contig.h>
+#include <media/videobuf2-vmalloc.h>
 
 #include "ipe.h"
 #include "ipe-stripe.h"
@@ -28,6 +30,8 @@
 
 /* The firmware gives up after 1 s */
 #define WATCHDOG_MS		2000
+
+#define PARAMS_SIZE		v4l2_isp_buffer_size(IPE170_PARAMS_MAX_SIZE)
 
 /* Room for the packet and the register programs of a job */
 #define JOB_MEMORY		((IPE_HFI_SHARED_SIZE - IPE_HFI_PACKETS) / \
@@ -62,6 +66,7 @@ static const struct {
 	[IPE_NODE_INPUT] = { "input", IPE_IN_FULL, true, 1, 2 },
 	[IPE_NODE_OUTPUT0] = { "output0", IPE_OUT_DISPLAY, false, 0, 2 },
 	[IPE_NODE_OUTPUT1] = { "output1", IPE_OUT_VIDEO, false, 0, 2 },
+	[IPE_NODE_PARAMS] = { "params", IPE_NUM_IMAGES, true },
 };
 
 static struct ipe_buffer *to_ipe_buffer(struct vb2_buffer *vb)
@@ -229,13 +234,13 @@ static void get_images(struct ipe *ipe, struct ipe_job *job,
 	int i;
 
 	memset(images, 0, sizeof(*images) * IPE_NUM_IMAGES);
-	for (i = 0; i < IPE_NUM_NODES; i++) {
+	for (i = 0; i < IPE_NODE_PARAMS; i++) {
 		struct ipe_image_format *image = &images[node_info[i].image];
 		struct ipe_node *node = &ipe->nodes[i];
 		const struct v4l2_pix_format_mplane *pix =
 			&node->format.fmt.pix_mp;
 
-		if (!job->buffers[i])
+		if (!job->buffers[i] || i == IPE_NODE_PARAMS)
 			continue;
 		image->format = find_format(node, pix->pixelformat)->format;
 		image->width = pix->width;
@@ -296,10 +301,24 @@ static u64 buffer_bytes(struct ipe_job *job)
 	u64 bytes = 0;
 	int i;
 
-	for (i = 0; i < IPE_NUM_NODES; i++)
+	for (i = 0; i < IPE_NODE_PARAMS; i++)
 		if (job->buffers[i])
 			bytes += vb2_plane_size(&job->buffers[i]->vb.vb2_buf, 0);
 	return bytes;
+}
+
+static void update_params(struct ipe *ipe,
+			  const struct v4l2_isp_params_buffer *buffer)
+{
+	const struct v4l2_isp_block_header *block;
+	size_t offset;
+
+	for (offset = 0; offset < buffer->data_size; offset += block->size) {
+		block = (const void *)&buffer->data[offset];
+		ipe_params_store(&ipe->params, block->type,
+				 block->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE ?
+				 NULL : block);
+	}
 }
 
 static int run_job(struct ipe *ipe, struct ipe_job *job)
@@ -307,7 +326,7 @@ static int run_job(struct ipe *ipe, struct ipe_job *job)
 	struct ipe_packet_memory mem = {};
 	int i, ret;
 
-	for (i = 0; i < IPE_NUM_NODES; i++)
+	for (i = 0; i < IPE_NODE_PARAMS; i++)
 		if (job->buffers[i])
 			mem.images[node_info[i].image] =
 				vb2_dma_contig_plane_dma_addr(&job->buffers[i]->vb.vb2_buf,
@@ -327,6 +346,11 @@ static int run_job(struct ipe *ipe, struct ipe_job *job)
 	mem.scratch_size = ipe->scratch_size;
 
 	ipe_packet_init(job->packet, &ipe->io);
+	if (job->buffers[IPE_NODE_PARAMS]) {
+		update_params(ipe, job->buffers[IPE_NODE_PARAMS]->params);
+		ipe_params_apply(&ipe->params, job->packet, job->packet_dma,
+				 &ipe->io, job->cookie);
+	}
 	ret = ipe_packet_finish(job->packet, ipe->stripe_work, &ipe->io, &mem,
 				2, job->cookie);
 	if (ret)
@@ -501,6 +525,73 @@ static int ipe_buf_prepare(struct vb2_buffer *vb)
 	return 0;
 }
 
+static int check_params_block(struct device *dev,
+			      const struct v4l2_isp_block_header *block)
+{
+	if (block->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
+		return 0;
+	return ipe_params_check(block->type, block);
+}
+
+#define PARAMS_INFO(_type, _name)					\
+	[IPE170_PARAMS_##_type] = {					\
+		.size = sizeof(struct ipe170_params_##_name),		\
+		.block_validate = check_params_block,			\
+	}
+
+static const struct v4l2_isp_params_block_type_info params_info[] = {
+	PARAMS_INFO(NOISE_REDUCTION, noise_reduction),
+	PARAMS_INFO(NOISE_REDUCTION_DS4, noise_reduction),
+	PARAMS_INFO(NOISE_REDUCTION_DS16, noise_reduction),
+	PARAMS_INFO(CHROMATIC_ABERRATION, chromatic_aberration),
+	PARAMS_INFO(YUV_TO_RGB, yuv_to_rgb),
+	PARAMS_INFO(LOCAL_TONE_MAPPING, local_tone_mapping),
+	PARAMS_INFO(COLOR_CORRECTION, color_correction),
+	PARAMS_INFO(GAMMA, gamma),
+	PARAMS_INFO(COLOR_TABLE, color_table),
+	PARAMS_INFO(RGB_TO_YUV, rgb_to_yuv),
+	PARAMS_INFO(SHARPENING, sharpening),
+};
+
+static int ipe_params_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
+				  unsigned int *num_planes, unsigned int sizes[],
+				  struct device *alloc_devs[])
+{
+	if (*num_planes)
+		return *num_planes != 1 || sizes[0] < PARAMS_SIZE ? -EINVAL : 0;
+	*num_planes = 1;
+	sizes[0] = PARAMS_SIZE;
+	return 0;
+}
+
+static int ipe_params_buf_init(struct vb2_buffer *vb)
+{
+	struct ipe_buffer *buf = to_ipe_buffer(vb);
+
+	buf->params = kvmalloc(PARAMS_SIZE, GFP_KERNEL);
+	return buf->params ? 0 : -ENOMEM;
+}
+
+static void ipe_params_buf_cleanup(struct vb2_buffer *vb)
+{
+	kvfree(to_ipe_buffer(vb)->params);
+}
+
+static int ipe_params_buf_prepare(struct vb2_buffer *vb)
+{
+	struct ipe_node *node = vb2_get_drv_priv(vb->vb2_queue);
+	struct ipe_buffer *buf = to_ipe_buffer(vb);
+	struct device *dev = node->ipe->dev;
+	int ret;
+
+	ret = v4l2_isp_params_validate_buffer_size(dev, vb, PARAMS_SIZE);
+	if (ret)
+		return ret;
+	memcpy(buf->params, vb2_plane_vaddr(vb, 0), vb2_get_plane_payload(vb, 0));
+	return v4l2_isp_params_validate_buffer(dev, vb, buf->params, params_info,
+					       ARRAY_SIZE(params_info));
+}
+
 static int ipe_buf_out_validate(struct vb2_buffer *vb)
 {
 	to_vb2_v4l2_buffer(vb)->field = V4L2_FIELD_NONE;
@@ -538,6 +629,11 @@ static int ipe_start_streaming(struct vb2_queue *q, unsigned int count)
 		return_buffers(node, VB2_BUF_STATE_QUEUED);
 		return ret;
 	}
+	if (node->id == IPE_NODE_PARAMS) {
+		/* Nothing is left of the last user */
+		flush_work(&ipe->work);
+		ipe->params.enabled = 0;
+	}
 	scoped_guard(spinlock_irqsave, &ipe->lock)
 		node->streaming = true;
 	queue_work(ipe->wq, &ipe->work);
@@ -562,6 +658,17 @@ static void ipe_stop_streaming(struct vb2_queue *q)
 static const struct vb2_ops ipe_queue_ops = {
 	.queue_setup = ipe_queue_setup,
 	.buf_prepare = ipe_buf_prepare,
+	.buf_out_validate = ipe_buf_out_validate,
+	.buf_queue = ipe_buf_queue,
+	.start_streaming = ipe_start_streaming,
+	.stop_streaming = ipe_stop_streaming,
+};
+
+static const struct vb2_ops ipe_params_queue_ops = {
+	.queue_setup = ipe_params_queue_setup,
+	.buf_init = ipe_params_buf_init,
+	.buf_cleanup = ipe_params_buf_cleanup,
+	.buf_prepare = ipe_params_buf_prepare,
 	.buf_out_validate = ipe_buf_out_validate,
 	.buf_queue = ipe_buf_queue,
 	.start_streaming = ipe_start_streaming,
@@ -691,6 +798,40 @@ static const struct v4l2_ioctl_ops ipe_ioctl_ops = {
 	.vidioc_streamoff = vb2_ioctl_streamoff,
 };
 
+static int ipe_enum_fmt_params(struct file *file, void *fh,
+			       struct v4l2_fmtdesc *f)
+{
+	if (f->index)
+		return -EINVAL;
+	f->pixelformat = V4L2_META_FMT_QCOM_IPE170_PARAMS;
+	return 0;
+}
+
+static int ipe_g_fmt_params(struct file *file, void *fh, struct v4l2_format *f)
+{
+	memset(&f->fmt, 0, sizeof(f->fmt));
+	f->fmt.meta.dataformat = V4L2_META_FMT_QCOM_IPE170_PARAMS;
+	f->fmt.meta.buffersize = PARAMS_SIZE;
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops ipe_params_ioctl_ops = {
+	.vidioc_querycap = ipe_querycap,
+	.vidioc_enum_fmt_meta_out = ipe_enum_fmt_params,
+	.vidioc_g_fmt_meta_out = ipe_g_fmt_params,
+	.vidioc_try_fmt_meta_out = ipe_g_fmt_params,
+	.vidioc_s_fmt_meta_out = ipe_g_fmt_params,
+	.vidioc_reqbufs = vb2_ioctl_reqbufs,
+	.vidioc_create_bufs = vb2_ioctl_create_bufs,
+	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+	.vidioc_querybuf = vb2_ioctl_querybuf,
+	.vidioc_qbuf = vb2_ioctl_qbuf,
+	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
+	.vidioc_streamon = vb2_ioctl_streamon,
+	.vidioc_streamoff = vb2_ioctl_streamoff,
+};
+
 static const struct v4l2_file_operations ipe_fops = {
 	.owner = THIS_MODULE,
 	.open = v4l2_fh_open,
@@ -706,7 +847,7 @@ static const struct v4l2_file_operations ipe_fops = {
 
 static int init_node(struct ipe *ipe, enum ipe_node_id id)
 {
-	bool output = node_info[id].output;
+	bool output = node_info[id].output, params = id == IPE_NODE_PARAMS;
 	struct ipe_node *node = &ipe->nodes[id];
 	struct video_device *vdev = &node->vdev;
 	struct vb2_queue *q = &node->queue;
@@ -716,17 +857,21 @@ static int init_node(struct ipe *ipe, enum ipe_node_id id)
 	node->id = id;
 	mutex_init(&node->lock);
 	INIT_LIST_HEAD(&node->buffers);
-	node->format.type = output ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
-				     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-	node->format.fmt.pix_mp.width = 1920;
-	node->format.fmt.pix_mp.height = 1080;
-	adjust_format(node, &node->format);
+	if (params) {
+		q->type = V4L2_BUF_TYPE_META_OUTPUT;
+	} else {
+		q->type = output ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
+				   V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+		node->format.type = q->type;
+		node->format.fmt.pix_mp.width = 1920;
+		node->format.fmt.pix_mp.height = 1080;
+		adjust_format(node, &node->format);
+	}
 
-	q->type = node->format.type;
 	q->io_modes = VB2_MMAP | VB2_DMABUF;
 	q->drv_priv = node;
-	q->ops = &ipe_queue_ops;
-	q->mem_ops = &vb2_dma_contig_memops;
+	q->ops = params ? &ipe_params_queue_ops : &ipe_queue_ops;
+	q->mem_ops = params ? &vb2_vmalloc_memops : &vb2_dma_contig_memops;
 	q->buf_struct_size = sizeof(struct ipe_buffer);
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	q->dev = ipe->dev;
@@ -739,13 +884,14 @@ static int init_node(struct ipe *ipe, enum ipe_node_id id)
 		 node_info[id].name);
 	vdev->v4l2_dev = &ipe->v4l2_dev;
 	vdev->fops = &ipe_fops;
-	vdev->ioctl_ops = &ipe_ioctl_ops;
+	vdev->ioctl_ops = params ? &ipe_params_ioctl_ops : &ipe_ioctl_ops;
 	vdev->release = video_device_release_empty;
 	vdev->lock = &node->lock;
 	vdev->queue = q;
 	vdev->vfl_dir = output ? VFL_DIR_TX : VFL_DIR_RX;
 	vdev->device_caps = V4L2_CAP_STREAMING | V4L2_CAP_IO_MC |
-		(output ? V4L2_CAP_VIDEO_OUTPUT_MPLANE :
+		(params ? V4L2_CAP_META_OUTPUT :
+		 output ? V4L2_CAP_VIDEO_OUTPUT_MPLANE :
 			  V4L2_CAP_VIDEO_CAPTURE_MPLANE);
 	video_set_drvdata(vdev, node);
 

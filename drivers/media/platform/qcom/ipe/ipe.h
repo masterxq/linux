@@ -6,6 +6,7 @@
 
 #include <linux/clk.h>
 #include <linux/interconnect.h>
+#include <linux/media/v4l2-isp.h>
 #include <linux/pm_domain.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -17,18 +18,22 @@
 
 #include "ipe-hfi.h"
 #include "ipe-packet.h"
+#include "ipe-params.h"
 
 /* Video nodes */
 enum ipe_node_id {
 	IPE_NODE_INPUT,
 	IPE_NODE_OUTPUT0,
 	IPE_NODE_OUTPUT1,
+	IPE_NODE_PARAMS,
 	IPE_NUM_NODES
 };
 
 struct ipe_buffer {
 	struct vb2_v4l2_buffer vb;
 	struct list_head list;
+	/* Copy of the parameters that user space can not change */
+	struct v4l2_isp_params_buffer *params;
 };
 
 struct ipe_node {
@@ -104,6 +109,7 @@ struct ipe {
 	size_t scratch_size;
 	size_t packet_size;
 	struct ipe_stripe_work *stripe_work;
+	struct ipe_params params;
 };
 
 int ipe_video_init(struct ipe *ipe);

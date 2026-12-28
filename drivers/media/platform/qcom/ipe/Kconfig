@@ -6,7 +6,9 @@ config VIDEO_QCOM_IPE
 	depends on IOMMU_API && PM
 	select MEDIA_CONTROLLER
 	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_ISP
 	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_VMALLOC
 	help
 	  Driver for the image processing engine (IPE) of the Titan 170 camera
 	  subsystem. It improves the images of the camera interface: noise

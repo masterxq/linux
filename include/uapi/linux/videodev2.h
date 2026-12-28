@@ -904,6 +904,7 @@ struct v4l2_pix_format {
 /* Vendor specific - used for the ISP of the Qualcomm Titan 170 VFE */
 #define V4L2_META_FMT_QCOM_VFE170_PARAMS	v4l2_fourcc('Q', 'V', '7', 'P') /* Qualcomm VFE 170 Parameters */
 #define V4L2_META_FMT_QCOM_VFE170_STATS	v4l2_fourcc('Q', 'V', '7', 'S') /* Qualcomm VFE 170 Statistics */
+#define V4L2_META_FMT_QCOM_IPE170_PARAMS	v4l2_fourcc('Q', 'I', '7', 'P') /* Qualcomm IPE 170 Parameters */
 
 #ifdef __KERNEL__
 /*

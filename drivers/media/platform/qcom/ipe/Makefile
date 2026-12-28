@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-qcom-ipe-y := ipe-core.o ipe-hfi.o ipe-packet.o ipe-stripe.o ipe-video.o
+qcom-ipe-y := ipe-core.o ipe-hfi.o ipe-packet.o ipe-params.o ipe-stripe.o \
+	      ipe-video.o
 
 obj-$(CONFIG_VIDEO_QCOM_IPE) += qcom-ipe.o

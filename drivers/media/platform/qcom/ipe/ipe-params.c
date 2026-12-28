@@ -1,0 +1,1128 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Qualcomm Titan 170 IPE - register programs of the image processing blocks
+ *
+ * The values of the parameters go into bit fields of registers and into tables.
+ * The command DMA of the IPE loads them from the packet. This file uses no other
+ * part of the driver, so that it can be tested on its own.
+ */
+
+#include <linux/array_size.h>
+#include <linux/bitfield.h>
+#include <linux/bitops.h>
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/minmax.h>
+#include <linux/overflow.h>
+#include <linux/string.h>
+
+#include "ipe-packet.h"
+#include "ipe-params.h"
+
+/* -----------------------------------------------------------------------------
+ * Commands of the command DMA
+ */
+
+#define CDM_CMD			GENMASK(31, 24)
+#define CDM_CMD_DMI		0x1
+#define CDM_CMD_REGISTERS	0x3
+/* Number of registers, or of bytes minus one */
+#define CDM_COUNT		GENMASK(15, 0)
+#define CDM_OFFSET		GENMASK(23, 0)
+#define CDM_DMI_SELECT		GENMASK(31, 24)
+
+/* Commands and tables in the packet */
+struct writer {
+	struct ipe_packet *p;
+	u32 packet;
+	unsigned int commands;
+	unsigned int tables;
+};
+
+static void put_registers(struct writer *w, u32 offset, const u32 *values,
+			  unsigned int count)
+{
+	__le32 *cmd = &w->p->commands[w->commands];
+	unsigned int i;
+
+	if (WARN_ON_ONCE(w->commands + count + 2 > IPE_PACKET_COMMANDS))
+		return;
+	*cmd++ = cpu_to_le32(FIELD_PREP(CDM_CMD, CDM_CMD_REGISTERS) |
+			     FIELD_PREP(CDM_COUNT, count));
+	*cmd++ = cpu_to_le32(FIELD_PREP(CDM_OFFSET, offset));
+	for (i = 0; i < count; i++)
+		*cmd++ = cpu_to_le32(values[i]);
+	w->commands += count + 2;
+}
+
+/* Returns the memory of the table, it is cleared */
+static __le32 *put_table(struct writer *w, u32 offset, unsigned int select,
+			 unsigned int count)
+{
+	__le32 *cmd = &w->p->commands[w->commands];
+	__le32 *table = &w->p->tables[w->tables];
+
+	if (WARN_ON_ONCE(w->commands + 3 > IPE_PACKET_COMMANDS ||
+			 w->tables + count > IPE_PACKET_TABLES))
+		return w->p->tables;
+	cmd[0] = cpu_to_le32(FIELD_PREP(CDM_CMD, CDM_CMD_DMI) |
+			     FIELD_PREP(CDM_COUNT, count * 4 - 1));
+	cmd[1] = cpu_to_le32(w->packet + offsetof(struct ipe_packet, tables) +
+			     w->tables * 4);
+	cmd[2] = cpu_to_le32(FIELD_PREP(CDM_OFFSET, offset) |
+			     FIELD_PREP(CDM_DMI_SELECT, select));
+	w->commands += 3;
+	w->tables += count;
+	memset(table, 0, count * 4);
+	return table;
+}
+
+/* Make a program of the commands since @start */
+static void end_program(struct writer *w, struct ipe_packet_list *list,
+			enum ipe_program_type type, unsigned int start)
+{
+	unsigned int num = le32_to_cpu(list->head.num);
+	struct ipe_fw_program *program = &list->programs[num];
+
+	if (w->commands == start ||
+	    WARN_ON_ONCE(num >= ARRAY_SIZE(list->programs)))
+		return;
+	program->addr = cpu_to_le32(w->packet +
+				    offsetof(struct ipe_packet, commands) +
+				    start * 4);
+	program->len = cpu_to_le32(IPE_FW_PROGRAM_LEN((w->commands - start) * 4));
+	program->type = cpu_to_le32(type);
+	list->head.num = cpu_to_le32(num + 1);
+}
+
+/* -----------------------------------------------------------------------------
+ * Values in registers
+ */
+
+/* An array of values in consecutive bit fields and registers */
+struct field {
+	u16 offset;
+	u8 size;
+	bool is_signed;
+	u8 count;
+	/* Index into the registers of the block */
+	u16 reg;
+	u8 shift;
+	u8 width;
+	u8 per_reg;
+	u8 step;
+};
+
+#define ARRAY(type, member, _count, _reg, _shift, _width, _per_reg, _step)	\
+	{									\
+		.offset = offsetof(struct type, member),			\
+		.size = sizeof(((struct type *)NULL)->member),			\
+		.is_signed = is_signed_type(typeof(((struct type *)NULL)->member)), \
+		.count = _count,						\
+		.reg = _reg,							\
+		.shift = _shift,						\
+		.width = _width,						\
+		.per_reg = _per_reg,						\
+		.step = _step,							\
+	}
+#define FIELD(type, member, reg, shift, width)				\
+	ARRAY(type, member, 1, reg, shift, width, 1, 0)
+
+static s64 field_value(const struct field *f, const void *block, unsigned int i)
+{
+	const void *value = block + f->offset + i * f->size;
+
+	switch (f->size) {
+	case 1:
+		return *(const u8 *)value;
+	case 2:
+		return f->is_signed ? *(const s16 *)value : *(const u16 *)value;
+	default:
+		return f->is_signed ? *(const s32 *)value : *(const u32 *)value;
+	}
+}
+
+static int check_fields(const struct field *f, unsigned int num,
+			const void *block)
+{
+	unsigned int i;
+
+	for (; num; num--, f++) {
+		s64 min = f->is_signed ? -BIT_ULL(f->width - 1) : 0;
+		s64 max = BIT_ULL(f->width - f->is_signed) - 1;
+
+		for (i = 0; i < f->count; i++) {
+			s64 value = field_value(f, block, i);
+
+			if (value < min || value > max)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+static void set_fields(const struct field *f, unsigned int num,
+		       const void *block, u32 *regs)
+{
+	unsigned int i;
+
+	for (; num; num--, f++)
+		for (i = 0; i < f->count; i++) {
+			unsigned int shift = f->shift + i % f->per_reg * f->step;
+			u32 value = field_value(f, block, i);
+
+			regs[f->reg + i / f->per_reg] |=
+				(value & GENMASK(f->width - 1, 0)) << shift;
+		}
+}
+
+static int check_max(const u16 *values, unsigned int count, u16 max)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		if (values[i] > max)
+			return -EINVAL;
+	return 0;
+}
+
+static int check_signed(const s16 *values, unsigned int count, s16 limit)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		if (values[i] < -limit || values[i] >= limit)
+			return -EINVAL;
+	return 0;
+}
+
+/* -----------------------------------------------------------------------------
+ * Noise reduction
+ */
+
+/* The registers have got gaps. The indices below count without them. */
+static const struct {
+	u16 offset;
+	u16 count;
+} nr_ranges[] = {
+	{ 0x1c70, 1 }, { 0x1c80, 32 }, { 0x1d00, 1 }, { 0x1d40, 12 },
+	{ 0x1d70, 22 }, { 0x1dd0, 14 }, { 0x1e28, 45 }, { 0x1edc, 125 },
+	{ 0x20f0, 75 },
+};
+
+#define NR_NUM_REGS		327
+
+#define NR(member, ...)	ARRAY(ipe170_params_noise_reduction, member, __VA_ARGS__)
+#define NR1(member, ...) FIELD(ipe170_params_noise_reduction, member, __VA_ARGS__)
+
+/* A curve with 10 bit thresholds and one with 8 bit */
+#define NR_CURVE10(curve, reg)						\
+	NR(curve.value[0], 17, reg, 0, 10, 3, 10),			\
+	NR(curve.slope[0], 8, reg + 6, 0, 11, 2, 16),			\
+	NR(curve.limit[0], 2, reg + 10, 0, 10, 2, 12)
+#define NR_CURVE8(curve, reg)						\
+	NR(curve.value[0], 17, reg, 0, 8, 4, 8),			\
+	NR(curve.slope[0], 8, reg + 5, 0, 9, 3, 10),			\
+	NR(curve.limit[0], 2, reg + 8, 0, 8, 2, 8)
+
+#define NR_KERNEL(kernel, reg)						\
+	NR1(kernel.centre, reg, 0, 2),					\
+	NR(kernel.tap[0], 2, reg, 3, 2, 2, 3),				\
+	NR(kernel.tap[2], 9, reg, 9, 2, 9, 2),				\
+	NR1(kernel.rest, reg, 27, 4)
+
+#define NR_SCALE(scale_, reg, width)					\
+	NR1(scale_.scale, reg, 0, 6),					\
+	NR1(scale_.offset, reg, 6, width)
+
+#define NR_LUMA_REFERENCE(row, reg)					\
+	NR(luma_reference[row][0], 5, reg, 0, 6, 5, 6)
+#define NR_CHROMA_REFERENCE(row, reg)					\
+	NR(chroma_reference[row][0], 4, reg, 0, 6, 4, 6)
+
+static const struct field nr_fields[] = {
+	/* Indications */
+	NR(indications.luma_size[0], 2, 4, 0, 1, 2, 1),
+	NR1(indications.luma_mode, 4, 2, 3),
+	NR1(indications.luma_shift, 4, 12, 3),
+	NR1(indications.luma[0], 5, 0, 3),
+	NR1(indications.luma[1], 5, 3, 4),
+	NR1(indications.luma[2], 5, 7, 5),
+	NR1(indications.luma2[0], 6, 0, 3),
+	NR1(indications.luma2[1], 6, 3, 4),
+	NR1(indications.luma2[2], 6, 7, 5),
+	NR1(indications.chroma_size, 7, 0, 1),
+	NR1(indications.chroma_mode, 7, 1, 3),
+	NR1(indications.chroma_shift, 7, 11, 3),
+	NR1(indications.chroma[0], 8, 0, 3),
+	NR1(indications.chroma[1], 8, 3, 4),
+	NR1(indications.chroma[0], 9, 0, 3),
+	NR1(indications.chroma[1], 9, 3, 4),
+	NR1(lowpass_threshold, 31, 23, 3),
+	NR1(lowpass_weight, 31, 26, 5),
+
+	/* Second chroma filter */
+	NR1(filter2.mode, 37, 0, 3),
+	NR1(filter2.threshold[0], 38, 0, 4),
+	NR1(filter2.threshold[1], 39, 0, 4),
+	NR1(filter2.threshold[2], 40, 0, 5),
+	NR1(filter2.threshold[3], 41, 0, 6),
+	NR1(filter2.shift, 42, 0, 2),
+	NR1(filter2.edge_mode, 43, 0, 2),
+	NR1(filter2.edge[0], 43, 2, 4),
+	NR1(filter2.edge[1], 43, 9, 5),
+	NR1(filter2.edge2_mode, 44, 0, 2),
+	NR(filter2.edge2[0], 2, 44, 2, 3, 2, 3),
+	NR1(filter2.edge2[2], 44, 8, 4),
+	NR(filter2.edge2[3], 2, 44, 12, 5, 2, 5),
+	NR1(filter2.edge2_mode, 45, 0, 2),
+	NR(filter2.edge2[0], 2, 45, 2, 3, 2, 3),
+	NR1(filter2.edge2[2], 45, 8, 4),
+	NR1(filter2.edge2[4], 45, 17, 5),
+	NR1(filter2.edge2[5], 45, 12, 5),
+
+	/* Blending */
+	NR(blend.luma[0][0], 20, 52, 0, 8, 4, 8),
+	NR(blend.detail[0][0], 20, 57, 0, 8, 4, 8),
+	NR(blend.chroma[0][0], 12, 62, 0, 8, 2, 8),
+
+	/* Luma and chroma filter */
+	NR(radial.luma[0][0], 17, 82, 0, 11, 2, 16),
+	NR(radial.luma[1][0], 17, 91, 0, 11, 2, 16),
+	NR(radial.chroma[0][0], 17, 100, 0, 11, 2, 16),
+	NR(radial.chroma[1][0], 17, 109, 0, 11, 2, 16),
+	NR1(luma_gain, 127, 0, 7),
+	NR_CURVE10(luma[0], 130),
+	NR_CURVE8(luma[1], 141),
+	NR_CURVE8(luma[2], 150),
+	NR1(chroma_gain, 159, 0, 7),
+	NR_CURVE10(chroma[0], 162),
+	NR_CURVE8(chroma[1], 173),
+	NR_CURVE8(chroma[2], 182),
+	NR(luma_size[0], 2, 191, 0, 3, 2, 12),
+	NR1(luma_shift[0], 191, 3, 2),
+	NR1(luma_shift[1], 191, 15, 2),
+	NR_KERNEL(kernel[0], 192),
+	NR_KERNEL(kernel[1], 193),
+	NR(luma_shape[0], 2, 194, 0, 24, 1, 0),
+	NR_SCALE(luma_scale[0], 199, 11),
+	NR_SCALE(luma_scale[1], 200, 11),
+	NR_SCALE(luma_scale[2], 201, 11),
+	NR_SCALE(luma_scale[3], 202, 9),
+	NR_SCALE(luma_scale[4], 203, 9),
+	NR_SCALE(luma_scale[5], 204, 11),
+	NR_SCALE(luma_scale[6], 205, 11),
+	NR_SCALE(luma_scale[7], 206, 9),
+	NR_SCALE(luma_scale[8], 207, 9),
+	NR_LUMA_REFERENCE(0, 208),
+	NR_LUMA_REFERENCE(0, 209),
+	NR_LUMA_REFERENCE(1, 210),
+	NR_LUMA_REFERENCE(1, 211),
+	NR_LUMA_REFERENCE(0, 212),
+	NR_LUMA_REFERENCE(1, 213),
+	NR_LUMA_REFERENCE(0, 214),
+	NR_LUMA_REFERENCE(1, 215),
+	NR_LUMA_REFERENCE(1, 216),
+	NR1(chroma_size, 217, 0, 2),
+	NR1(grey.luma_mode, 217, 6, 2),
+	NR(chroma_level[0], 2, 218, 0, 8, 2, 8),
+	NR(chroma_slope[0], 2, 219, 0, 12, 2, 12),
+	NR1(grey.chroma_slope, 220, 0, 12),
+	NR1(grey.chroma_offset, 220, 16, 12),
+	NR1(grey.luma_slope, 221, 0, 13),
+	NR1(grey.luma_offset, 221, 16, 11),
+	NR1(grey.luma_factor[0], 223, 0, 6),
+	NR1(grey.luma_factor[1], 224, 0, 7),
+	NR(grey.factor[0], 3, 225, 0, 8, 3, 8),
+	NR1(grey.factor[3], 226, 0, 10),
+	NR1(grey.threshold[0], 227, 0, 10),
+	NR(grey.threshold[1], 2, 227, 12, 8, 2, 8),
+	NR1(grey.threshold[0], 228, 0, 10),
+	NR(grey.threshold[1], 2, 228, 12, 8, 2, 8),
+	NR(chroma_shape[0], 2, 229, 0, 16, 1, 0),
+	NR_SCALE(chroma_scale[0], 233, 11),
+	NR_SCALE(chroma_scale[1], 234, 9),
+	NR_SCALE(chroma_scale[2], 235, 9),
+	NR_SCALE(chroma_scale[3], 236, 9),
+	NR_SCALE(chroma_scale[4], 237, 9),
+	NR_SCALE(chroma_scale[5], 238, 11),
+	NR_SCALE(chroma_scale[6], 239, 11),
+	NR_SCALE(chroma_scale[7], 240, 9),
+	NR_SCALE(chroma_scale[8], 241, 9),
+	NR_CHROMA_REFERENCE(0, 242),
+	NR_CHROMA_REFERENCE(0, 243),
+	NR_CHROMA_REFERENCE(1, 244),
+	NR_CHROMA_REFERENCE(1, 245),
+	NR_CHROMA_REFERENCE(0, 246),
+	NR_CHROMA_REFERENCE(1, 247),
+	NR_CHROMA_REFERENCE(0, 248),
+	NR_CHROMA_REFERENCE(1, 249),
+	NR_CHROMA_REFERENCE(2, 250),
+	NR_CHROMA_REFERENCE(1, 251),
+};
+
+/* Values without a parameter: neutral weights and shapes of filters */
+static const struct {
+	u16 reg;
+	u16 count;
+	u32 value;
+} nr_defaults[] = {
+	/* The filters for the pixels have got other bypass bits */
+	{ 2, 1, BIT(0) | BIT(1) | BIT(3) },
+	{ 4, 1, 1 << 5 | 1 << 8 },
+	{ 5, 2, 1 << 12 | 3 << 13 | 5 << 15 },
+	{ 7, 1, 1 << 4 | 1 << 7 },
+	{ 8, 2, 1 << 7 | 3 << 8 },
+	/* Low pass for chroma */
+	{ 22, 1, 0x00000020 },
+	{ 24, 1, 0x00000005 },
+	{ 25, 1, 0x00000006 },
+	{ 26, 1, 0x2a254a8a },
+	{ 27, 1, 0x0001512a },
+	{ 28, 1, 0x2a29512a },
+	{ 29, 1, 0x2aa54aaa },
+	{ 30, 1, 0x0001552a },
+	{ 31, 1, 0x0029552a },
+	{ 32, 1, 0x0001552a },
+	{ 42, 1, 1 << 2 },
+	{ 43, 1, 4 << 6 | 4 << 14 | 4 << 17 },
+	{ 51, 1, 1 << 3 | 2 << 5 },
+	{ 69, 1, 1 << 18 | 1 << 19 },
+	{ 71, 1, 2 << 1 },
+	{ 72, 1, 1 },
+	{ 118, 8, 0x80808080 },
+	{ 126, 1, 0x80 },
+	{ 197, 1, 0xffff0000 },
+	{ 198, 1, 0xff00 },
+	{ 217, 1, 1 << 8 | 1 << 15 },
+	{ 222, 1, 64 },
+	{ 231, 1, 0xffff0000 },
+	{ 232, 1, 0xff00 },
+	/* The first filter for chroma is not used */
+	{ 252, 1, 1 },
+	{ 304, 1, 0x80808080 },
+	{ 305, 1, 0x80 },
+	{ 306, 1, 0x80808080 },
+	{ 307, 1, 0x80 },
+	{ 308, 1, 0x80808080 },
+	{ 309, 1, 0x80 },
+};
+
+/* Bits that are set if a part is used, and if it is not used */
+static const struct {
+	u32 flag;
+	u8 reg;
+	u32 on;
+	u32 off;
+} nr_switches[] = {
+	{ IPE170_NR_INDICATIONS_LUMA, 1, 0, BIT(0) },
+	{ IPE170_NR_INDICATIONS_LUMA, 2, 0, BIT(2) },
+	{ IPE170_NR_INDICATIONS_CHROMA, 2, 0, BIT(5) },
+	{ IPE170_NR_CHROMA_LOWPASS, 2, 0, BIT(4) },
+	{ IPE170_NR_FILTER2, 34, 0, BIT(0) },
+	{ IPE170_NR_FILTER2_GREY, 36, 0, BIT(2) },
+	{ IPE170_NR_FILTER2_REFERENCE, 36, 0, BIT(3) },
+	{ IPE170_NR_FILTER2_EDGE, 36, 0, BIT(4) },
+	{ IPE170_NR_BLEND_LUMA, 46, 0, BIT(0) },
+	{ IPE170_NR_BLEND_CHROMA, 47, 0, BIT(0) },
+	{ IPE170_NR_NO_BLEND_CURVE, 50, BIT(4), 0 },
+	{ IPE170_NR_BLEND_DETAIL_SAME, 50, BIT(5), 0 },
+	{ IPE170_NR_BLEND_LUMA_SAME, 50, BIT(6), 0 },
+	{ IPE170_NR_BLEND_GREY, 51, BIT(0) | BIT(1) | BIT(2), 0 },
+	{ IPE170_NR_BLEND_CHROMA_SAME, 51, BIT(11), 0 },
+	{ IPE170_NR_LUMA, 69, 0, BIT(1) | BIT(10) },
+	{ IPE170_NR_CHROMA, 69, 0, BIT(2) | BIT(11) | BIT(15) },
+	{ IPE170_NR_RADIAL, 69, 0, BIT(8) },
+	{ IPE170_NR_GREY, 69, 0, BIT(9) },
+	{ IPE170_NR_LUMA_REFERENCE, 69, 0, BIT(16) },
+	{ IPE170_NR_CHROMA_REFERENCE, 69, 0, BIT(17) },
+	{ IPE170_NR_GREY_BY_LUMA, 71, 0, BIT(0) },
+	{ IPE170_NR_GREY_BY_CHROMA, 71, BIT(14), 0 },
+	{ IPE170_NR_GREY_CHROMA, 217, BIT(17), 0 },
+	{ IPE170_NR_GREY_LUMA, 217, BIT(18), 0 },
+};
+
+#define NR_ALL_FLAGS		GENMASK(23, 0)
+
+static int check_noise_reduction(const void *block)
+{
+	const struct ipe170_params_noise_reduction *nr = block;
+
+	if (nr->flags & ~NR_ALL_FLAGS || nr->radial.range > 7 ||
+	    nr->radial.x_start != sign_extend32(nr->radial.x_start, 23) ||
+	    nr->radial.y_start != sign_extend32(nr->radial.y_start, 23) ||
+	    nr->radial.x_step != sign_extend32(nr->radial.x_step, 16) ||
+	    nr->radial.y_step != sign_extend32(nr->radial.y_step, 16))
+		return -EINVAL;
+	return check_fields(nr_fields, ARRAY_SIZE(nr_fields), nr);
+}
+
+static void apply_noise_reduction(struct writer *w,
+				  const struct ipe170_params_noise_reduction *nr,
+				  enum ipe_stage stage, bool last, u32 request)
+{
+	struct ipe_fw_anr *s = &w->p->settings.anr[stage];
+	unsigned int start = w->commands, index = 0, i;
+	u32 regs[NR_NUM_REGS] = {};
+	u32 flags = nr->flags;
+
+	if (last)
+		flags &= ~(IPE170_NR_LUMA_REFERENCE | IPE170_NR_CHROMA_REFERENCE |
+			   IPE170_NR_FILTER2_REFERENCE | IPE170_NR_BLEND_LUMA |
+			   IPE170_NR_BLEND_CHROMA);
+	if (stage == IPE_STAGE_FULL)
+		flags &= ~(IPE170_NR_INDICATIONS_LUMA |
+			   IPE170_NR_INDICATIONS_CHROMA);
+	if (!(flags & IPE170_NR_LUMA))
+		flags &= ~IPE170_NR_LUMA_REFERENCE;
+	if (!(flags & IPE170_NR_CHROMA))
+		flags &= ~(IPE170_NR_CHROMA_REFERENCE | IPE170_NR_GREY);
+
+	for (i = 0; i < ARRAY_SIZE(nr_defaults); i++)
+		memset32(&regs[nr_defaults[i].reg], nr_defaults[i].value,
+			 nr_defaults[i].count);
+	for (i = 0; i < ARRAY_SIZE(nr_switches); i++)
+		regs[nr_switches[i].reg] |= flags & nr_switches[i].flag ?
+			nr_switches[i].on : nr_switches[i].off;
+	set_fields(nr_fields, ARRAY_SIZE(nr_fields), nr, regs);
+
+	/* Input from the next smaller stage */
+	regs[0] |= last;
+	regs[33] |= last;
+	if (!(flags & (IPE170_NR_INDICATIONS_CHROMA | IPE170_NR_CHROMA_LOWPASS)))
+		regs[1] |= BIT(1);
+	if (!(flags & (IPE170_NR_LUMA_REFERENCE | IPE170_NR_CHROMA_REFERENCE)))
+		regs[69] |= BIT(12);
+	if (!(flags & (IPE170_NR_LUMA | IPE170_NR_CHROMA)))
+		regs[68] |= BIT(0);
+
+	for (i = 0; i < ARRAY_SIZE(nr_ranges); i++) {
+		put_registers(w, nr_ranges[i].offset, &regs[index],
+			      nr_ranges[i].count);
+		index += nr_ranges[i].count;
+	}
+	end_program(w, &w->p->lists.anr[stage], IPE_PROG_ANR, start);
+
+	s->enable = cpu_to_le32(1);
+	s->bypass_luma = cpu_to_le32(!!regs[1]);
+	s->bypass_chroma = s->bypass_luma;
+	s->bypass_filter2 = cpu_to_le32(regs[34] & 1);
+	s->bypass_cylpf = cpu_to_le32(regs[68] & 1);
+	s->lnr_x_start = cpu_to_le32(nr->radial.x_start);
+	s->lnr_x_inc = cpu_to_le32(nr->radial.x_step);
+	s->lnr_y_start = cpu_to_le32(nr->radial.y_start);
+	s->lnr_y_inc = cpu_to_le32(nr->radial.y_step);
+	s->lnr_radius_range = cpu_to_le32(nr->radial.range);
+	s->dither_seed = cpu_to_le32((request & 0xffff) * 2 + 0x17);
+}
+
+/* -----------------------------------------------------------------------------
+ * Colours
+ */
+
+#define CAC(member, ...)						\
+	FIELD(ipe170_params_chromatic_aberration, member, __VA_ARGS__)
+
+static const struct field cac_fields[] = {
+	CAC(luma, 0, 0, 6),
+	CAC(chroma, 0, 16, 10),
+	CAC(flatness, 1, 0, 10),
+	CAC(saturation, 1, 16, 9),
+};
+
+static int check_chromatic_aberration(const void *block)
+{
+	const struct ipe170_params_chromatic_aberration *cac = block;
+
+	if (cac->second > 1)
+		return -EINVAL;
+	return check_fields(cac_fields, ARRAY_SIZE(cac_fields), cac);
+}
+
+static void apply_chromatic_aberration(struct writer *w,
+		const struct ipe170_params_chromatic_aberration *cac)
+{
+	struct ipe_fw_settings *s = &w->p->settings;
+	u32 regs[2] = {};
+
+	set_fields(cac_fields, ARRAY_SIZE(cac_fields), cac, regs);
+	put_registers(w, 0x5268, regs, ARRAY_SIZE(regs));
+	s->cac_enable = cpu_to_le32(1);
+	s->cac_second = cpu_to_le32(cac->second);
+	s->cac_noise = cpu_to_le32(1);
+}
+
+#define CST(member, ...) ARRAY(ipe170_params_yuv_to_rgb, member, __VA_ARGS__)
+
+static const struct field yuv_to_rgb_fields[] = {
+	CST(coeff[0][0], 3, 0, 0, 13, 2, 16),
+	CST(coeff[1][0], 3, 4, 0, 13, 2, 16),
+	CST(coeff[2][0], 3, 8, 0, 13, 2, 16),
+	CST(input_offset[0], 1, 2, 0, 11, 1, 0),
+	CST(input_offset[1], 1, 6, 0, 11, 1, 0),
+	CST(input_offset[2], 1, 10, 0, 11, 1, 0),
+	CST(output_offset[0], 1, 2, 16, 11, 1, 0),
+	CST(output_offset[1], 1, 6, 16, 11, 1, 0),
+	CST(output_offset[2], 1, 10, 16, 11, 1, 0),
+	CST(min[0], 1, 3, 0, 10, 1, 0),
+	CST(min[1], 1, 7, 0, 10, 1, 0),
+	CST(min[2], 1, 11, 0, 10, 1, 0),
+	CST(max[0], 1, 3, 16, 10, 1, 0),
+	CST(max[1], 1, 7, 16, 10, 1, 0),
+	CST(max[2], 1, 11, 16, 10, 1, 0),
+};
+
+static int check_yuv_to_rgb(const void *block)
+{
+	return check_fields(yuv_to_rgb_fields, ARRAY_SIZE(yuv_to_rgb_fields),
+			    block);
+}
+
+static void apply_yuv_to_rgb(struct writer *w,
+			     const struct ipe170_params_yuv_to_rgb *cst)
+{
+	u32 regs[12] = {};
+
+	set_fields(yuv_to_rgb_fields, ARRAY_SIZE(yuv_to_rgb_fields), cst, regs);
+	put_registers(w, 0x5a68, regs, ARRAY_SIZE(regs));
+	w->p->settings.color_conversion = cpu_to_le32(1);
+}
+
+#define CC(member, ...)	FIELD(ipe170_params_color_correction, member, __VA_ARGS__)
+
+/* The hardware counts green, blue, red */
+static const struct field color_correction_fields[] = {
+	CC(coeff[1][1], 0, 0, 12),
+	CC(coeff[2][1], 0, 16, 12),
+	CC(coeff[0][1], 1, 0, 12),
+	CC(coeff[1][2], 2, 0, 12),
+	CC(coeff[2][2], 2, 16, 12),
+	CC(coeff[0][2], 3, 0, 12),
+	CC(coeff[1][0], 4, 0, 12),
+	CC(coeff[2][0], 4, 16, 12),
+	CC(coeff[0][0], 5, 0, 12),
+	CC(offset[1], 6, 0, 11),
+	CC(offset[2], 6, 16, 11),
+	CC(offset[0], 7, 0, 11),
+	CC(shift, 8, 0, 2),
+};
+
+static int check_color_correction(const void *block)
+{
+	return check_fields(color_correction_fields,
+			    ARRAY_SIZE(color_correction_fields), block);
+}
+
+static void apply_color_correction(struct writer *w,
+		const struct ipe170_params_color_correction *cc)
+{
+	u32 regs[9] = {};
+
+	set_fields(color_correction_fields, ARRAY_SIZE(color_correction_fields),
+		   cc, regs);
+	put_registers(w, 0x5e68, regs, ARRAY_SIZE(regs));
+	w->p->settings.color_correction = cpu_to_le32(1);
+}
+
+static int check_gamma(const void *block)
+{
+	const struct ipe170_params_gamma *gamma = block;
+	int c, i;
+
+	for (c = 0; c < 3; c++) {
+		if (check_max(gamma->lut[c], IPE170_GAMMA_POINTS - 1, 1023) ||
+		    check_max(&gamma->lut[c][IPE170_GAMMA_POINTS - 1], 1, 1024))
+			return -EINVAL;
+		for (i = 0; i < IPE170_GAMMA_POINTS - 1; i++) {
+			int delta = gamma->lut[c][i + 1] - gamma->lut[c][i];
+
+			if (delta < -512 || delta > 511)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+static void apply_gamma(struct writer *w,
+			const struct ipe170_params_gamma *gamma)
+{
+	/* The hardware counts green, blue, red */
+	static const u8 channels[] = { 1, 2, 0 };
+	unsigned int start = w->commands;
+	int c, i;
+
+	for (c = 0; c < 3; c++) {
+		const u16 *lut = gamma->lut[channels[c]];
+		__le32 *table = put_table(w, 0x6008, c + 1,
+					  IPE170_GAMMA_POINTS - 1);
+
+		for (i = 0; i < IPE170_GAMMA_POINTS - 1; i++)
+			table[i] = cpu_to_le32(lut[i] |
+				((lut[i + 1] - lut[i]) & 0x3ff) << 10);
+	}
+	end_program(w, &w->p->lists.post_ltm, IPE_PROG_GAMMA, start);
+	w->p->settings.gamma = cpu_to_le32(1);
+}
+
+#define TABLE(member, ...) ARRAY(ipe170_params_color_table, member, __VA_ARGS__)
+
+static const struct field color_table_fields[] = {
+	TABLE(hue_shift, 1, 0, 0, 3, 1, 0),
+	TABLE(saturation_shift, 1, 1, 0, 2, 1, 0),
+	TABLE(ramp[0], 4, 2, 0, 11, 1, 0),
+	TABLE(ramp_inverse[0], 2, 6, 0, 11, 1, 0),
+	TABLE(boundary, 1, 8, 0, 5, 1, 0),
+	TABLE(coeff[0], 2, 9, 0, 8, 1, 0),
+};
+
+static int check_color_table(const void *block)
+{
+	const struct ipe170_params_color_table *lut = block;
+
+	if (check_max(lut->hue_knee, IPE170_TABLE_HUES, 0x3fff) ||
+	    check_max(lut->saturation_knee, IPE170_TABLE_SATURATIONS, 0xfff) ||
+	    check_max(lut->hue_inverse, IPE170_TABLE_HUES - 1, 0x3fff) ||
+	    check_max(lut->saturation_inverse, IPE170_TABLE_SATURATIONS - 1,
+		      0x7ff) ||
+	    check_signed(lut->hue[0], IPE170_TABLE_HUES *
+			 IPE170_TABLE_SATURATIONS, 512) ||
+	    check_signed(lut->saturation[0], IPE170_TABLE_HUES *
+			 IPE170_TABLE_SATURATIONS, 512))
+		return -EINVAL;
+	return check_fields(color_table_fields, ARRAY_SIZE(color_table_fields),
+			    lut);
+}
+
+/* Four tables, for even and odd hues and saturations */
+static void put_color_table(struct writer *w, unsigned int select,
+			    const s16 (*lut)[IPE170_TABLE_SATURATIONS])
+{
+	int odd, i, j;
+
+	for (odd = 0; odd < 4; odd++) {
+		__le32 *table = put_table(w, 0x6208, select + odd, 112);
+
+		for (i = odd >> 1; i < IPE170_TABLE_HUES; i += 2)
+			for (j = odd & 1; j < IPE170_TABLE_SATURATIONS; j += 2)
+				*table++ = cpu_to_le32(lut[i][j]);
+	}
+}
+
+static void put_values(struct writer *w, unsigned int select, const u16 *values,
+		       unsigned int count)
+{
+	__le32 *table = put_table(w, 0x6208, select, count);
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		table[i] = cpu_to_le32(values[i]);
+}
+
+static void apply_color_table(struct writer *w,
+			      const struct ipe170_params_color_table *lut)
+{
+	unsigned int start = w->commands;
+
+	put_color_table(w, 1, lut->hue);
+	put_color_table(w, 5, lut->saturation);
+	put_values(w, 9, lut->hue_inverse, ARRAY_SIZE(lut->hue_inverse));
+	put_values(w, 10, lut->saturation_inverse,
+		   ARRAY_SIZE(lut->saturation_inverse));
+	put_values(w, 11, lut->hue_knee, ARRAY_SIZE(lut->hue_knee));
+	put_values(w, 12, lut->saturation_knee, ARRAY_SIZE(lut->saturation_knee));
+	end_program(w, &w->p->lists.post_ltm, IPE_PROG_LUT2D, start);
+	w->p->settings.lut2d = cpu_to_le32(1);
+}
+
+static void put_color_table_registers(struct writer *w,
+				      const struct ipe170_params_color_table *lut)
+{
+	u32 regs[11] = {};
+
+	set_fields(color_table_fields, ARRAY_SIZE(color_table_fields), lut, regs);
+	put_registers(w, 0x6268, regs, ARRAY_SIZE(regs));
+}
+
+#define CV(member, ...)	ARRAY(ipe170_params_rgb_to_yuv, member, __VA_ARGS__)
+
+static const struct field rgb_to_yuv_fields[] = {
+	CV(luma[0], 3, 0, 0, 12, 2, 16),
+	CV(luma_offset, 1, 1, 16, 11, 1, 0),
+	CV(chroma[0], 8, 2, 0, 12, 2, 16),
+	CV(chroma_offset[0], 1, 7, 0, 11, 1, 0),
+	CV(chroma_offset[1], 1, 6, 0, 11, 1, 0),
+};
+
+static int check_rgb_to_yuv(const void *block)
+{
+	return check_fields(rgb_to_yuv_fields, ARRAY_SIZE(rgb_to_yuv_fields),
+			    block);
+}
+
+static void apply_rgb_to_yuv(struct writer *w,
+			     const struct ipe170_params_rgb_to_yuv *cv)
+{
+	u32 regs[8] = {};
+
+	set_fields(rgb_to_yuv_fields, ARRAY_SIZE(rgb_to_yuv_fields), cv, regs);
+	/* The offsets are signed in 13 bit */
+	regs[6] = sign_extend32(regs[6], 10) & GENMASK(12, 0);
+	regs[7] = sign_extend32(regs[7], 10) & GENMASK(12, 0);
+	put_registers(w, 0x6468, regs, ARRAY_SIZE(regs));
+	w->p->settings.chroma_enhancement = cpu_to_le32(1);
+}
+
+/* -----------------------------------------------------------------------------
+ * Local tone mapping
+ */
+
+static int check_local_tone_mapping(const void *block)
+{
+	static const u8 max_mask[IPE170_LTM_MASK_COEFFS] = { 6, 5, 4, 3, 2, 1 };
+	const struct ipe170_params_local_tone_mapping *ltm = block;
+	int i;
+
+	for (i = 0; i < IPE170_LTM_MASK_COEFFS; i++)
+		if (ltm->mask[i] > max_mask[i])
+			return -EINVAL;
+	if (!ltm->mask[0] || ltm->mask_enable > 1 || ltm->local_contrast > 1 ||
+	    ltm->contrast_threshold > 1023 || ltm->max_ratio > 1023 ||
+	    check_max(ltm->luma, 3, 63) || ltm->luma[3] > 127 ||
+	    check_max(ltm->level, IPE170_LTM_POINTS, 4095) ||
+	    check_max(ltm->average, IPE170_LTM_POINTS, 4095) ||
+	    check_max(ltm->average_scale, IPE170_LTM_POINTS, 4095) ||
+	    check_max(ltm->inverse_gamma, IPE170_LTM_POINTS, 16383) ||
+	    check_signed(ltm->contrast, IPE170_LTM_POINTS, 2048) ||
+	    check_signed(ltm->contrast_scale[0], 2 * IPE170_LTM_SCALE_POINTS,
+			 2048))
+		return -EINVAL;
+	return 0;
+}
+
+/* A value and the difference to the next one */
+static void put_curve(struct writer *w, unsigned int select, const void *values,
+		      unsigned int count, unsigned int bits)
+{
+	__le32 *table = put_table(w, 0x5c08, select, count);
+	const u16 *v = values;
+	u32 mask = GENMASK(bits - 1, 0);
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		table[i] = cpu_to_le32((v[i] & mask) |
+				       ((v[i + 1] - v[i]) & mask) << bits);
+}
+
+static void apply_local_tone_mapping(struct writer *w,
+		const struct ipe170_params_local_tone_mapping *ltm)
+{
+	/* Number of pixels of the filter with the same weight */
+	static const u8 pixels[IPE170_LTM_MASK_COEFFS] = { 1, 4, 4, 4, 8, 4 };
+	struct ipe_fw_ltm *s = &w->p->settings.ltm;
+	unsigned int start = w->commands;
+	unsigned int sum = 0, shift = 16;
+	__le32 *table;
+	int i;
+
+	table = put_table(w, 0x5c08, 1, IPE170_LTM_WEIGHTS);
+	for (i = 0; i < IPE170_LTM_WEIGHTS; i++)
+		table[i] = cpu_to_le32(ltm->weight[i][0] | ltm->weight[i][1] << 8);
+	put_curve(w, 2, ltm->level, 64, 12);
+	put_curve(w, 3, ltm->level, 64, 12);
+	put_curve(w, 4, ltm->average_scale, 64, 12);
+	put_curve(w, 5, ltm->contrast, 64, 12);
+	put_curve(w, 6, ltm->average, 64, 12);
+	put_curve(w, 7, ltm->contrast_scale[0], 16, 12);
+	put_curve(w, 8, ltm->contrast_scale[1], 16, 12);
+	for (i = 9; i <= 13; i++)
+		put_curve(w, i, ltm->inverse_gamma, 64, 14);
+	end_program(w, &w->p->lists.pre_ltm, IPE_PROG_LTM, start);
+
+	/* The scale makes up for the sum of the weights */
+	for (i = 0; i < IPE170_LTM_MASK_COEFFS; i++)
+		if (ltm->mask[i])
+			sum += pixels[i] << (ltm->mask[i] - 1);
+	while (BIT(shift) / sum >= 0xfff)
+		shift--;
+
+	s->enable = cpu_to_le32(1);
+	s->inverse_gamma_enable = cpu_to_le32(1);
+	s->la_enable = cpu_to_le32(ltm->local_contrast);
+	s->mask_enable = cpu_to_le32(ltm->mask_enable);
+	for (i = 0; i < 4; i++)
+		s->rgb2y[i] = cpu_to_le32(ltm->luma[i]);
+	s->lce_threshold = cpu_to_le32(ltm->contrast_threshold);
+	s->y_ratio_max = cpu_to_le32(ltm->max_ratio);
+	for (i = 0; i < IPE170_LTM_MASK_COEFFS; i++)
+		s->mask_coeff[i] = cpu_to_le32(ltm->mask[i]);
+	s->mask_shift = cpu_to_le32(shift);
+	s->mask_scale = cpu_to_le32(BIT(shift) / sum);
+	s->collect = cpu_to_le32(1);
+	s->apply = cpu_to_le32(1);
+}
+
+/* -----------------------------------------------------------------------------
+ * Sharpening
+ */
+
+/* The registers have got gaps. The indices below count without them. */
+static const struct {
+	u16 offset;
+	u16 count;
+} sharp_ranges[] = {
+	{ 0x6a68, 27 }, { 0x6ad8, 4 }, { 0x6aec, 24 }, { 0x6b50, 10 },
+};
+
+#define SHARP_NUM_REGS		65
+
+#define SHARP(member, ...) ARRAY(ipe170_params_sharpening, member, __VA_ARGS__)
+#define SHARP1(member, ...) FIELD(ipe170_params_sharpening, member, __VA_ARGS__)
+
+#define SHARP_FILTER10(filter, reg)					\
+	SHARP(filter[0], 8, reg, 0, 10, 2, 16),				\
+	SHARP1(filter[8], reg + 4, 0, 11),				\
+	SHARP1(filter[9], reg + 4, 16, 12)
+#define SHARP_FILTER6(filter, reg)					\
+	SHARP(filter[0], 4, reg, 0, 8, 2, 16),				\
+	SHARP1(filter[4], reg + 2, 0, 9),				\
+	SHARP1(filter[5], reg + 2, 16, 10)
+#define SHARP_RADIAL(radial, reg)					\
+	SHARP(radial.base[0], 3, reg, 0, 11, 1, 0),			\
+	SHARP(radial.slope[0], 3, reg + 3, 0, 12, 1, 0),		\
+	SHARP(radial.shift[0], 3, reg + 6, 0, 5, 1, 0)
+
+static const struct field sharp_fields[] = {
+	SHARP1(layer[0].clamp_max, 0, 12, 9),
+	SHARP1(layer[0].clamp_min, 0, 0, 9),
+	SHARP1(layer[0].clamp_scale, 0, 23, 8),
+	SHARP1(layer[1].clamp_max, 1, 12, 9),
+	SHARP1(layer[1].clamp_min, 1, 0, 9),
+	SHARP1(layer[1].clamp_scale, 1, 23, 8),
+	SHARP1(layer[0].median, 2, 0, 1),
+	SHARP1(layer[0].clamp_shift, 2, 2, 8),
+	SHARP1(layer[1].median, 2, 16, 1),
+	SHARP1(layer[1].clamp_shift, 2, 18, 8),
+	SHARP1(total_max, 3, 0, 8),
+	SHARP1(total_scale, 3, 10, 8),
+	SHARP1(median_blend[1], 3, 20, 4),
+	SHARP1(median_blend[0], 3, 26, 4),
+	SHARP_FILTER10(high_pass1, 5),
+	SHARP_FILTER10(low_pass1, 10),
+	SHARP_FILTER6(activity1, 15),
+	SHARP_FILTER6(high_pass2, 18),
+	SHARP_FILTER6(low_pass2, 21),
+	SHARP_FILTER6(activity2, 24),
+	SHARP(radius[0], 3, 27, 0, 12, 1, 0),
+	SHARP1(radius_shift, 30, 0, 5),
+	SHARP1(radius_weight, 30, 8, 7),
+	SHARP_RADIAL(radial_activity, 31),
+	SHARP_RADIAL(radial_gain, 40),
+	SHARP1(smooth_threshold, 49, 0, 13),
+	SHARP1(smooth_shift, 49, 16, 8),
+	SHARP1(corner_threshold, 50, 0, 16),
+	SHARP1(smooth_strength, 50, 18, 10),
+	SHARP1(skin.hue_max, 51, 0, 8),
+	SHARP1(skin.hue_min, 51, 9, 10),
+	SHARP1(skin.luma_min, 51, 20, 8),
+	SHARP1(skin.luma_max, 52, 0, 8),
+	SHARP1(skin.transition, 52, 9, 8),
+	SHARP1(skin.transition_neutral, 52, 18, 8),
+	SHARP1(skin.boundary, 52, 27, 4),
+	SHARP1(skin.saturation_max_slope, 53, 0, 8),
+	SHARP1(skin.saturation_min_slope, 53, 8, 8),
+	SHARP1(skin.saturation_max, 53, 16, 8),
+	SHARP1(skin.saturation_min, 53, 24, 8),
+};
+
+#define SHARP_ALL_FLAGS		GENMASK(6, 0)
+
+static int check_sharpening(const void *block)
+{
+	const struct ipe170_params_sharpening *sharp = block;
+
+	if (sharp->flags & ~SHARP_ALL_FLAGS || sharp->smooth_shift > 8 ||
+	    sharp->normalization > 16)
+		return -EINVAL;
+	return check_fields(sharp_fields, ARRAY_SIZE(sharp_fields), sharp);
+}
+
+static void put_sharp_registers(struct writer *w,
+				const struct ipe170_params_sharpening *sharp)
+{
+	u32 regs[SHARP_NUM_REGS] = {};
+	unsigned int index = 0, i;
+
+	/* Same weight for all directions */
+	regs[4] = 0x5555;
+	set_fields(sharp_fields, ARRAY_SIZE(sharp_fields), sharp, regs);
+	for (i = 0; i < ARRAY_SIZE(sharp_ranges); i++) {
+		put_registers(w, sharp_ranges[i].offset, &regs[index],
+			      sharp_ranges[i].count);
+		index += sharp_ranges[i].count;
+	}
+}
+
+static void put_sharp_table(struct writer *w, unsigned int select,
+			    const u8 *b0, const u8 *b1, const u8 *b2,
+			    const u8 *b3, unsigned int count)
+{
+	__le32 *table = put_table(w, 0x6a08, select, count);
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		table[i] = cpu_to_le32(b0[i] | (b1 ? b1[i] << 8 : 0) |
+				       (b2 ? b2[i] << 16 : 0) |
+				       (b3 ? (u32)b3[i] << 24 : 0));
+}
+
+static void apply_sharpening(struct writer *w,
+			     const struct ipe170_params_sharpening *sharp)
+{
+	struct ipe_fw_asf *s = &w->p->settings.asf;
+	unsigned int start = w->commands;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		const struct ipe170_sharp_layer *l = &sharp->layer[i];
+
+		put_sharp_table(w, 3 * i + 1, l->threshold, l->gain_negative,
+				l->gain_positive, l->activity, IPE170_SHARP_LUT);
+		put_sharp_table(w, 3 * i + 2, l->gain_weight, NULL, NULL, NULL,
+				IPE170_SHARP_LUT);
+		put_sharp_table(w, 3 * i + 3, l->weight, NULL, NULL, NULL,
+				IPE170_SHARP_LUT);
+	}
+	put_sharp_table(w, 7, sharp->chroma_negative, sharp->chroma_positive,
+			NULL, NULL, IPE170_SHARP_LUT);
+	put_sharp_table(w, 8, sharp->contrast_negative, sharp->contrast_positive,
+			NULL, NULL, IPE170_SHARP_LUT);
+	put_sharp_table(w, 9, sharp->skin_gain, sharp->skin_activity, NULL, NULL,
+			IPE170_SHARP_SKIN);
+	end_program(w, &w->p->lists.post_ltm, IPE_PROG_ASF, start);
+
+	s->enable = cpu_to_le32(1);
+	s->layer1 = cpu_to_le32(!!(sharp->flags & IPE170_SHARP_LAYER1));
+	s->layer2 = cpu_to_le32(!!(sharp->flags & IPE170_SHARP_LAYER2));
+	s->contrast = cpu_to_le32(!!(sharp->flags & IPE170_SHARP_CONTRAST));
+	s->chroma_gradient = cpu_to_le32(!!(sharp->flags & IPE170_SHARP_CHROMA));
+	s->edge_align = cpu_to_le32(!!(sharp->flags & IPE170_SHARP_ALIGN));
+	s->skin = cpu_to_le32(!!(sharp->flags & IPE170_SHARP_SKIN_TONES));
+	s->radial = cpu_to_le32(!!(sharp->flags & IPE170_SHARP_RADIAL));
+	s->sp = cpu_to_le32(sharp->normalization);
+}
+
+/* -----------------------------------------------------------------------------
+ * All blocks
+ */
+
+#define BLOCK(_type, _member, _check)					\
+	[IPE170_PARAMS_##_type] = {					\
+		.offset = offsetof(struct ipe_params, _member),		\
+		.size = sizeof(((struct ipe_params *)NULL)->_member),	\
+		.check = check_##_check,				\
+	}
+
+static const struct {
+	size_t offset;
+	size_t size;
+	int (*check)(const void *block);
+} blocks[IPE_NUM_BLOCKS] = {
+	BLOCK(NOISE_REDUCTION, noise_reduction[0], noise_reduction),
+	BLOCK(NOISE_REDUCTION_DS4, noise_reduction[1], noise_reduction),
+	BLOCK(NOISE_REDUCTION_DS16, noise_reduction[2], noise_reduction),
+	BLOCK(CHROMATIC_ABERRATION, chromatic_aberration, chromatic_aberration),
+	BLOCK(YUV_TO_RGB, yuv_to_rgb, yuv_to_rgb),
+	BLOCK(LOCAL_TONE_MAPPING, local_tone_mapping, local_tone_mapping),
+	BLOCK(COLOR_CORRECTION, color_correction, color_correction),
+	BLOCK(GAMMA, gamma, gamma),
+	BLOCK(COLOR_TABLE, color_table, color_table),
+	BLOCK(RGB_TO_YUV, rgb_to_yuv, rgb_to_yuv),
+	BLOCK(SHARPENING, sharpening, sharpening),
+};
+
+size_t ipe_params_block_size(unsigned int type)
+{
+	return blocks[type].size;
+}
+
+/* Returns an error if a value does not fit into its register */
+int ipe_params_check(unsigned int type, const void *block)
+{
+	return blocks[type].check(block);
+}
+
+/* Use a block from now on, NULL switches it off */
+void ipe_params_store(struct ipe_params *params, unsigned int type,
+		      const void *block)
+{
+	__assign_bit(type, &params->enabled, block);
+	if (block)
+		memcpy((void *)params + blocks[type].offset, block,
+		       blocks[type].size);
+}
+
+/**
+ * ipe_params_apply() - Add the programs and settings of all blocks to a packet
+ * @params: Parameters
+ * @p: Packet that has been initialized
+ * @packet: Address of the packet for the hardware
+ * @io: Images of the frame
+ * @request: Number of the frame
+ *
+ * Blocks that need another one or an image that is missing are left out.
+ */
+void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
+		      u32 packet, const struct ipe_fw_config_io *io, u32 request)
+{
+	struct writer w = { .p = p, .packet = packet };
+	unsigned long enabled = params->enabled;
+	unsigned int start;
+	int i, stages = 0;
+
+	/* A stage needs the ones above it */
+	while (stages < IPE_NUM_NR_STAGES &&
+	       test_bit(IPE170_PARAMS_NOISE_REDUCTION + stages, &enabled) &&
+	       io->images[IPE_IN_FULL + stages].format)
+		stages++;
+	for (i = 0; i < stages; i++)
+		apply_noise_reduction(&w, &params->noise_reduction[i], i,
+				      i == stages - 1, request);
+
+	if (!test_bit(IPE170_PARAMS_YUV_TO_RGB, &enabled) ||
+	    !test_bit(IPE170_PARAMS_RGB_TO_YUV, &enabled))
+		enabled &= ~(BIT(IPE170_PARAMS_YUV_TO_RGB) |
+			     BIT(IPE170_PARAMS_LOCAL_TONE_MAPPING) |
+			     BIT(IPE170_PARAMS_COLOR_CORRECTION) |
+			     BIT(IPE170_PARAMS_GAMMA) |
+			     BIT(IPE170_PARAMS_COLOR_TABLE) |
+			     BIT(IPE170_PARAMS_RGB_TO_YUV));
+	if (stages < 2)
+		__clear_bit(IPE170_PARAMS_LOCAL_TONE_MAPPING, &enabled);
+
+	/* The registers of each list come first */
+	start = w.commands;
+	if (test_bit(IPE170_PARAMS_CHROMATIC_ABERRATION, &enabled))
+		apply_chromatic_aberration(&w, &params->chromatic_aberration);
+	if (test_bit(IPE170_PARAMS_YUV_TO_RGB, &enabled))
+		apply_yuv_to_rgb(&w, &params->yuv_to_rgb);
+	end_program(&w, &p->lists.pre_ltm, IPE_PROG_REGISTERS, start);
+	if (test_bit(IPE170_PARAMS_LOCAL_TONE_MAPPING, &enabled))
+		apply_local_tone_mapping(&w, &params->local_tone_mapping);
+
+	start = w.commands;
+	if (test_bit(IPE170_PARAMS_COLOR_CORRECTION, &enabled))
+		apply_color_correction(&w, &params->color_correction);
+	if (test_bit(IPE170_PARAMS_COLOR_TABLE, &enabled))
+		put_color_table_registers(&w, &params->color_table);
+	if (test_bit(IPE170_PARAMS_RGB_TO_YUV, &enabled))
+		apply_rgb_to_yuv(&w, &params->rgb_to_yuv);
+	if (test_bit(IPE170_PARAMS_SHARPENING, &enabled))
+		put_sharp_registers(&w, &params->sharpening);
+	end_program(&w, &p->lists.post_ltm, IPE_PROG_REGISTERS, start);
+	if (test_bit(IPE170_PARAMS_GAMMA, &enabled))
+		apply_gamma(&w, &params->gamma);
+	if (test_bit(IPE170_PARAMS_COLOR_TABLE, &enabled))
+		apply_color_table(&w, &params->color_table);
+	if (test_bit(IPE170_PARAMS_SHARPENING, &enabled))
+		apply_sharpening(&w, &params->sharpening);
+}

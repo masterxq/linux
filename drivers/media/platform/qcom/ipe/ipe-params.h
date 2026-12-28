@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Qualcomm Titan 170 IPE - register programs of the image processing blocks */
+
+#ifndef __QCOM_IPE_PARAMS_H__
+#define __QCOM_IPE_PARAMS_H__
+
+#include <linux/bits.h>
+#include <linux/media/qcom/ipe170-config.h>
+
+struct ipe_packet;
+
+#define IPE_NUM_BLOCKS		(IPE170_PARAMS_SHARPENING + 1)
+#define IPE_NUM_NR_STAGES	3
+
+/* Last parameters of all blocks */
+struct ipe_params {
+	/* Blocks that are switched on, one bit for each type */
+	unsigned long enabled;
+	struct ipe170_params_noise_reduction noise_reduction[IPE_NUM_NR_STAGES];
+	struct ipe170_params_chromatic_aberration chromatic_aberration;
+	struct ipe170_params_yuv_to_rgb yuv_to_rgb;
+	struct ipe170_params_local_tone_mapping local_tone_mapping;
+	struct ipe170_params_color_correction color_correction;
+	struct ipe170_params_gamma gamma;
+	struct ipe170_params_color_table color_table;
+	struct ipe170_params_rgb_to_yuv rgb_to_yuv;
+	struct ipe170_params_sharpening sharpening;
+};
+
+size_t ipe_params_block_size(unsigned int type);
+int ipe_params_check(unsigned int type, const void *block);
+void ipe_params_store(struct ipe_params *params, unsigned int type,
+		      const void *block);
+void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
+		      u32 packet, const struct ipe_fw_config_io *io, u32 request);
+
+#endif
