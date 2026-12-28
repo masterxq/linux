@@ -178,7 +178,7 @@ struct vfe_device {
 	int power_count;
 	struct mutex stream_lock;
 	int stream_count;
-	bool failed; /* reset with active streams, protected by both locks */
+	bool failed; /* no start before a reset without active streams */
 	spinlock_t output_lock;
 	enum vfe_line_id wm_output_map[MSM_VFE_IMAGE_MASTERS_NUM];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
@@ -257,8 +257,10 @@ unsigned int vfe_drain_timeout(struct vfe_line *line);
  * vfe_abort - Reset a VFE that does not give its buffers back
  * @vfe: VFE device
  *
- * No memory is written afterwards. All streams of the VFE end with an error and
- * have to be stopped before the next start.
+ * After the reset no memory is written any more. All streams of the VFE end with
+ * an error and have to be stopped before the next start. A VFE that does not
+ * answer the reset has to be powered down as well, until then only the IOMMU
+ * keeps it from writing to freed buffers.
  */
 void vfe_abort(struct vfe_device *vfe);
 

@@ -1057,7 +1057,7 @@ int vfe_disable(struct vfe_line *line)
 
 	if (--vfe->stream_count == 0) {
 		ret = vfe_reset(vfe);
-		vfe->failed = false;
+		vfe->failed = ret < 0;
 	}
 
 	mutex_unlock(&vfe->stream_lock);
@@ -1346,6 +1346,8 @@ int vfe_get(struct vfe_device *vfe)
 		ret = vfe_reset(vfe);
 		if (ret < 0)
 			goto error_reset;
+
+		vfe->failed = false;
 
 		vfe_reset_output_maps(vfe);
 
