@@ -110,12 +110,23 @@ struct ipe {
 	size_t packet_size;
 	struct ipe_stripe_work *stripe_work;
 	struct ipe_params params;
+
+	/*
+	 * Results for the temporal filter of the next frame. The last frame has
+	 * written, or still writes, the one at last_reference.
+	 */
+	void *references[2];
+	dma_addr_t references_dma[2];
+	size_t reference_size;
+	unsigned int last_reference;
+	bool reference_valid;
 };
 
 int ipe_video_init(struct ipe *ipe);
 void ipe_video_cleanup(struct ipe *ipe);
 void ipe_video_frame_done(struct ipe *ipe, u32 cookie, int error);
 void ipe_video_failed(struct ipe *ipe);
+void ipe_video_powered_off(struct ipe *ipe);
 void ipe_video_suspend(struct ipe *ipe);
 void ipe_video_resume(struct ipe *ipe);
 

@@ -39,12 +39,22 @@
 /* Limit for the search, more never fit into the buffers */
 #define MAX_PER_PASS	128
 
+/* Blocks for the refinement of the motion */
+#define MAX_BLOCKS	4	/* in a stripe */
+#define BLOCK_MIN_W	59
+#define BLOCK_MAX_W	304
+/* Larger ones don't fit to the stripes of all sizes */
+#define BLOCK_MAX_W_DS4	256
+#define BLOCK_MIN_H	32
+#define BLOCK_MAX_H	510
+
 /* Length of the filters. Half of it is lost at each inner edge. */
 #define TAPS_ANR	5
 #define TAPS_ANR_CYLPF	13
 #define TAPS_ANR_F2	9
 #define TAPS_TF		13
 #define TAPS_MORPH	5
+#define TAPS_REFINE	9
 #define TAPS_DS4	5
 #define TAPS_CAC	13
 #define TAPS_LTM_MASK	5
@@ -117,6 +127,10 @@ struct axis {
 	int k_cup;
 	int k_mask;
 	int k_asf;
+	/* Blocks for the refinement of the motion, relative to the used part */
+	int block_off;
+	int num_blocks;
+	int block_size;
 	/* Outputs */
 	int fmt[NUM_OUT];
 	int out_size[NUM_OUT];
@@ -169,6 +183,8 @@ struct cursor {
 	int left[NUM_OUT];
 	int right[NUM_OUT];
 	int rounded[NUM_OUT];
+	/* Next open block, -1 if there is none left */
+	int block;
 };
 
 struct stripe {
@@ -195,6 +211,9 @@ struct stripe {
 	struct range d4_out;
 	struct range out_l[2];
 	struct range out_c[2];
+	/* Blocks for the refinement that lie in this stripe */
+	int first_block;
+	int num_blocks;
 };
 
 struct ipe_stripe_work {
@@ -737,6 +756,59 @@ static int fetch_left(const struct axis *d, const struct scale *s,
 	return min3(first, ltm, scaled);
 }
 
+/* A stripe with a block for the refinement must contain it with a margin */
+static int blocks_right(const struct axis *d, const struct cursor *c, int e)
+{
+	int margin = half(TAPS_REFINE) + edge_front(d);
+
+	if (c->block < 0)
+		return e;
+	return max(e, d->zoom_l + d->block_off +
+		      (c->block + 1) * d->block_size - 1 + margin);
+}
+
+/* Fetch as many of the open blocks as fit */
+static int blocks_left(const struct axis *d, const struct cursor *c, int a,
+		       int e)
+{
+	int margin = half(TAPS_REFINE) + edge_front(d);
+	int off = d->zoom_l + d->block_off;
+	int left;
+
+	if (c->block < 0)
+		return a;
+	if (off <= a) {
+		int n = ((c->block + 1) * d->block_size + off - a - 1 - margin +
+			 d->block_size) / d->block_size;
+
+		n = min(n, MAX_BLOCKS);
+		off += (n >= 1 ? c->block + 1 - n : c->block) * d->block_size;
+	}
+	left = min(max(off - margin, 0), a);
+	return e - left >= d->max_fetch ? a : left;
+}
+
+static void find_blocks(const struct axis *d, const struct cursor *c,
+			struct stripe *r)
+{
+	int size = d->block_size, start = d->zoom_l + d->block_off;
+	int a = r->ref.a, e = r->ref.e, first, last;
+
+	if (c->block < 0)
+		return;
+	/* The filter needs pixels around a block, except for the edges */
+	if (e < d->zoom_l + d->zoom_b - 1)
+		e -= TAPS_REFINE / 2;
+	if (a > d->zoom_l)
+		a += TAPS_REFINE / 2;
+	last = min((e + 1 - start) / size - 1, c->block);
+	first = max3((a - 1 + size - start) / size, last - (MAX_BLOCKS - 1), 0);
+	if (first > last)
+		return;
+	r->first_block = first;
+	r->num_blocks = last - first + 1;
+}
+
 static void fetch_range(const struct axis *d, const struct scale *s, int i,
 			struct cursor *c, struct stripe *r)
 {
@@ -752,6 +824,8 @@ static void fetch_range(const struct axis *d, const struct scale *s, int i,
 	wanted_right(d, s, c);
 	e = fetch_right(d, s, c);
 	a = fetch_left(d, s, c);
+	e = blocks_right(d, c, e);
+	a = blocks_left(d, c, a, e);
 
 	a = down(a, al);
 	e = down(e + al, al) - 1;
@@ -767,7 +841,7 @@ static void fetch_range(const struct axis *d, const struct scale *s, int i,
 	}
 	if (e >= last) {
 		r->right_edge = true;
-		a = fetch_left(d, s, c);
+		a = blocks_left(d, c, fetch_left(d, s, c), last);
 		a = down(max(min(a, last + 1 - MIN_FETCH), first), al);
 		if (last - a >= max_fetch)
 			a = down(last - max_fetch + al, al);
@@ -775,7 +849,8 @@ static void fetch_range(const struct axis *d, const struct scale *s, int i,
 	}
 	if (a <= first) {
 		r->left_edge = true;
-		e = max(first + MIN_FETCH - 1, fetch_right(d, s, c));
+		e = max(first + MIN_FETCH - 1,
+			blocks_right(d, c, fetch_right(d, s, c)));
 		e = min(down(e + al, al) - 1, last);
 		if (e - first >= max_fetch)
 			e = min(down(first + max_fetch - al, al) - 1, last);
@@ -1077,6 +1152,11 @@ static void one_stripe(const struct axis *d, const struct scale *s, int i,
 		r->fetch.e = d->off + d->size - 1;
 	}
 	forward(d, s, c, r);
+	if (s->split && d->num_blocks) {
+		find_blocks(d, c, r);
+		if (r->num_blocks)
+			c->block = r->first_block - 1;
+	}
 
 	if (d->stage == IPE_STAGE_FULL) {
 		for (o = 0; o < 2; o++) {
@@ -1125,6 +1205,7 @@ static void cursor_init(const struct axis *d, struct cursor *c)
 		c->open[o] = d->out_size[o] - 1;
 	if (d->zoom)
 		c->open[OUT_TFI] = d->zoom_b - 1;
+	c->block = d->num_blocks - 1;
 }
 
 /* Returns the number of stripes */
@@ -1606,9 +1687,17 @@ static u32 put_stripe(struct ipe_fw_stripe *f, const struct axis *x,
 
 	f->tfi_fetch = cpu_to_le32(!!x->tfi_in);
 	f->use_indications = cpu_to_le32(x->tfi_in && r->in_zoom);
+	f->tr_enable = cpu_to_le16(!!r->num_blocks);
 	f->tr_first = cpu_to_le16(1);
 	f->tr_num = cpu_to_le16(1);
 	f->tr_block = cpu_to_le16(-1);
+	if (r->num_blocks) {
+		f->tr_first = cpu_to_le16(x->zoom_l + x->block_off +
+					   r->first_block * x->block_size -
+					   r->ref.a);
+		f->tr_num = cpu_to_le16(r->num_blocks);
+		f->tr_block = cpu_to_le16(r->first_block);
+	}
 	f->tf_seed = cpu_to_le32(info->tf_dither ?
 				 noise_seed(info->tf_seed, r->tf.a, y->off) : 1);
 	f->tf_lnr_h = cpu_to_le32(h.tf_lnr);
@@ -1823,6 +1912,47 @@ static int unpacked(const struct frame *f, int fmt)
 	return IPE_FMT_INTERNAL;
 }
 
+/*
+ * Divide a stage into blocks whose motion is checked. The settings give the
+ * numbers of blocks, the sizes follow from them.
+ */
+static void divide(int width, int height, int num_x, int num_y,
+		   struct ipe_blocks *b)
+{
+	int w = width - 2, h = height - 4;
+
+	memset(b, 0, sizeof(*b));
+	if (w < BLOCK_MIN_W || h < BLOCK_MIN_H)
+		return;
+
+	b->num_x = max(min(num_x, w / BLOCK_MIN_W), w / BLOCK_MAX_W);
+	b->num_y = max(min(num_y, h / BLOCK_MIN_H), h / BLOCK_MAX_H);
+	if (b->num_x == 2)
+		b->num_y = min(b->num_y, 4);
+	b->width = min(w / b->num_x, BLOCK_MAX_W);
+	b->height = min(h / b->num_y & ~1, BLOCK_MAX_H);
+	b->x = (width - b->num_x * b->width) >> 1;
+	b->y = ((height - b->num_y * b->height) >> 1) & ~1;
+}
+
+static void setup_blocks(const struct frame *f, struct axis *d, int i, int dir)
+{
+	const struct ipe_fw_refinement *tr = &f->iq->refinement[i - 1];
+	bool zoomed = f->zoomed && i == IPE_STAGE_DS4;
+	int width = zoomed ? f->zoom[2] : f->size[0][0];
+	int height = zoomed ? f->zoom[3] : f->size[1][0];
+	int round = BIT(2 * i - 1);
+	struct ipe_blocks b;
+
+	if (!tr->enable)
+		return;
+	divide((width + round) >> 2 * i, (height + round) >> 2 * i,
+	       le32_to_cpu(tr->num_x), le32_to_cpu(tr->num_y), &b);
+	d->block_off = dir ? b.y : b.x;
+	d->num_blocks = dir ? b.num_y : b.num_x;
+	d->block_size = dir ? b.height : b.width;
+}
+
 static void setup_axis(const struct frame *f, struct axis *d, int i, int dir)
 {
 	const struct ipe_fw_settings *iq = f->iq;
@@ -1883,6 +2013,8 @@ static void setup_axis(const struct frame *f, struct axis *d, int i, int dir)
 		d->k_tf = TAPS_TF;
 		d->k_erode = tf->dilate ? TAPS_MORPH : 0;
 		d->k_dilate = tf->erode ? TAPS_MORPH : 0;
+		if (i)
+			setup_blocks(f, d, i, dir);
 	}
 	if (anr->enable) {
 		if (!anr->bypass_luma || !anr->bypass_chroma)
@@ -1950,18 +2082,15 @@ static void setup_axis(const struct frame *f, struct axis *d, int i, int dir)
 	d->out_size[OUT_TFI] = d->size;
 }
 
-static int setup_frame(struct frame *f, const struct ipe_fw_config_io *io,
-		       const struct ipe_fw_settings *iq)
+/* Sizes of the stages and of the part of the input that is used */
+static int setup_size(struct frame *f, const struct ipe_fw_config_io *io)
 {
 	int w = le32_to_cpu(io->images[IPE_IN_FULL].width);
 	int h = le32_to_cpu(io->images[IPE_IN_FULL].height);
-	bool collect = iq->ltm.enable && iq->ltm.collect;
-	bool used[IPE_NUM_STAGES];
 	int i, ret;
 
 	memset(f, 0, sizeof(*f));
 	f->io = io;
-	f->iq = iq;
 	f->large = w >= LTM_DS16_W && h >= LTM_DS16_H;
 	w -= le32_to_cpu(io->margin_width);
 	h -= le32_to_cpu(io->margin_height);
@@ -1985,6 +2114,27 @@ static int setup_frame(struct frame *f, const struct ipe_fw_config_io *io,
 		return ret;
 	f->zoomed = ret;
 
+	for (i = 0; i < IPE_NUM_STAGES; i++) {
+		f->size[0][i] = w;
+		f->size[1][i] = h;
+		w = next_stage(w);
+		h = next_stage(h);
+	}
+	return 0;
+}
+
+static int setup_frame(struct frame *f, const struct ipe_fw_config_io *io,
+		       const struct ipe_fw_settings *iq)
+{
+	bool collect = iq->ltm.enable && iq->ltm.collect;
+	bool used[IPE_NUM_STAGES];
+	int i, ret;
+
+	ret = setup_size(f, io);
+	if (ret)
+		return ret;
+	f->iq = iq;
+
 	for (i = 0; i < IPE_NUM_STAGES; i++)
 		used[i] = iq->anr[i].enable || iq->tf[i].enable;
 	used[IPE_STAGE_FULL] |= f->out_size[0][0] || f->out_size[1][0] ||
@@ -1996,13 +2146,10 @@ static int setup_frame(struct frame *f, const struct ipe_fw_config_io *io,
 		image_format(io, IPE_OUT_REF_DS64);
 
 	for (i = 0; i < IPE_NUM_STAGES; i++) {
-		f->size[0][i] = w;
-		f->size[1][i] = h;
 		f->fetch_fmt[i] = used[i] ? image_format(io, IPE_IN_FULL + i) : 0;
 		f->active[i] = f->fetch_fmt[i] &&
-			(!i || (w >= MIN_STAGE_W && h >= MIN_STAGE_H));
-		w = next_stage(w);
-		h = next_stage(h);
+			(!i || (f->size[0][i] >= MIN_STAGE_W &&
+				f->size[1][i] >= MIN_STAGE_H));
 	}
 	return f->active[IPE_STAGE_FULL] ? 0 : -EINVAL;
 }
@@ -2010,6 +2157,38 @@ static int setup_frame(struct frame *f, const struct ipe_fw_config_io *io,
 /* -----------------------------------------------------------------------------
  * Interface
  */
+
+/**
+ * ipe_stripe_blocks() - Divide a stage into blocks whose motion is checked
+ * @io: Images
+ * @stage: Stage, not the full size
+ * @num_x: Number of blocks in a line
+ * @num_y: Number of blocks in a column
+ * @b: Blocks that the hardware can process
+ *
+ * Return: False if the stage is too small
+ */
+bool ipe_stripe_blocks(const struct ipe_fw_config_io *io, enum ipe_stage stage,
+		       int num_x, int num_y,
+		       struct ipe_blocks *b)
+{
+	int width, height;
+	struct frame f;
+
+	if (setup_size(&f, io))
+		return false;
+	width = f.size[0][stage];
+	height = f.size[1][stage];
+	if (stage == IPE_STAGE_DS4) {
+		if (f.zoomed) {
+			width = next_stage(f.zoom[2]);
+			height = next_stage(f.zoom[3]);
+		}
+		num_x = max(num_x, DIV_ROUND_UP(width, BLOCK_MAX_W_DS4));
+	}
+	divide(width, height, num_x, num_y, b);
+	return b->num_x;
+}
 
 /* Number of stripes that the buffers must have room for */
 unsigned int ipe_stripe_max(const struct ipe_fw_config_io *io)

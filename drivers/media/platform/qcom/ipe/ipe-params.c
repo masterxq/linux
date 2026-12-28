@@ -3,8 +3,8 @@
  * Qualcomm Titan 170 IPE - register programs of the image processing blocks
  *
  * The values of the parameters go into bit fields of registers and into tables.
- * The command DMA of the IPE loads them from the packet. This file uses no other
- * part of the driver, so that it can be tested on its own.
+ * The command DMA of the IPE loads them from the packet. This file only uses the
+ * calculation of the stripes, so that it can be tested on its own.
  */
 
 #include <linux/array_size.h>
@@ -18,6 +18,7 @@
 
 #include "ipe-packet.h"
 #include "ipe-params.h"
+#include "ipe-stripe.h"
 
 /* -----------------------------------------------------------------------------
  * Commands of the command DMA
@@ -138,7 +139,7 @@ static s64 field_value(const struct field *f, const void *block, unsigned int i)
 	case 2:
 		return f->is_signed ? *(const s16 *)value : *(const u16 *)value;
 	default:
-		return f->is_signed ? *(const s32 *)value : *(const u32 *)value;
+		return f->is_signed ? (s64)*(const s32 *)value : *(const u32 *)value;
 	}
 }
 
@@ -1012,6 +1013,392 @@ static void apply_sharpening(struct writer *w,
 }
 
 /* -----------------------------------------------------------------------------
+ * Temporal filter
+ */
+
+#define TF_REGISTERS		0x2e68
+#define TF_NUM_REGS		94
+
+/* First register */
+#define TF_NO_REFERENCE		BIT(0)
+#define TF_NO_INDICATIONS_OUT	BIT(1)
+#define TF_INDICATIONS_IN	BIT(2)
+#define TF_NO_GHOST_LUMA	BIT(3)
+#define TF_NO_GHOST_CHROMA	BIT(4)
+#define TF_SMEAR		BIT(5)
+#define TF_DECIDE_LUMA		BIT(6)
+#define TF_DECIDE_CHROMA	BIT(7)
+#define TF_RADIAL		BIT(8)
+#define TF_NOISE_BY_LUMA	BIT(9)
+#define TF_NOISE_BY_CHROMA	BIT(10)
+#define TF_REFLECT		BIT(11)
+#define TF_LUMA_COMPARE		GENMASK(13, 12)
+#define TF_COMPARE_CHROMA	BIT(14)
+#define TF_RADIAL_SHIFT_LUMA	BIT(15)
+#define TF_RADIAL_SHIFT_CHROMA	BIT(16)
+#define TF_EDGE			BIT(17)
+#define TF_INDICATIONS_FIRST	BIT(18)
+#define TF_RANK			BIT(19)
+#define TF_LOWPASS		BIT(20)
+/* Pixels outside of the reference take the confidence from the register */
+#define TF_FIXED_CONFIDENCE	BIT(21)
+#define TF_SAME_WEIGHTS		BIT(22)
+#define TF_SHIFT_LUMA		GENMASK(24, 23)
+#define TF_SHIFT_CHROMA		GENMASK(26, 25)
+#define TF_CONFIDENCE		GENMASK(30, 27)
+
+/* Second register */
+#define TF_CONFIDENCE_LOSS	GENMASK(6, 2)
+#define TF_KEEP_CONFIDENCE	16
+#define TF_INVERT		BIT(7)
+#define TF_BLEND_MODE		GENMASK(10, 8)
+#define TF_DITHER_LUMA		BIT(11)
+#define TF_DITHER_CB		BIT(12)
+#define TF_DITHER_CR		BIT(13)
+#define TF_GHOST_MODE		GENMASK(15, 14)
+#define TF_INPUT_REDUCED	BIT(16)
+#define TF_REFERENCE_IS_INPUT	BIT(17)
+
+/* Registers of the erosion and of the dilation */
+#define TF_MASK_ENABLE		BIT(0)
+#define TF_MASK_SIZE		GENMASK(2, 1)
+
+#define TF_SEED			GENMASK(29, 0)
+
+#define TF_BLOCKS_ENABLE	BIT(0)
+#define TF_BLOCKS_THRESHOLD	GENMASK(7, 2)
+#define TF_BLOCKS_DEAD_ZONE	GENMASK(12, 11)
+#define TF_BLOCKS_X		GENMASK(9, 0)
+/* The number of blocks in the stripe, set by the firmware */
+#define TF_BLOCKS_NUM_X		GENMASK(12, 10)
+#define TF_BLOCKS_WIDTH		GENMASK(22, 13)
+#define TF_BLOCKS_Y		GENMASK(13, 0)
+#define TF_BLOCKS_NUM_Y		GENMASK(18, 14)
+#define TF_BLOCKS_HEIGHT	GENMASK(27, 19)
+
+#define TF(member, ...)	ARRAY(ipe170_params_temporal_filter, member, __VA_ARGS__)
+#define TF1(member, ...) FIELD(ipe170_params_temporal_filter, member, __VA_ARGS__)
+
+#define TF_SIMILARITY(member, reg, outside)				\
+	TF(member.low_offset[0], 9, reg, 0, 5, 1, 0),			\
+	TF(member.low_scale[0], 9, reg, 5, 10, 1, 0),			\
+	TF(member.high_offset[0], 9, reg, 15, 6, 1, 0),			\
+	TF(member.high_scale[0], 9, reg, 21, 11, 1, 0),			\
+	TF1(member.low_offset[9], outside, 0, 5),			\
+	TF1(member.low_scale[9], outside, 5, 10),			\
+	TF1(member.high_offset[9], outside, 15, 6),			\
+	TF1(member.high_scale[9], outside, 21, 11)
+
+static const struct field tf_fields[] = {
+	TF(radial.x_step, 1, 16, 0, 16, 1, 0),
+	TF(radial.y_step, 1, 16, 16, 16, 1, 0),
+	TF(noise.value[0][0], 17, 19, 0, 12, 1, 0),
+	TF(noise.value[1][0], 17, 19, 12, 10, 1, 0),
+	TF(noise.value[2][0], 17, 19, 22, 10, 1, 0),
+	TF(noise.slope[0][0], 24, 36, 0, 11, 2, 11),
+	TF(noise.chroma[0], 3, 48, 0, 9, 3, 9),
+	TF1(noise.max[0], 49, 0, 12),
+	TF1(noise.max[1], 49, 12, 10),
+	TF1(noise.max[2], 49, 22, 10),
+	TF1(noise.min[0], 50, 0, 12),
+	TF1(noise.min[1], 50, 12, 10),
+	TF1(noise.min[2], 50, 22, 10),
+	TF(radial.luma[0], 16, 51, 0, 8, 4, 8),
+	TF(radial.chroma[0], 16, 55, 0, 8, 4, 8),
+	TF_SIMILARITY(luma, 59, 68),
+	TF_SIMILARITY(chroma, 69, 78),
+	TF(edge.low_scale[0], 2, 79, 0, 5, 2, 5),
+	TF(edge.high_scale[0], 2, 79, 10, 6, 2, 6),
+	TF(edge.low_offset[0], 2, 80, 0, 10, 2, 10),
+	TF(edge.high_offset[0], 2, 81, 0, 12, 2, 12),
+	TF1(luma_weights.reduced_slope, 83, 0, 8),
+	TF1(chroma_weights.reduced_slope, 83, 8, 8),
+	TF(luma_weights.similarity[0], 9, 84, 0, 8, 1, 0),
+	TF(chroma_weights.similarity[0], 9, 84, 8, 8, 1, 0),
+	TF(luma_weights.similarity2[0], 9, 84, 16, 8, 1, 0),
+	TF(chroma_weights.similarity2[0], 9, 84, 24, 8, 1, 0),
+	TF1(luma_weights.constant, 93, 0, 8),
+	TF1(chroma_weights.constant, 93, 8, 8),
+};
+
+/* Values that share a register with others */
+static const struct field tf_checks[] = {
+	TF1(radial.x_start, 0, 0, 21),
+	TF1(radial.y_start, 0, 0, 21),
+	TF1(radial.luma_shift, 0, 0, 1),
+	TF1(radial.chroma_shift, 0, 0, 1),
+	TF1(luma.shift, 0, 0, 2),
+	TF1(chroma.shift, 0, 0, 2),
+	TF1(blocks.threshold, 0, 0, 6),
+	TF1(blocks.dead_zone, 0, 0, 2),
+	TF1(blend_mode, 0, 0, 3),
+	TF1(luma_compare, 0, 0, 2),
+	TF1(confidence, 0, 0, 4),
+};
+
+#define TF_ALL_FLAGS		GENMASK(22, 0)
+
+/* Bits of the first and the second register */
+static const struct {
+	u32 flag;
+	u8 reg;
+	u32 on;
+	u32 off;
+} tf_switches[] = {
+	{ IPE170_TF_INDICATIONS, 0, TF_INDICATIONS_IN, 0 },
+	{ IPE170_TF_INDICATIONS_FIRST, 0, TF_INDICATIONS_FIRST, 0 },
+	{ IPE170_TF_GHOST_LUMA, 0, 0, TF_NO_GHOST_LUMA },
+	{ IPE170_TF_GHOST_CHROMA, 0, 0, TF_NO_GHOST_CHROMA },
+	{ IPE170_TF_SMEAR, 0, TF_SMEAR, 0 },
+	{ IPE170_TF_DECIDE_LUMA, 0, TF_DECIDE_LUMA, 0 },
+	{ IPE170_TF_DECIDE_CHROMA, 0, TF_DECIDE_CHROMA, 0 },
+	{ IPE170_TF_RADIAL, 0, TF_RADIAL, 0 },
+	{ IPE170_TF_NOISE_BY_LUMA, 0, TF_NOISE_BY_LUMA, 0 },
+	{ IPE170_TF_NOISE_BY_CHROMA, 0, TF_NOISE_BY_CHROMA, 0 },
+	{ IPE170_TF_REFLECT, 0, TF_REFLECT, 0 },
+	{ IPE170_TF_COMPARE_CHROMA, 0, TF_COMPARE_CHROMA, 0 },
+	{ IPE170_TF_RANK, 0, TF_RANK, 0 },
+	{ IPE170_TF_LOWPASS, 0, TF_LOWPASS, 0 },
+	{ IPE170_TF_EDGE, 0, TF_EDGE, 0 },
+	{ IPE170_TF_NO_REFERENCE, 0, TF_FIXED_CONFIDENCE, 0 },
+	{ IPE170_TF_SAME_WEIGHTS, 0, TF_SAME_WEIGHTS, 0 },
+	{ IPE170_TF_INVERT, 1, TF_INVERT, 0 },
+	{ IPE170_TF_DITHER_LUMA, 1, TF_DITHER_LUMA, 0 },
+	{ IPE170_TF_DITHER_CB, 1, TF_DITHER_CB, 0 },
+	{ IPE170_TF_DITHER_CR, 1, TF_DITHER_CR, 0 },
+	{ IPE170_TF_INPUT_REDUCED, 1, TF_INPUT_REDUCED, 0 },
+	{ IPE170_TF_NO_REFERENCE, 1, TF_REFERENCE_IS_INPUT, 0 },
+};
+
+static int check_temporal_filter(const void *block)
+{
+	const struct ipe170_params_temporal_filter *tf = block;
+
+	if (tf->flags & ~TF_ALL_FLAGS ||
+	    tf->confidence_loss > TF_KEEP_CONFIDENCE ||
+	    tf->erode > IPE170_TF_MASK_LARGE ||
+	    tf->dilate > IPE170_TF_MASK_LARGE || tf->start_weight > 100)
+		return -EINVAL;
+	if (tf->blocks.num_x && (tf->blocks.num_x > 10 ||
+				 !tf->blocks.num_y || tf->blocks.num_y > 8))
+		return -EINVAL;
+	return check_fields(tf_checks, ARRAY_SIZE(tf_checks), tf) ?:
+	       check_fields(tf_fields, ARRAY_SIZE(tf_fields), tf);
+}
+
+static u32 tf_mask(u8 size)
+{
+	return size == IPE170_TF_MASK_OFF ? 0 :
+		TF_MASK_ENABLE | FIELD_PREP(TF_MASK_SIZE, size);
+}
+
+/* The lowest and the highest weight of the image behind the noise reduction */
+static u32 tf_reduced(const struct ipe170_params_temporal_filter *tf,
+		     const struct ipe170_tf_weights *weights, bool reference)
+{
+	int min = weights->reduced_min, max = weights->reduced_max;
+
+	if (!reference)
+		min = max = min + (max - min) * tf->start_weight / 100;
+	return min | max << 8;
+}
+
+static void set_refinement(struct writer *w,
+			   const struct ipe170_params_temporal_filter *tf,
+			   const struct ipe_fw_config_io *io,
+			   enum ipe_stage stage, bool reference, u32 *regs)
+{
+	static const u8 max_blocks[IPE_NUM_NR_STAGES][2] = {
+		[IPE_STAGE_DS4] = { 10, 8 },
+		[IPE_STAGE_DS16] = { 4, 4 },
+	};
+	const struct ipe170_tf_blocks *blocks = &tf->blocks;
+	struct ipe_fw_refinement *s;
+	struct ipe_blocks b;
+
+	regs[10] = FIELD_PREP(TF_BLOCKS_THRESHOLD, blocks->threshold);
+	if (stage == IPE_STAGE_FULL || !reference || !blocks->num_x ||
+	    tf->flags & IPE170_TF_NO_REFERENCE ||
+	    !ipe_stripe_blocks(io, stage,
+			       min(blocks->num_x, max_blocks[stage][0]),
+			       min(blocks->num_y, max_blocks[stage][1]), &b))
+		return;
+
+	regs[10] |= TF_BLOCKS_ENABLE |
+		    FIELD_PREP(TF_BLOCKS_DEAD_ZONE, blocks->dead_zone);
+	regs[12] = FIELD_PREP(TF_BLOCKS_X, b.x) |
+		   (b.num_x << 10 & TF_BLOCKS_NUM_X) |
+		   FIELD_PREP(TF_BLOCKS_WIDTH, b.width);
+	regs[18] = FIELD_PREP(TF_BLOCKS_Y, b.y) |
+		   FIELD_PREP(TF_BLOCKS_NUM_Y, b.num_y) |
+		   FIELD_PREP(TF_BLOCKS_HEIGHT, b.height);
+
+	s = &w->p->settings.refinement[stage - 1];
+	s->enable = cpu_to_le32(1);
+	s->threshold = cpu_to_le32(blocks->threshold);
+	s->dead_zone = cpu_to_le32(blocks->dead_zone);
+	s->x = cpu_to_le32(b.x);
+	s->num_x = cpu_to_le32(b.num_x);
+	s->size_x = cpu_to_le32(b.width);
+	s->y = cpu_to_le32(b.y);
+	s->num_y = cpu_to_le32(b.num_y);
+	s->size_y = cpu_to_le32(b.height);
+}
+
+/* The firmware wants to know most of the registers, too */
+static void set_tf_settings(struct ipe_fw_tf *s, const u32 *regs,
+			    const struct ipe170_params_temporal_filter *tf)
+{
+	const struct ipe170_tf_weights *luma = &tf->luma_weights;
+	const struct ipe170_tf_weights *chroma = &tf->chroma_weights;
+	unsigned int i;
+
+#define BITS(member, reg, mask) \
+	s->member = cpu_to_le32(FIELD_GET(mask, regs[reg]))
+	BITS(invalid_ref, 0, TF_NO_REFERENCE);
+	BITS(disable_ind_out, 0, TF_NO_INDICATIONS_OUT);
+	s->disable_ind_use = cpu_to_le32(!(regs[0] & TF_INDICATIONS_IN));
+	BITS(disable_luma_ghost, 0, TF_NO_GHOST_LUMA);
+	BITS(disable_chroma_ghost, 0, TF_NO_GHOST_CHROMA);
+	BITS(smear, 0, TF_SMEAR);
+	BITS(anr_decision_y, 0, TF_DECIDE_LUMA);
+	BITS(anr_decision_c, 0, TF_DECIDE_CHROMA);
+	BITS(lnr_enable, 0, TF_RADIAL);
+	BITS(noise_by_luma, 0, TF_NOISE_BY_LUMA);
+	BITS(noise_by_chroma, 0, TF_NOISE_BY_CHROMA);
+	BITS(pad_reflect, 0, TF_REFLECT);
+	BITS(sad_y_mode, 0, TF_LUMA_COMPARE);
+	BITS(sad_c_5x3, 0, TF_COMPARE_CHROMA);
+	BITS(lnr_shift_y, 0, TF_RADIAL_SHIFT_LUMA);
+	BITS(lnr_shift_c, 0, TF_RADIAL_SHIFT_CHROMA);
+	BITS(is_dci, 0, TF_EDGE);
+	BITS(ind_dominate, 0, TF_INDICATIONS_FIRST);
+	BITS(fs_rank_filter, 0, TF_RANK);
+	BITS(fs_lpf, 0, TF_LOWPASS);
+	BITS(oof_ind_from, 0, TF_FIXED_CONFIDENCE);
+	BITS(same_blend, 0, TF_SAME_WEIGHTS);
+	BITS(fs_free_shift_y, 0, TF_SHIFT_LUMA);
+	BITS(fs_free_shift_c, 0, TF_SHIFT_CHROMA);
+	BITS(oof_confidence, 0, TF_CONFIDENCE);
+	BITS(blend_mode, 1, TF_BLEND_MODE);
+	BITS(ind_decrease, 1, TF_CONFIDENCE_LOSS);
+	s->ind_decrease_enable =
+		cpu_to_le32(tf->confidence_loss != TF_KEEP_CONFIDENCE);
+	BITS(invert_weights, 1, TF_INVERT);
+	BITS(dither_y, 1, TF_DITHER_LUMA);
+	BITS(dither_cb, 1, TF_DITHER_CB);
+	BITS(dither_cr, 1, TF_DITHER_CR);
+	BITS(anr_as_input, 1, TF_INPUT_REDUCED);
+	BITS(input_as_ref, 1, TF_REFERENCE_IS_INPUT);
+	BITS(erode, 2, TF_MASK_SIZE);
+	BITS(dilate, 3, TF_MASK_SIZE);
+	BITS(a2_min_y, 82, GENMASK(7, 0));
+	BITS(a2_max_y, 82, GENMASK(15, 8));
+	BITS(a2_min_c, 82, GENMASK(23, 16));
+	BITS(a2_max_c, 82, GENMASK(31, 24));
+#undef BITS
+	s->enable = cpu_to_le32(1);
+	if (tf->flags & IPE170_TF_RADIAL) {
+		s->lnr_start_h = cpu_to_le32(tf->radial.x_start);
+		s->lnr_start_v = cpu_to_le32(tf->radial.y_start);
+		s->lnr_scale_h = cpu_to_le32(tf->radial.x_step);
+		s->lnr_scale_v = cpu_to_le32(tf->radial.y_step);
+	}
+	for (i = 0; i < IPE_TF_CURVE; i++) {
+		s->a1_y[i] = cpu_to_le32(luma->similarity[i]);
+		s->a1_c[i] = cpu_to_le32(chroma->similarity[i]);
+		s->a4_y[i] = cpu_to_le32(luma->similarity2[i]);
+		s->a4_c[i] = cpu_to_le32(chroma->similarity2[i]);
+	}
+	s->a2_slope_y = cpu_to_le32(luma->reduced_slope);
+	s->a2_slope_c = cpu_to_le32(chroma->reduced_slope);
+}
+
+static void finish_temporal_filter(struct writer *w,
+		const struct ipe170_params_temporal_filter *tf,
+		enum ipe_stage stage, u32 request, u32 *regs)
+{
+	unsigned int start = w->commands;
+
+	regs[9] = (request * 2 + 1) & TF_SEED;
+	put_registers(w, TF_REGISTERS, regs, TF_NUM_REGS);
+	end_program(w, &w->p->lists.tf[stage], IPE_PROG_TF, start);
+	set_tf_settings(&w->p->settings.tf[stage], regs, tf);
+	/* The firmware counts a reference that does not move, too */
+	w->p->settings.num_warps = cpu_to_le32(1);
+}
+
+/* All weights are 0 */
+static void apply_temporal_copy(struct writer *w, enum ipe_stage stage,
+				u32 request, bool reference)
+{
+	static const struct ipe170_params_temporal_filter none = {};
+	u32 regs[TF_NUM_REGS] = {
+		TF_NO_INDICATIONS_OUT | TF_SAME_WEIGHTS |
+			(reference ? 0 : TF_NO_REFERENCE | TF_FIXED_CONFIDENCE),
+		FIELD_PREP_CONST(TF_GHOST_MODE, 2),
+	};
+
+	finish_temporal_filter(w, &none, stage, request, regs);
+}
+
+static void apply_temporal_filter(struct writer *w,
+		const struct ipe170_params_temporal_filter *tf,
+		const struct ipe_fw_config_io *io, enum ipe_stage stage,
+		bool last, u32 request, bool reference)
+{
+	u32 regs[TF_NUM_REGS] = {};
+	u32 flags = tf->flags;
+	unsigned int i;
+
+	if (flags & IPE170_TF_COPY) {
+		apply_temporal_copy(w, stage, request, reference);
+		return;
+	}
+
+	if (!(flags & IPE170_TF_NO_REFERENCE) && !reference) {
+		regs[0] = TF_NO_REFERENCE | TF_FIXED_CONFIDENCE;
+		flags &= ~IPE170_TF_INDICATIONS;
+	}
+	if (last)
+		flags &= ~IPE170_TF_INDICATIONS;
+	if (!(flags & IPE170_TF_INDICATIONS))
+		flags &= ~IPE170_TF_INDICATIONS_FIRST;
+	if (!(flags & IPE170_TF_GHOST_LUMA))
+		flags &= ~IPE170_TF_NOISE_BY_LUMA;
+	if (!(flags & IPE170_TF_GHOST_CHROMA))
+		flags &= ~IPE170_TF_NOISE_BY_CHROMA;
+	if (!tf->blend_mode)
+		flags &= ~IPE170_TF_SMEAR;
+
+	for (i = 0; i < ARRAY_SIZE(tf_switches); i++)
+		regs[tf_switches[i].reg] |= flags & tf_switches[i].flag ?
+			tf_switches[i].on : tf_switches[i].off;
+	if (stage == IPE_STAGE_FULL)
+		regs[0] |= TF_NO_INDICATIONS_OUT;
+	regs[0] |= FIELD_PREP(TF_LUMA_COMPARE, tf->luma_compare) |
+		   FIELD_PREP(TF_RADIAL_SHIFT_LUMA, tf->radial.luma_shift) |
+		   FIELD_PREP(TF_RADIAL_SHIFT_CHROMA, tf->radial.chroma_shift) |
+		   FIELD_PREP(TF_SHIFT_LUMA, tf->luma.shift) |
+		   FIELD_PREP(TF_SHIFT_CHROMA, tf->chroma.shift) |
+		   FIELD_PREP(TF_CONFIDENCE, tf->confidence);
+	regs[1] |= FIELD_PREP(TF_CONFIDENCE_LOSS, tf->confidence_loss) |
+		   FIELD_PREP(TF_BLEND_MODE, tf->blend_mode) |
+		   FIELD_PREP(TF_GHOST_MODE,
+			      flags & (IPE170_TF_GHOST_LUMA |
+				       IPE170_TF_GHOST_CHROMA) ? 2 : 1);
+	regs[2] = tf_mask(tf->erode);
+	regs[3] = tf_mask(tf->dilate);
+	regs[6] = tf->radial.x_start & GENMASK(20, 0);
+	set_refinement(w, tf, io, stage, reference, regs);
+	regs[15] = tf->radial.y_start & GENMASK(20, 0);
+	regs[82] = tf_reduced(tf, &tf->luma_weights, reference) |
+		   tf_reduced(tf, &tf->chroma_weights, reference) << 16;
+	set_fields(tf_fields, ARRAY_SIZE(tf_fields), tf, regs);
+	finish_temporal_filter(w, tf, stage, request, regs);
+}
+
+/* -----------------------------------------------------------------------------
  * All blocks
  */
 
@@ -1038,6 +1425,9 @@ static const struct {
 	BLOCK(COLOR_TABLE, color_table, color_table),
 	BLOCK(RGB_TO_YUV, rgb_to_yuv, rgb_to_yuv),
 	BLOCK(SHARPENING, sharpening, sharpening),
+	BLOCK(TEMPORAL_FILTER, temporal_filter[0], temporal_filter),
+	BLOCK(TEMPORAL_FILTER_DS4, temporal_filter[1], temporal_filter),
+	BLOCK(TEMPORAL_FILTER_DS16, temporal_filter[2], temporal_filter),
 };
 
 size_t ipe_params_block_size(unsigned int type)
@@ -1061,6 +1451,39 @@ void ipe_params_store(struct ipe_params *params, unsigned int type,
 		       blocks[type].size);
 }
 
+/* A stage of the noise reduction needs the ones above it */
+static unsigned int noise_reduction_stages(const struct ipe_params *params,
+					   unsigned int num_images)
+{
+	unsigned int stages = 0;
+
+	while (stages < min(num_images, IPE_NUM_NR_STAGES) &&
+	       test_bit(IPE170_PARAMS_NOISE_REDUCTION + stages,
+			&params->enabled))
+		stages++;
+	return stages;
+}
+
+/**
+ * ipe_params_temporal_stages() - Number of stages with a temporal filter
+ * @params: Parameters
+ * @num_images: Number of sizes of the input image
+ *
+ * Return: Number of stages that need an image of the frame before and one for
+ * the next frame, 0 if the filter is off
+ */
+unsigned int ipe_params_temporal_stages(const struct ipe_params *params,
+					unsigned int num_images)
+{
+	unsigned int stages = noise_reduction_stages(params, num_images), i;
+
+	for (i = 0; i < stages; i++)
+		if (!test_bit(IPE170_PARAMS_TEMPORAL_FILTER + i,
+			      &params->enabled))
+			return 0;
+	return stages;
+}
+
 /**
  * ipe_params_apply() - Add the programs and settings of all blocks to a packet
  * @params: Parameters
@@ -1068,25 +1491,33 @@ void ipe_params_store(struct ipe_params *params, unsigned int type,
  * @packet: Address of the packet for the hardware
  * @io: Images of the frame
  * @request: Number of the frame
+ * @reference: The images of the frame before are valid
  *
  * Blocks that need another one or an image that is missing are left out.
  */
 void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
-		      u32 packet, const struct ipe_fw_config_io *io, u32 request)
+		      u32 packet, const struct ipe_fw_config_io *io, u32 request,
+		      bool reference)
 {
 	struct writer w = { .p = p, .packet = packet };
 	unsigned long enabled = params->enabled;
-	unsigned int start;
-	int i, stages = 0;
+	unsigned int start, stages = 0, i;
 
-	/* A stage needs the ones above it */
 	while (stages < IPE_NUM_NR_STAGES &&
-	       test_bit(IPE170_PARAMS_NOISE_REDUCTION + stages, &enabled) &&
 	       io->images[IPE_IN_FULL + stages].format)
 		stages++;
+	stages = noise_reduction_stages(params, stages);
 	for (i = 0; i < stages; i++)
 		apply_noise_reduction(&w, &params->noise_reduction[i], i,
 				      i == stages - 1, request);
+
+	if (io->images[IPE_IN_REF_FULL].format) {
+		stages = ipe_params_temporal_stages(params, stages);
+		for (i = 0; i < stages; i++)
+			apply_temporal_filter(&w, &params->temporal_filter[i],
+					      io, i, i == stages - 1, request,
+					      reference);
+	}
 
 	if (!test_bit(IPE170_PARAMS_YUV_TO_RGB, &enabled) ||
 	    !test_bit(IPE170_PARAMS_RGB_TO_YUV, &enabled))

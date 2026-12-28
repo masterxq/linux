@@ -213,24 +213,74 @@ static int alloc_scratch(struct ipe *ipe, size_t size)
 	return 0;
 }
 
+static void free_references(struct ipe *ipe)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ipe->references); i++) {
+		if (ipe->references[i])
+			dma_free_attrs(ipe->dev, ipe->reference_size,
+				       ipe->references[i],
+				       ipe->references_dma[i],
+				       DMA_ATTR_NO_KERNEL_MAPPING);
+		ipe->references[i] = NULL;
+	}
+	ipe->reference_size = 0;
+}
+
+static int alloc_references(struct ipe *ipe, size_t size)
+{
+	int i;
+
+	size = PAGE_ALIGN(size);
+	if (size == ipe->reference_size)
+		return 0;
+	free_references(ipe);
+	if (!size)
+		return 0;
+	ipe->reference_size = size;
+	for (i = 0; i < ARRAY_SIZE(ipe->references); i++) {
+		ipe->references[i] =
+			dma_alloc_attrs(ipe->dev, size, &ipe->references_dma[i],
+					GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
+		if (!ipe->references[i]) {
+			free_references(ipe);
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
+
 static bool has_reduced_images(struct ipe *ipe)
 {
 	return ipe->nodes[IPE_NODE_INPUT].format.fmt.pix_mp.pixelformat ==
 	       V4L2_PIX_FMT_QCOM_P010_DS;
 }
 
-static void input_layout(struct ipe *ipe, struct titan_reduced_image *reduced)
+/* The input and the references for the temporal filter have the same layout */
+static size_t input_layout(struct ipe *ipe, struct titan_reduced_image *reduced)
 {
 	const struct v4l2_pix_format_mplane *pix =
 		&ipe->nodes[IPE_NODE_INPUT].format.fmt.pix_mp;
 
-	titan_pyramid_layout(pix->width, pix->height,
-			     pix->plane_fmt[0].bytesperline, reduced);
+	return titan_pyramid_layout(pix->width, pix->height,
+				    pix->plane_fmt[0].bytesperline, reduced);
+}
+
+/* Number of stages that need an image of the last frame */
+static unsigned int num_references(struct ipe *ipe, const struct ipe_job *job)
+{
+	if (!job->buffers[IPE_NODE_PARAMS])
+		return 0;
+	return ipe_params_temporal_stages(&ipe->params,
+					  has_reduced_images(ipe) ?
+					  1 + TITAN_PYRAMID_REDUCED : 1);
 }
 
 static void get_images(struct ipe *ipe, struct ipe_job *job,
 		       struct ipe_image_format *images)
 {
+	unsigned int references = num_references(ipe, job);
 	int i;
 
 	memset(images, 0, sizeof(*images) * IPE_NUM_IMAGES);
@@ -262,14 +312,33 @@ static void get_images(struct ipe *ipe, struct ipe_job *job,
 				.lines = reduced[i].height / 2,
 			};
 	}
+	for (i = 0; i < references; i++) {
+		images[IPE_IN_REF_FULL + i] = images[IPE_IN_FULL + i];
+		images[IPE_OUT_REF_FULL + i] = images[IPE_IN_FULL + i];
+	}
+}
+
+static int wait_for_other_jobs(struct ipe *ipe, struct ipe_job *job)
+{
+	int i;
+
+	for (i = 0; i < IPE_NUM_JOBS; i++)
+		if (&ipe->jobs[i] != job &&
+		    !wait_event_timeout(ipe->idle,
+					!READ_ONCE(ipe->jobs[i].busy),
+					msecs_to_jiffies(WATCHDOG_MS)))
+			return -ETIMEDOUT;
+	return 0;
 }
 
 /* Tell the firmware about the images. No job may be running. */
 static int configure(struct ipe *ipe, const struct ipe_fw_config_io *io)
 {
+	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
 	u32 scratch_size;
 	int ret;
 
+	ipe->reference_valid = false;
 	if (ipe->configured) {
 		ipe_hfi_close(&ipe->hfi, ipe->handle);
 		ipe->configured = false;
@@ -291,6 +360,9 @@ static int configure(struct ipe *ipe, const struct ipe_fw_config_io *io)
 			scratch_size);
 		ret = alloc_scratch(ipe, scratch_size);
 	}
+	if (!ret)
+		ret = alloc_references(ipe, io->images[IPE_IN_REF_FULL].format ?
+				       input_layout(ipe, reduced) : 0);
 	if (ret) {
 		ipe_hfi_close(&ipe->hfi, ipe->handle);
 		return ret;
@@ -299,9 +371,10 @@ static int configure(struct ipe *ipe, const struct ipe_fw_config_io *io)
 	return 0;
 }
 
-static u64 buffer_bytes(struct ipe_job *job)
+static u64 buffer_bytes(struct ipe *ipe, struct ipe_job *job)
 {
-	u64 bytes = 0;
+	/* One of them is read and the other one is written */
+	u64 bytes = ipe->reference_size * ARRAY_SIZE(ipe->references);
 	int i;
 
 	for (i = 0; i < IPE_NODE_PARAMS; i++)
@@ -326,6 +399,9 @@ static void update_params(struct ipe *ipe,
 
 static int run_job(struct ipe *ipe, struct ipe_job *job)
 {
+	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+	bool temporal = ipe->io.images[IPE_IN_REF_FULL].format;
+	unsigned int next = !ipe->last_reference;
 	struct ipe_packet_memory mem = {};
 	int i, ret;
 
@@ -334,13 +410,22 @@ static int run_job(struct ipe *ipe, struct ipe_job *job)
 			mem.images[node_info[i].image] =
 				vb2_dma_contig_plane_dma_addr(&job->buffers[i]->vb.vb2_buf,
 							      0);
-	if (has_reduced_images(ipe)) {
-		struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+	if (temporal) {
+		mem.images[IPE_IN_REF_FULL] =
+			ipe->references_dma[ipe->last_reference];
+		mem.images[IPE_OUT_REF_FULL] = ipe->references_dma[next];
+	}
+	input_layout(ipe, reduced);
+	for (i = 0; i < TITAN_PYRAMID_REDUCED; i++) {
+		static const enum ipe_image images[] = {
+			IPE_IN_FULL, IPE_IN_REF_FULL, IPE_OUT_REF_FULL
+		};
+		int j;
 
-		input_layout(ipe, reduced);
-		for (i = 0; i < TITAN_PYRAMID_REDUCED; i++)
-			mem.images[IPE_IN_DS4 + i] =
-				mem.images[IPE_IN_FULL] + reduced[i].offset;
+		/* The packet leaves out the ones without a format */
+		for (j = 0; j < ARRAY_SIZE(images); j++)
+			mem.images[images[j] + 1 + i] =
+				mem.images[images[j]] + reduced[i].offset;
 	}
 	mem.packet = job->packet_dma;
 	mem.programs = job->packet_dma + ipe->packet_size;
@@ -349,22 +434,25 @@ static int run_job(struct ipe *ipe, struct ipe_job *job)
 	mem.scratch_size = ipe->scratch_size;
 
 	ipe_packet_init(job->packet, &ipe->io);
-	if (job->buffers[IPE_NODE_PARAMS]) {
-		update_params(ipe, job->buffers[IPE_NODE_PARAMS]->params);
+	if (job->buffers[IPE_NODE_PARAMS])
 		ipe_params_apply(&ipe->params, job->packet, job->packet_dma,
-				 &ipe->io, job->cookie);
-	}
+				 &ipe->io, job->cookie,
+				 READ_ONCE(ipe->reference_valid));
 	ret = ipe_packet_finish(job->packet, ipe->stripe_work, &ipe->io, &mem,
 				2, job->cookie);
 	if (ret)
 		return ret;
 
 	/* Empirical share of the time that the cores spend on pixels */
-	ret = ipe_set_load(ipe, buffer_bytes(job),
+	ret = ipe_set_load(ipe, buffer_bytes(ipe, job),
 			   div_u64((u64)le32_to_cpu(job->packet->stripes.pixels) *
 				   180, 146));
 	if (ret)
 		return ret;
+
+	/* An error of the frame takes this back */
+	ipe->last_reference = next;
+	WRITE_ONCE(ipe->reference_valid, temporal);
 
 	job->start = ktime_get();
 	return ipe_hfi_frame(&ipe->hfi, ipe->handle, job->packet_dma,
@@ -399,26 +487,24 @@ static void ipe_work(struct work_struct *work)
 	struct ipe_image_format images[IPE_NUM_IMAGES];
 	struct ipe_fw_config_io io;
 	struct ipe_job *job;
+	bool changed;
 	int ret;
 
 	if (READ_ONCE(ipe->failed) && !READ_ONCE(ipe->suspended))
 		recover(ipe);
 
 	while ((job = take_job(ipe))) {
+		if (job->buffers[IPE_NODE_PARAMS])
+			update_params(ipe, job->buffers[IPE_NODE_PARAMS]->params);
 		get_images(ipe, job, images);
 		ipe_packet_config_io(&io, images);
 		ret = 0;
-		if (!ipe->configured || memcmp(&io, &ipe->io, sizeof(io))) {
-			/* All earlier jobs have to be done */
-			unsigned int i;
-
-			for (i = 0; i < IPE_NUM_JOBS; i++)
-				if (&ipe->jobs[i] != job)
-					wait_event_timeout(ipe->idle,
-						!READ_ONCE(ipe->jobs[i].busy),
-						msecs_to_jiffies(WATCHDOG_MS));
+		changed = !ipe->configured || memcmp(&io, &ipe->io, sizeof(io));
+		/* The temporal filter needs the result of the last job */
+		if (changed || io.images[IPE_IN_REF_FULL].format)
+			ret = wait_for_other_jobs(ipe, job);
+		if (!ret && changed)
 			ret = configure(ipe, &io);
-		}
 		if (!ret) {
 			mod_delayed_work(system_dfl_wq, &ipe->watchdog,
 					 msecs_to_jiffies(WATCHDOG_MS));
@@ -426,6 +512,7 @@ static void ipe_work(struct work_struct *work)
 		}
 		if (ret) {
 			dev_err_ratelimited(ipe->dev, "frame fails: %d\n", ret);
+			ipe->reference_valid = false;
 			finish_job(ipe, job, job->cookie, VB2_BUF_STATE_ERROR);
 			if (ipe->hfi.failed)
 				ipe_video_failed(ipe);
@@ -456,6 +543,8 @@ void ipe_video_frame_done(struct ipe *ipe, u32 cookie, int error)
 			continue;
 		dev_dbg(ipe->dev, "frame %u: %lld us, result %d\n", cookie,
 			ktime_us_delta(ktime_get(), job->start), error);
+		if (error)
+			WRITE_ONCE(ipe->reference_valid, false);
 		finish_job(ipe, job, cookie, error ? VB2_BUF_STATE_ERROR :
 			   VB2_BUF_STATE_DONE);
 	}
@@ -469,6 +558,13 @@ void ipe_video_failed(struct ipe *ipe)
 	scoped_guard(spinlock_irqsave, &ipe->lock)
 		ipe->failed = true;
 	queue_work(ipe->wq, &ipe->work);
+}
+
+/* No job is left. The references are large, do not keep them without a user */
+void ipe_video_powered_off(struct ipe *ipe)
+{
+	ipe->configured = false;
+	free_references(ipe);
 }
 
 void ipe_video_suspend(struct ipe *ipe)
@@ -554,6 +650,9 @@ static const struct v4l2_isp_params_block_type_info params_info[] = {
 	PARAMS_INFO(COLOR_TABLE, color_table),
 	PARAMS_INFO(RGB_TO_YUV, rgb_to_yuv),
 	PARAMS_INFO(SHARPENING, sharpening),
+	PARAMS_INFO(TEMPORAL_FILTER, temporal_filter),
+	PARAMS_INFO(TEMPORAL_FILTER_DS4, temporal_filter),
+	PARAMS_INFO(TEMPORAL_FILTER_DS16, temporal_filter),
 };
 
 static int ipe_params_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
@@ -636,6 +735,7 @@ static int ipe_start_streaming(struct vb2_queue *q, unsigned int count)
 		/* Nothing is left of the last user */
 		flush_work(&ipe->work);
 		ipe->params.enabled = 0;
+		ipe->reference_valid = false;
 	}
 	scoped_guard(spinlock_irqsave, &ipe->lock)
 		node->streaming = true;
@@ -1009,4 +1109,5 @@ void ipe_video_cleanup(struct ipe *ipe)
 	cancel_delayed_work_sync(&ipe->watchdog);
 	destroy_workqueue(ipe->wq);
 	free_scratch(ipe);
+	free_references(ipe);
 }

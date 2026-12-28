@@ -12,6 +12,10 @@
  * sixteenth of its width and height, called DS4 and DS16. A smaller stage hands
  * its result to the next larger one.
  *
+ * The temporal filter blends each stage with the result of the frame before. The
+ * driver keeps these results. The first frame, and one that follows another size
+ * or an error, starts without them.
+ *
  * Colours are listed as R, G, B, and values as Y, Cb, Cr.
  */
 
@@ -36,6 +40,10 @@
  * @IPE170_PARAMS_COLOR_TABLE: struct ipe170_params_color_table
  * @IPE170_PARAMS_RGB_TO_YUV: struct ipe170_params_rgb_to_yuv
  * @IPE170_PARAMS_SHARPENING: struct ipe170_params_sharpening
+ * @IPE170_PARAMS_TEMPORAL_FILTER: struct ipe170_params_temporal_filter, stage of
+ *	the full size
+ * @IPE170_PARAMS_TEMPORAL_FILTER_DS4: the same, stage DS4
+ * @IPE170_PARAMS_TEMPORAL_FILTER_DS16: the same, stage DS16
  *
  * A block stays in effect until another one of its type is queued. A block
  * with the V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag is switched off again.
@@ -44,6 +52,9 @@
  * need both conversions, otherwise they stay off. The local tone mapping needs
  * the noise reduction of the stage it collects its averages in: DS16
  * from 3840x2160 on, else DS4.
+ *
+ * The temporal filter works only if it is on in all stages of the noise
+ * reduction.
  */
 enum ipe170_params_block_type {
 	IPE170_PARAMS_NOISE_REDUCTION,
@@ -57,6 +68,9 @@ enum ipe170_params_block_type {
 	IPE170_PARAMS_COLOR_TABLE,
 	IPE170_PARAMS_RGB_TO_YUV,
 	IPE170_PARAMS_SHARPENING,
+	IPE170_PARAMS_TEMPORAL_FILTER,
+	IPE170_PARAMS_TEMPORAL_FILTER_DS4,
+	IPE170_PARAMS_TEMPORAL_FILTER_DS16,
 };
 
 /* -----------------------------------------------------------------------------
@@ -706,6 +720,247 @@ struct ipe170_params_sharpening {
 	__u8 reserved[2];
 } __attribute__((aligned(8)));
 
+/* -----------------------------------------------------------------------------
+ * Temporal filter
+ */
+
+#define IPE170_TF_LEVELS	17
+#define IPE170_TF_SEGMENTS	8
+#define IPE170_TF_POINTS	9
+#define IPE170_TF_RADII		16
+
+/**
+ * enum ipe170_tf_flags - Switches of a stage
+ *
+ * @IPE170_TF_INDICATIONS: Use the motion that the next smaller stage has found.
+ *	Ignored in the smallest stage
+ * @IPE170_TF_INDICATIONS_FIRST: They take precedence over the own result
+ * @IPE170_TF_GHOST_LUMA: Look for motion in luma
+ * @IPE170_TF_GHOST_CHROMA: Look for motion in chroma
+ * @IPE170_TF_SMEAR: Look for low contrast that moves
+ * @IPE170_TF_DECIDE_LUMA: Compare luma behind the noise reduction
+ * @IPE170_TF_DECIDE_CHROMA: Compare chroma behind the noise reduction
+ * @IPE170_TF_RADIAL: Raise the thresholds with the distance from the centre
+ * @IPE170_TF_NOISE_BY_LUMA: The expected noise depends on luma
+ * @IPE170_TF_NOISE_BY_CHROMA: The expected noise depends on chroma
+ * @IPE170_TF_REFLECT: Mirror the image at its edges
+ * @IPE170_TF_COMPARE_CHROMA: Compare more pixels of chroma
+ * @IPE170_TF_RANK: Rank filter for the similarity
+ * @IPE170_TF_LOWPASS: Low pass for the similarity
+ * @IPE170_TF_EDGE: Treat edges separately
+ * @IPE170_TF_INVERT: Exchange the weights of both images
+ * @IPE170_TF_DITHER_LUMA: Dither luma
+ * @IPE170_TF_DITHER_CB: Dither Cb
+ * @IPE170_TF_DITHER_CR: Dither Cr
+ * @IPE170_TF_INPUT_REDUCED: Blend the image behind the noise reduction
+ * @IPE170_TF_NO_REFERENCE: Blend the image before and behind the noise
+ *	reduction instead of the one of the frame before
+ * @IPE170_TF_SAME_WEIGHTS: Only use the first set of weights
+ * @IPE170_TF_COPY: Don't filter, only keep the image for the next frame. All
+ *	other values are ignored
+ */
+enum ipe170_tf_flags {
+	IPE170_TF_INDICATIONS		= 1 << 0,
+	IPE170_TF_INDICATIONS_FIRST	= 1 << 1,
+	IPE170_TF_GHOST_LUMA		= 1 << 2,
+	IPE170_TF_GHOST_CHROMA		= 1 << 3,
+	IPE170_TF_SMEAR			= 1 << 4,
+	IPE170_TF_DECIDE_LUMA		= 1 << 5,
+	IPE170_TF_DECIDE_CHROMA		= 1 << 6,
+	IPE170_TF_RADIAL		= 1 << 7,
+	IPE170_TF_NOISE_BY_LUMA		= 1 << 8,
+	IPE170_TF_NOISE_BY_CHROMA	= 1 << 9,
+	IPE170_TF_REFLECT		= 1 << 10,
+	IPE170_TF_COMPARE_CHROMA	= 1 << 11,
+	IPE170_TF_RANK			= 1 << 12,
+	IPE170_TF_LOWPASS		= 1 << 13,
+	IPE170_TF_EDGE			= 1 << 14,
+	IPE170_TF_INVERT		= 1 << 15,
+	IPE170_TF_DITHER_LUMA		= 1 << 16,
+	IPE170_TF_DITHER_CB		= 1 << 17,
+	IPE170_TF_DITHER_CR		= 1 << 18,
+	IPE170_TF_INPUT_REDUCED		= 1 << 19,
+	IPE170_TF_NO_REFERENCE		= 1 << 20,
+	IPE170_TF_SAME_WEIGHTS		= 1 << 21,
+	IPE170_TF_COPY			= 1 << 22,
+};
+
+/**
+ * enum ipe170_tf_mask - Filter for the indications
+ *
+ * @IPE170_TF_MASK_OFF: No filter
+ * @IPE170_TF_MASK_SMALL: Small neighbourhood
+ * @IPE170_TF_MASK_LARGE: Large neighbourhood
+ */
+enum ipe170_tf_mask {
+	IPE170_TF_MASK_OFF,
+	IPE170_TF_MASK_SMALL,
+	IPE170_TF_MASK_LARGE,
+};
+
+/**
+ * struct ipe170_tf_noise - Expected noise of luma, Cb and Cr by luma
+ *
+ * @value: Noise at 17 equidistant levels, 12 bit for luma and 10 bit for chroma
+ * @slope: Change of the noise by the chroma in eight ranges, signed, 11 bit
+ * @max: Upper limit, as for the values
+ * @min: Lower limit, as for the values
+ * @chroma: Limits of the chroma for the slopes, 9 bit
+ */
+struct ipe170_tf_noise {
+	__u16 value[3][IPE170_TF_LEVELS];
+	__s16 slope[3][IPE170_TF_SEGMENTS];
+	__u16 max[3];
+	__u16 min[3];
+	__u16 chroma[3];
+};
+
+/**
+ * struct ipe170_tf_similarity - Thresholds for the difference of two frames
+ *
+ * Pixels are similar below the lower threshold and differ above the upper one.
+ * Each threshold is a multiple of the noise and an offset. The index is the
+ * confidence of the indications, the last value belongs to pixels outside of
+ * the reference.
+ *
+ * @low_offset: Offset of the lower threshold, 5 bit
+ * @high_offset: Offset of the upper threshold, 6 bit
+ * @low_scale: Factor of the lower threshold, 10 bit
+ * @high_scale: Factor of the upper threshold, 11 bit
+ * @shift: Number of bits the factors are shifted by, 2 bit
+ */
+struct ipe170_tf_similarity {
+	__u8 low_offset[IPE170_TF_POINTS + 1];
+	__u8 high_offset[IPE170_TF_POINTS + 1];
+	__u16 low_scale[IPE170_TF_POINTS + 1];
+	__u16 high_scale[IPE170_TF_POINTS + 1];
+	__u8 shift;
+	__u8 reserved[3];
+};
+
+/**
+ * struct ipe170_tf_weights - Weights for blending, unsigned Q8
+ *
+ * @similarity: Weights of the frame before by the similarity
+ * @similarity2: Second set of these weights
+ * @reduced_min: Weight of the image behind the noise reduction, first limit
+ * @reduced_max: Second limit of this weight
+ * @reduced_slope: Slope of this weight between the limits
+ * @constant: Constant weight
+ */
+struct ipe170_tf_weights {
+	__u8 similarity[IPE170_TF_POINTS];
+	__u8 similarity2[IPE170_TF_POINTS];
+	__u8 reduced_min;
+	__u8 reduced_max;
+	__u8 reduced_slope;
+	__u8 constant;
+};
+
+/**
+ * struct ipe170_tf_radial - Factors by the squared distance from the centre
+ *
+ * @x_start: Start at the left edge, signed, 21 bit
+ * @y_start: Start at the top edge, signed, 21 bit
+ * @x_step: Step of a pixel, 16 bit
+ * @y_step: Step of a line, 16 bit
+ * @luma: Factors for luma, unsigned Q7
+ * @chroma: Factors for chroma, unsigned Q7
+ * @luma_shift: Number of bits the factors for luma are shifted by, 1 bit
+ * @chroma_shift: The same for chroma, 1 bit
+ */
+struct ipe170_tf_radial {
+	__s32 x_start;
+	__s32 y_start;
+	__u16 x_step;
+	__u16 y_step;
+	__u8 luma[IPE170_TF_RADII];
+	__u8 chroma[IPE170_TF_RADII];
+	__u8 luma_shift;
+	__u8 chroma_shift;
+	__u8 reserved[2];
+};
+
+/**
+ * struct ipe170_tf_edge - Second pair of thresholds
+ *
+ * @low_scale: Factors of the lower threshold for luma and chroma, 5 bit
+ * @high_scale: Factors of the upper threshold for luma and chroma, 6 bit
+ * @low_offset: Offsets of the lower threshold for luma and chroma, 10 bit
+ * @high_offset: Offsets of the upper threshold for luma and chroma, 12 bit
+ */
+struct ipe170_tf_edge {
+	__u8 low_scale[2];
+	__u8 high_scale[2];
+	__u16 low_offset[2];
+	__u16 high_offset[2];
+};
+
+/**
+ * struct ipe170_tf_blocks - Check of whole blocks for motion
+ *
+ * The stage is divided into blocks. The driver changes their number if the
+ * blocks would get too small or too large for the hardware, and switches the
+ * check off if they can't be processed. Not for the full size.
+ *
+ * @num_x: Number of blocks in a line, 1 to 10. 0 switches the check off
+ * @num_y: Number of blocks in a column, 1 to 8
+ * @threshold: Threshold, 6 bit
+ * @dead_zone: Dead zone, 2 bit
+ */
+struct ipe170_tf_blocks {
+	__u8 num_x;
+	__u8 num_y;
+	__u8 threshold;
+	__u8 dead_zone;
+};
+
+/**
+ * struct ipe170_params_temporal_filter - One stage of the temporal filter
+ *
+ * @header: Block header, type IPE170_PARAMS_TEMPORAL_FILTER,
+ *	IPE170_PARAMS_TEMPORAL_FILTER_DS4 or IPE170_PARAMS_TEMPORAL_FILTER_DS16
+ * @flags: Combination of enum ipe170_tf_flags
+ * @radial: Thresholds by the distance from the centre
+ * @noise: Expected noise
+ * @luma: Thresholds for luma
+ * @chroma: Thresholds for chroma
+ * @edge: Thresholds for edges
+ * @luma_weights: Weights for luma
+ * @chroma_weights: Weights for chroma
+ * @blocks: Check of whole blocks
+ * @blend_mode: Way to combine the weights, 3 bit
+ * @luma_compare: Pixels of luma that are compared, 2 bit
+ * @confidence: Confidence of the pixels outside of the reference, 4 bit
+ * @confidence_loss: Value the confidence of the indications is lowered by, 16
+ *	keeps it, 5 bit
+ * @erode: Erosion of the indications, enum ipe170_tf_mask
+ * @dilate: Dilation of the indications, enum ipe170_tf_mask
+ * @start_weight: Weight of the image behind the noise reduction in a frame
+ *	without reference, as the share of the way from the first to the second
+ *	limit in percent
+ */
+struct ipe170_params_temporal_filter {
+	struct v4l2_isp_block_header header;
+	__u32 flags;
+	struct ipe170_tf_radial radial;
+	struct ipe170_tf_noise noise;
+	struct ipe170_tf_similarity luma;
+	struct ipe170_tf_similarity chroma;
+	struct ipe170_tf_edge edge;
+	struct ipe170_tf_weights luma_weights;
+	struct ipe170_tf_weights chroma_weights;
+	struct ipe170_tf_blocks blocks;
+	__u8 blend_mode;
+	__u8 luma_compare;
+	__u8 confidence;
+	__u8 confidence_loss;
+	__u8 erode;
+	__u8 dilate;
+	__u8 start_weight;
+	__u8 reserved;
+} __attribute__((aligned(8)));
+
 /* Size of a buffer with all blocks */
 #define IPE170_PARAMS_MAX_SIZE						\
 	(3 * sizeof(struct ipe170_params_noise_reduction) +		\
@@ -716,6 +971,7 @@ struct ipe170_params_sharpening {
 	 sizeof(struct ipe170_params_gamma) +				\
 	 sizeof(struct ipe170_params_color_table) +			\
 	 sizeof(struct ipe170_params_rgb_to_yuv) +			\
-	 sizeof(struct ipe170_params_sharpening))
+	 sizeof(struct ipe170_params_sharpening) +			\
+	 3 * sizeof(struct ipe170_params_temporal_filter))
 
 #endif /* _UAPI_IPE170_CONFIG_H_ */

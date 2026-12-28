@@ -213,7 +213,7 @@ static int ipe_runtime_suspend(struct device *dev)
 	struct ipe *ipe = dev_get_drvdata(dev);
 
 	ipe_power_off(ipe);
-	ipe->configured = false;
+	ipe_video_powered_off(ipe);
 	return 0;
 }
 

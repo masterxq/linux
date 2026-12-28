@@ -9,7 +9,7 @@
 
 struct ipe_packet;
 
-#define IPE_NUM_BLOCKS		(IPE170_PARAMS_SHARPENING + 1)
+#define IPE_NUM_BLOCKS		(IPE170_PARAMS_TEMPORAL_FILTER_DS16 + 1)
 #define IPE_NUM_NR_STAGES	3
 
 /* Last parameters of all blocks */
@@ -25,13 +25,17 @@ struct ipe_params {
 	struct ipe170_params_color_table color_table;
 	struct ipe170_params_rgb_to_yuv rgb_to_yuv;
 	struct ipe170_params_sharpening sharpening;
+	struct ipe170_params_temporal_filter temporal_filter[IPE_NUM_NR_STAGES];
 };
 
 size_t ipe_params_block_size(unsigned int type);
 int ipe_params_check(unsigned int type, const void *block);
 void ipe_params_store(struct ipe_params *params, unsigned int type,
 		      const void *block);
+unsigned int ipe_params_temporal_stages(const struct ipe_params *params,
+					unsigned int num_images);
 void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
-		      u32 packet, const struct ipe_fw_config_io *io, u32 request);
+		      u32 packet, const struct ipe_fw_config_io *io, u32 request,
+		      bool reference);
 
 #endif
