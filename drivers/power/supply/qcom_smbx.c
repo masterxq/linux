@@ -8,17 +8,23 @@
  * hardware found in pmi8998 and related PMICs.
  */
 
+#include <linux/alarmtimer.h>
 #include <linux/bits.h>
+#include <linux/cleanup.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -352,6 +358,27 @@
 #define SMB2_FLOAT_VOLTAGE_MIN_UV			3487500
 #define SMB2_FLOAT_VOLTAGE_MAX_UV			4920000
 #define SMB2_FLOAT_VOLTAGE_STEP_UV			7500
+
+/* Battery temperature guard, temperatures in 0.1 degree Celsius */
+#define SMB_GUARD_PERIOD_MS				10000
+#define SMB_GUARD_HYST					20
+#define SMB_GUARD_SLEEP_MARGIN				10
+/* Anything outside is a broken gauge, not a battery temperature */
+#define SMB_GUARD_TEMP_MIN				(-400)
+#define SMB_GUARD_TEMP_MAX				1000
+/* Checks during system sleep, while charging and while charging is off */
+#define SMB_GUARD_SLEEP_CHARGING_S			60
+#define SMB_GUARD_SLEEP_IDLE_S				900
+/* Battery voltage above the charge voltage of its zone, and back */
+#define SMB_GUARD_VBAT_OVER_UV				18000
+#define SMB_GUARD_VBAT_UNDER_UV				100000
+#define SMB_GUARD_VBAT_COUNT				3
+/* Input voltage a 5 V source never reaches, and back */
+#define SMB_GUARD_VBUS_MAX_UV				5800000
+#define SMB_GUARD_VBUS_OK_UV				5700000
+#define SMB_GUARD_CHARGE_TIME_S				(10 * 3600)
+/* Time to detect the source before the system may sleep again */
+#define SMB_PLUGIN_AWAKE_MS				5000
 /* clang-format on */
 
 enum smb_apsd_state {
@@ -372,6 +399,48 @@ enum charger_status {
 	TERMINATE_CHARGE,
 	INHIBIT_CHARGE,
 	DISABLE_CHARGE,
+};
+
+/*
+ * Reasons to keep the battery from being charged. The input stays on and
+ * supplies the system.
+ */
+enum smb_hold {
+	SMB_HOLD_TEMP,		/* temperature unknown, or not in a charging zone */
+	SMB_HOLD_VBAT,		/* battery voltage above the limit of the zone */
+	SMB_HOLD_VBUS,		/* input voltage too high */
+	SMB_HOLD_TIMEOUT,	/* charging took too long, until the next plug-in */
+	SMB_HOLD_SLEEP,		/* nothing to charge or no way to wake up */
+	SMB_HOLD_COUNT
+};
+
+static const char * const smb_hold_name[SMB_HOLD_COUNT] = {
+	[SMB_HOLD_TEMP] = "battery temperature",
+	[SMB_HOLD_VBAT] = "battery voltage",
+	[SMB_HOLD_VBUS] = "input voltage",
+	[SMB_HOLD_TIMEOUT] = "charging time",
+	[SMB_HOLD_SLEEP] = "system sleep",
+};
+
+/**
+ * struct smb_zone - charge limits of a battery temperature zone
+ * @temp_min:	Lower boundary in 0.1 degree Celsius, the upper one is the next zone
+ * @current_ua:	Charge current, 0 if the battery must not be charged
+ * @voltage_uv:	Charge voltage
+ */
+struct smb_zone {
+	int temp_min;
+	u32 current_ua;
+	u32 voltage_uv;
+};
+
+/* What the guard decides on; taken without the guard lock held */
+struct smb_guard_sample {
+	bool present;
+	bool gauge_ok;
+	int temp;
+	int vbat_uv;
+	int vbus_uv;
 };
 
 struct smb_init_register {
@@ -399,6 +468,19 @@ struct smb_init_register {
  * @chg_psy:		Charger power supply instance
  * @typec_port:		A Type-C port driver owns the Type-C block
  * @dcp_current_ua:	Input current limit at a dedicated charger
+ * @gauge:		Battery gauge the temperature is read from
+ * @zones:		Charge limits by battery temperature, NULL without a guard
+ * @num_zones:		Number of @zones, the first one is below all boundaries
+ * @idle_limits:	Lowest limits of all zones, for a battery nobody watches
+ * @guard_ready:	The guard may touch the hardware
+ * @guard_work:		Periodic run of the guard
+ * @guard_alarm:	Next check while the system sleeps
+ * @guard_lock:		Protects the members below and the registers they set
+ * @zone:		Current zone, -1 if the battery temperature is unknown
+ * @holds:		Reasons not to charge, BIT(enum smb_hold)
+ * @charging:		Charging is enabled
+ * @vbat_over:		Checks in a row that found the battery voltage too high
+ * @charge_start:	Boot time when charging started, 0 if not charging
  */
 struct smb_chip {
 	struct device *dev;
@@ -422,6 +504,20 @@ struct smb_chip {
 
 	bool typec_port;
 	u32 dcp_current_ua;
+
+	struct power_supply *gauge;
+	struct smb_zone *zones;
+	int num_zones;
+	struct smb_zone idle_limits;
+	bool guard_ready;
+	struct delayed_work guard_work;
+	struct alarm guard_alarm;
+	struct mutex guard_lock;
+	int zone;
+	unsigned long holds;
+	bool charging;
+	unsigned int vbat_over;
+	time64_t charge_start;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -692,6 +788,336 @@ static unsigned int smb_input_current_limit(struct smb_chip *chip,
 	}
 }
 
+/*
+ * Battery temperature guard
+ *
+ * The charge current and voltage follow the battery temperature reported by
+ * the gauge. The battery is only charged while the guard has a valid
+ * temperature inside a zone that allows it: charging is off without a gauge,
+ * without a cable and until the first check.
+ */
+static bool smb_usb_present(struct smb_chip *chip)
+{
+	unsigned int stat;
+
+	return !regmap_read(chip->regmap, chip->base + INT_RT_STS, &stat) &&
+	       (stat & USBIN_PLUGIN_RT_STS_BIT);
+}
+
+static void smb_guard_sample(struct smb_chip *chip,
+			     struct smb_guard_sample *s)
+{
+	union power_supply_propval temp, vbat;
+
+	memset(s, 0, sizeof(*s));
+
+	s->present = smb_usb_present(chip);
+	if (!s->present)
+		return;
+
+	if (!power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_TEMP,
+				       &temp) &&
+	    !power_supply_get_property(chip->gauge,
+				       POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat) &&
+	    temp.intval >= SMB_GUARD_TEMP_MIN &&
+	    temp.intval <= SMB_GUARD_TEMP_MAX) {
+		s->gauge_ok = true;
+		s->temp = temp.intval;
+		s->vbat_uv = vbat.intval;
+	}
+
+	/* The hardware has its own overvoltage lockout, so a failure is fine */
+	if (iio_read_channel_processed(chip->usb_in_v_chan, &s->vbus_uv) < 0)
+		s->vbus_uv = 0;
+}
+
+static int smb_guard_find_zone(struct smb_chip *chip, int temp)
+{
+	int i = chip->num_zones - 1;
+
+	while (i > 0 && temp < chip->zones[i].temp_min)
+		i--;
+
+	return i;
+}
+
+static bool smb_zone_allows_more(const struct smb_zone *a,
+				 const struct smb_zone *b)
+{
+	return a->current_ua > b->current_ua || a->voltage_uv > b->voltage_uv;
+}
+
+/*
+ * A zone that allows less is entered at once, one that allows more only when
+ * the temperature is SMB_GUARD_HYST inside it. Before system sleep the zone
+ * across a close boundary counts if it allows less, as the next check is far
+ * away.
+ */
+static int smb_guard_next_zone(struct smb_chip *chip, int temp, bool sleep)
+{
+	int zone = smb_guard_find_zone(chip, temp);
+	int near, i;
+
+	if (sleep) {
+		for (i = -1; i <= 1; i += 2) {
+			near = smb_guard_find_zone(chip, temp +
+						   i * SMB_GUARD_SLEEP_MARGIN);
+			if (smb_zone_allows_more(&chip->zones[zone],
+						 &chip->zones[near]))
+				zone = near;
+		}
+	}
+
+	if (chip->zone < 0 || zone == chip->zone ||
+	    !smb_zone_allows_more(&chip->zones[zone], &chip->zones[chip->zone]))
+		return zone;
+
+	/* What the temperature came through, but not beyond where it started */
+	if (zone > chip->zone)
+		near = max(smb_guard_find_zone(chip, temp - SMB_GUARD_HYST),
+			   chip->zone);
+	else
+		near = min(smb_guard_find_zone(chip, temp + SMB_GUARD_HYST),
+			   chip->zone);
+
+	return smb_zone_allows_more(&chip->zones[zone], &chip->zones[near]) ?
+	       near : zone;
+}
+
+static void smb_guard_set_hold(struct smb_chip *chip, enum smb_hold hold,
+			       bool on)
+{
+	__assign_bit(hold, &chip->holds, on);
+}
+
+static void smb_guard_check_holds(struct smb_chip *chip,
+				  const struct smb_guard_sample *s, bool sleep)
+{
+	int status = POWER_SUPPLY_STATUS_UNKNOWN;
+	time64_t now = ktime_get_boottime_seconds();
+	const struct smb_zone *zone;
+	int old_zone = chip->zone;
+
+	if (!s->present) {
+		chip->zone = -1;
+		chip->holds = 0;
+		chip->vbat_over = 0;
+		chip->charge_start = 0;
+		return;
+	}
+
+	chip->zone = s->gauge_ok ? smb_guard_next_zone(chip, s->temp, sleep) : -1;
+	zone = chip->zone < 0 ? &chip->zones[0] : &chip->zones[chip->zone];
+	smb_guard_set_hold(chip, SMB_HOLD_TEMP, !zone->current_ua);
+
+	if (chip->zone != old_zone) {
+		chip->vbat_over = 0;
+		smb_guard_set_hold(chip, SMB_HOLD_VBAT, false);
+	}
+	if (zone->current_ua) {
+		if (s->vbat_uv < zone->voltage_uv + SMB_GUARD_VBAT_OVER_UV)
+			chip->vbat_over = 0;
+		else if (chip->vbat_over < SMB_GUARD_VBAT_COUNT)
+			chip->vbat_over++;
+
+		if (chip->vbat_over == SMB_GUARD_VBAT_COUNT)
+			smb_guard_set_hold(chip, SMB_HOLD_VBAT, true);
+		else if (s->vbat_uv < zone->voltage_uv - SMB_GUARD_VBAT_UNDER_UV)
+			smb_guard_set_hold(chip, SMB_HOLD_VBAT, false);
+	}
+
+	if (s->vbus_uv > SMB_GUARD_VBUS_MAX_UV)
+		smb_guard_set_hold(chip, SMB_HOLD_VBUS, true);
+	else if (s->vbus_uv < SMB_GUARD_VBUS_OK_UV)
+		smb_guard_set_hold(chip, SMB_HOLD_VBUS, false);
+
+	smb_get_prop_status(chip, &status);
+	if (status != POWER_SUPPLY_STATUS_CHARGING)
+		chip->charge_start = 0;
+	else if (!chip->charge_start)
+		chip->charge_start = now;
+	else if (now - chip->charge_start >= SMB_GUARD_CHARGE_TIME_S)
+		smb_guard_set_hold(chip, SMB_HOLD_TIMEOUT, true);
+
+	/* A full battery would start to recharge unwatched */
+	smb_guard_set_hold(chip, SMB_HOLD_SLEEP,
+			   sleep && (status == POWER_SUPPLY_STATUS_FULL ||
+				     !alarmtimer_get_rtcdev()));
+}
+
+/* Returns 1 if the register had to be changed */
+static int smb_guard_write(struct smb_chip *chip, u16 reg, u8 mask, u8 val)
+{
+	bool changed;
+	int rc;
+
+	rc = regmap_update_bits_check(chip->regmap, chip->base + reg, mask, val,
+				      &changed);
+	return rc < 0 ? rc : changed;
+}
+
+static int smb_guard_set_charging(struct smb_chip *chip, bool on)
+{
+	return smb_guard_write(chip, CHARGING_ENABLE_CMD,
+			       CHARGING_ENABLE_CMD_BIT,
+			       on ? CHARGING_ENABLE_CMD_BIT : 0);
+}
+
+static int smb_guard_set_limits(struct smb_chip *chip,
+				const struct smb_zone *limits)
+{
+	int current_rc, voltage_rc;
+
+	current_rc = smb_guard_write(chip, FAST_CHARGE_CURRENT_CFG,
+				     FAST_CHARGE_CURRENT_SETTING_MASK,
+				     limits->current_ua / CURRENT_SCALE_FACTOR);
+	voltage_rc = smb_guard_write(chip, FLOAT_VOLTAGE_CFG,
+				     FLOAT_VOLTAGE_SETTING_MASK,
+				     (limits->voltage_uv -
+				      SMB2_FLOAT_VOLTAGE_MIN_UV) /
+				     SMB2_FLOAT_VOLTAGE_STEP_UV);
+	if (current_rc < 0)
+		return current_rc;
+	if (voltage_rc < 0)
+		return voltage_rc;
+	return current_rc || voltage_rc;
+}
+
+/*
+ * Bring the hardware in line with the zone and the holds. This runs on every
+ * check, so a register that changed behind the driver is restored.
+ */
+static int smb_guard_apply(struct smb_chip *chip, bool present, bool expected)
+{
+	bool on = present && !chip->holds;
+	int src, limits, enable;
+
+	lockdep_assert_held(&chip->guard_lock);
+
+	if (!on) {
+		enable = smb_guard_set_charging(chip, false);
+		if (enable < 0)
+			goto err;
+		chip->charging = false;
+		return 0;
+	}
+
+	/* The command bit only counts under software control */
+	src = smb_guard_write(chip, CHGR_CFG2,
+			      CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT, 0);
+	if (src < 0) {
+		enable = src;
+		goto err;
+	}
+
+	limits = smb_guard_set_limits(chip, &chip->zones[chip->zone]);
+	if (limits < 0) {
+		enable = limits;
+		goto err;
+	}
+
+	enable = smb_guard_set_charging(chip, true);
+	if (enable < 0)
+		goto err;
+
+	if (!expected && (src || limits || enable))
+		dev_warn(chip->dev, "charge settings changed outside the driver, restored\n");
+
+	chip->charging = true;
+	return 0;
+
+err:
+	dev_err(chip->dev, "cannot set up charging: %d\n", enable);
+	if (smb_guard_set_charging(chip, false) < 0)
+		dev_err(chip->dev, "cannot disable charging\n");
+	chip->charging = false;
+	return enable;
+}
+
+static void smb_guard_log(struct smb_chip *chip,
+			  const struct smb_guard_sample *s)
+{
+	const struct smb_zone *zone;
+	unsigned int hold;
+
+	if (!s->present) {
+		dev_dbg(chip->dev, "no input, charging off\n");
+	} else if (chip->holds) {
+		hold = __ffs(chip->holds);
+		if (s->gauge_ok)
+			dev_info(chip->dev, "charging off (%s): battery %d mC, %d mV\n",
+				 smb_hold_name[hold], s->temp * 100,
+				 s->vbat_uv / 1000);
+		else
+			dev_warn(chip->dev, "charging off: cannot read the battery gauge\n");
+	} else if (chip->charging) {
+		zone = &chip->zones[chip->zone];
+		dev_info(chip->dev, "charging with up to %u mA, %u mV: battery %d mC, %d mV\n",
+			 zone->current_ua / 1000, zone->voltage_uv / 1000,
+			 s->temp * 100, s->vbat_uv / 1000);
+	}
+}
+
+/* Returns true if a cable is plugged in and the guard has to keep running */
+static bool smb_guard_run(struct smb_chip *chip, bool sleep)
+{
+	struct smb_guard_sample s;
+	unsigned long holds;
+	bool charging, changed;
+	int zone;
+
+	smb_guard_sample(chip, &s);
+
+	mutex_lock(&chip->guard_lock);
+	zone = chip->zone;
+	holds = chip->holds;
+	charging = chip->charging;
+
+	smb_guard_check_holds(chip, &s, sleep);
+	changed = zone != chip->zone || holds != chip->holds;
+	smb_guard_apply(chip, s.present, changed || !charging);
+	changed |= charging != chip->charging;
+	/* Not worth a message or an event: nobody sees it before we wake up */
+	if ((holds ^ chip->holds) == BIT(SMB_HOLD_SLEEP) && zone == chip->zone)
+		changed = false;
+	if (changed)
+		smb_guard_log(chip, &s);
+	mutex_unlock(&chip->guard_lock);
+
+	if (changed) {
+		power_supply_changed(chip->chg_psy);
+		power_supply_changed(chip->gauge);
+	}
+
+	return s.present;
+}
+
+static void smb_guard_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(to_delayed_work(work),
+					     struct smb_chip, guard_work);
+
+	/*
+	 * Freezable: the gauge cannot be read while the system suspends. An
+	 * update queued in the meantime keeps its own delay.
+	 */
+	if (smb_guard_run(chip, false))
+		queue_delayed_work(system_freezable_wq, &chip->guard_work,
+				   msecs_to_jiffies(SMB_GUARD_PERIOD_MS));
+}
+
+static void smb_guard_kick(struct smb_chip *chip)
+{
+	/* Pairs with the release at the end of smb_probe() */
+	if (smp_load_acquire(&chip->guard_ready))
+		mod_delayed_work(system_freezable_wq, &chip->guard_work, 0);
+}
+
+/* The alarm only has to wake the system up, smb_resume() does the check */
+static void smb_guard_alarm(struct alarm *alarm, ktime_t now)
+{
+}
+
 static void smb_status_change_work(struct work_struct *work)
 {
 	unsigned int current_ua;
@@ -705,6 +1131,8 @@ static void smb_status_change_work(struct work_struct *work)
 	/* A supplier can queue the worker while the power supply registers */
 	if (!READ_ONCE(chip->chg_psy))
 		return;
+
+	smb_guard_kick(chip);
 
 	if (test_and_clear_bit(SMB_EVENT_PLUGIN, &chip->events)) {
 		chip->apsd_state = SMB_APSD_WAIT;
@@ -748,10 +1176,39 @@ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 	return iio_read_channel_processed(chan, val);
 }
 
+/* The guard knows the battery better than the charger does */
+static bool smb_guard_get_health(struct smb_chip *chip, int *val)
+{
+	guard(mutex)(&chip->guard_lock);
+
+	if (!chip->zones || !chip->holds)
+		return false;
+
+	if (test_bit(SMB_HOLD_TEMP, &chip->holds)) {
+		if (chip->zone < 0)
+			*val = POWER_SUPPLY_HEALTH_UNKNOWN;
+		else if (chip->zone == 0)
+			*val = POWER_SUPPLY_HEALTH_COLD;
+		else
+			*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+	} else if (test_bit(SMB_HOLD_VBUS, &chip->holds)) {
+		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	} else if (test_bit(SMB_HOLD_TIMEOUT, &chip->holds)) {
+		*val = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
+	} else {
+		return false;
+	}
+
+	return true;
+}
+
 static int smb_get_prop_health(struct smb_chip *chip, int *val)
 {
 	int rc;
 	unsigned int stat;
+
+	if (smb_guard_get_health(chip, val))
+		return 0;
 
 	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
 			 &stat);
@@ -869,8 +1326,11 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 	struct smb_chip *chip = data;
 
 	set_bit(SMB_EVENT_PLUGIN, &chip->events);
+	/* Stay awake until the source is known and the battery checked */
+	pm_wakeup_dev_event(chip->dev, SMB_PLUGIN_AWAKE_MS, false);
 	power_supply_changed(chip->chg_psy);
 
+	smb_guard_kick(chip);
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
 
@@ -1034,7 +1494,8 @@ static const struct smb_init_register smb_init_seq[] = {
 	/*
 	 * This overrides all of the current limit options exposed to userspace
 	 * and prevents the device from pulling more than ~1A. This is done
-	 * to minimise potential fire hazard risks.
+	 * to minimise potential fire hazard risks. Not used when the guard
+	 * sets the charge current by battery temperature.
 	 */
 	{ .addr = FAST_CHARGE_CURRENT_CFG,
 	  .mask = FAST_CHARGE_CURRENT_SETTING_MASK,
@@ -1052,6 +1513,12 @@ static int smb_init_hw(struct smb_chip *chip)
 		 */
 		if (chip->typec_port &&
 		    smb_init_seq[i].addr == TYPE_C_INTRPT_ENB_SOFTWARE_CTRL)
+			continue;
+
+		/* Up to the guard, once it has read the battery temperature */
+		if (chip->zones &&
+		    (smb_init_seq[i].addr == CHARGING_ENABLE_CMD ||
+		     smb_init_seq[i].addr == FAST_CHARGE_CURRENT_CFG))
 			continue;
 
 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
@@ -1110,6 +1577,136 @@ static void smb_disable_status_work(void *data)
 	struct smb_chip *chip = data;
 
 	disable_delayed_work_sync(&chip->status_change_work);
+	disable_delayed_work_sync(&chip->guard_work);
+	alarm_cancel(&chip->guard_alarm);
+}
+
+/* Each zone is <lower boundary in millicelsius, microamp, microvolt> */
+static int smb_guard_parse_zones(struct smb_chip *chip)
+{
+	struct device *dev = chip->dev;
+	u32 *cells __free(kfree) = NULL;
+	struct smb_zone *zones;
+	int count, i;
+
+	count = device_property_count_u32(dev, "qcom,charge-temperature-zones");
+	if (count == -EINVAL)
+		return 0;	/* no such property */
+	if (count <= 0 || count % 3)
+		return -EINVAL;
+
+	cells = kcalloc(count, sizeof(*cells), GFP_KERNEL);
+	/* One more for the temperatures below the first boundary */
+	zones = devm_kcalloc(dev, count / 3 + 1, sizeof(*zones), GFP_KERNEL);
+	if (!cells || !zones)
+		return -ENOMEM;
+
+	if (device_property_read_u32_array(dev, "qcom,charge-temperature-zones",
+					   cells, count))
+		return -EINVAL;
+
+	zones[0].temp_min = INT_MIN;
+	for (i = 1; i <= count / 3; i++) {
+		const u32 *c = &cells[(i - 1) * 3];
+
+		zones[i].temp_min = (s32)c[0] / 100;
+		zones[i].current_ua = c[1];
+		zones[i].voltage_uv = c[2];
+
+		if (zones[i].temp_min <= zones[i - 1].temp_min)
+			return -EINVAL;
+		if (zones[i].current_ua &&
+		    (zones[i].current_ua < CURRENT_SCALE_FACTOR ||
+		     zones[i].voltage_uv < SMB2_FLOAT_VOLTAGE_MIN_UV ||
+		     zones[i].voltage_uv > SMB2_FLOAT_VOLTAGE_MAX_UV))
+			return -EINVAL;
+	}
+	/* There must be a temperature that ends charging */
+	if (count < 6 || zones[count / 3].current_ua)
+		return -EINVAL;
+
+	chip->num_zones = count / 3 + 1;
+	chip->zones = zones;
+
+	return 0;
+}
+
+/* No zone may exceed the maximum ratings of the battery */
+static int smb_guard_limit_zones(struct smb_chip *chip)
+{
+	const struct power_supply_battery_info *info = chip->batt_info;
+	struct smb_zone *idle = &chip->idle_limits;
+	int voltage_uv = info->constant_charge_voltage_max_uv;
+	int i;
+
+	if (voltage_uv <= 0)
+		voltage_uv = info->voltage_max_design_uv;
+	if (voltage_uv <= 0 || info->constant_charge_current_max_ua <= 0)
+		return dev_err_probe(chip->dev, -EINVAL,
+				     "battery without charge limits\n");
+
+	*idle = (struct smb_zone){ .current_ua = U32_MAX, .voltage_uv = U32_MAX };
+	for (i = 0; i < chip->num_zones; i++) {
+		struct smb_zone *z = &chip->zones[i];
+
+		if (!z->current_ua)
+			continue;
+		z->current_ua = min_t(u32, z->current_ua,
+				      info->constant_charge_current_max_ua);
+		z->voltage_uv = min_t(u32, z->voltage_uv, voltage_uv);
+		idle->current_ua = min(idle->current_ua, z->current_ua);
+		idle->voltage_uv = min(idle->voltage_uv, z->voltage_uv);
+	}
+
+	return 0;
+}
+
+/*
+ * Stop charging first: until the guard runs nobody checks the battery, and
+ * the gauge may show up late or never.
+ */
+static int smb_guard_init(struct smb_chip *chip)
+{
+	int rc;
+
+	rc = devm_mutex_init(chip->dev, &chip->guard_lock);
+	if (rc)
+		return rc;
+	INIT_DELAYED_WORK(&chip->guard_work, smb_guard_work);
+	alarm_init(&chip->guard_alarm, ALARM_BOOTTIME, smb_guard_alarm);
+	chip->zone = -1;
+
+	rc = smb_guard_parse_zones(chip);
+	if (!rc && !chip->zones)
+		return 0;
+
+	regmap_update_bits(chip->regmap, chip->base + CHGR_CFG2,
+			   CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT, 0);
+	smb_guard_set_charging(chip, false);
+
+	if (rc)
+		return dev_err_probe(chip->dev, rc,
+				     "invalid charge temperature zones\n");
+
+	chip->gauge = devm_power_supply_get_by_reference(chip->dev,
+							 "qcom,battery-gauge");
+	if (IS_ERR(chip->gauge))
+		return dev_err_probe(chip->dev, PTR_ERR(chip->gauge),
+				     "no battery gauge\n");
+	if (!chip->gauge)
+		return dev_err_probe(chip->dev, -EPROBE_DEFER,
+				     "battery gauge not ready, charging off\n");
+
+	/*
+	 * Unbind before the gauge does, and read it until after we suspended
+	 * and from the start of our resume.
+	 */
+	if (!device_link_add(chip->dev, chip->gauge->dev.parent,
+			     DL_FLAG_AUTOREMOVE_CONSUMER))
+		return dev_err_probe(chip->dev, -EINVAL,
+				     "cannot link the battery gauge\n");
+
+	return 0;
 }
 
 static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
@@ -1172,6 +1769,10 @@ static int smb_probe(struct platform_device *pdev)
 				     "Couldn't get usbin_i IIO channel\n");
 	}
 
+	rc = smb_guard_init(chip);
+	if (rc)
+		return rc;
+
 	rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
 			 &charge_enable);
 	if (rc < 0)
@@ -1232,6 +1833,17 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to get battery info\n");
 
+	if (chip->zones) {
+		rc = smb_guard_limit_zones(chip);
+		if (rc)
+			return rc;
+		rc = smb_guard_set_limits(chip, &chip->idle_limits);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't set the charge limits\n");
+		goto skip_float_voltage;
+	}
+
 	if (power_supply_battery_info_has_prop(chip->batt_info,
 					       POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX)) {
 		float_voltage_uv =
@@ -1284,15 +1896,86 @@ skip_float_voltage:
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc, "Couldn't set wake irq\n");
 
-	devm_remove_action(chip->dev, smb_restore_charge_enable, chip);
+	/* Under the guard this disables charging again when we unbind */
+	if (!chip->zones)
+		devm_remove_action(chip->dev, smb_restore_charge_enable, chip);
 
 	platform_set_drvdata(pdev, chip);
+
+	if (chip->zones) {
+		/* Everything the guard uses is set up, pairs with smb_guard_kick() */
+		smp_store_release(&chip->guard_ready, true);
+		smb_guard_kick(chip);
+	}
 
 	/* Initialise charger state */
 	schedule_delayed_work(&chip->status_change_work, 0);
 
 	return 0;
 }
+
+/*
+ * Nobody checks the battery once the system is off, and the charger keeps its
+ * settings. Leave it with the lowest limits, so that an empty battery still
+ * recovers, or off if it must not be charged right now.
+ */
+static void smb_shutdown(struct platform_device *pdev)
+{
+	struct smb_chip *chip = platform_get_drvdata(pdev);
+
+	if (!chip || !chip->zones)
+		return;
+
+	disable_delayed_work_sync(&chip->guard_work);
+
+	guard(mutex)(&chip->guard_lock);
+	smb_guard_set_charging(chip, false);
+	if (!chip->holds &&
+	    smb_guard_set_limits(chip, &chip->idle_limits) >= 0)
+		smb_guard_set_charging(chip, true);
+}
+
+/*
+ * The guard does not run while the system sleeps. Check once more, then wake
+ * up regularly as long as a cable is plugged in: soon while charging, seldom
+ * if charging may only become possible again.
+ */
+static int smb_suspend(struct device *dev)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+	unsigned int delay_s;
+
+	if (!chip->zones)
+		return 0;
+
+	cancel_delayed_work_sync(&chip->guard_work);
+
+	if (!smb_guard_run(chip, true))
+		return 0;
+
+	delay_s = READ_ONCE(chip->charging) ? SMB_GUARD_SLEEP_CHARGING_S :
+					      SMB_GUARD_SLEEP_IDLE_S;
+	alarm_start_timer(&chip->guard_alarm, ktime_set(delay_s, 0), true);
+
+	return 0;
+}
+
+static int smb_resume(struct device *dev)
+{
+	struct smb_chip *chip = dev_get_drvdata(dev);
+
+	if (!chip->zones)
+		return 0;
+
+	alarm_cancel(&chip->guard_alarm);
+	smb_guard_run(chip, false);
+	mod_delayed_work(system_freezable_wq, &chip->guard_work,
+			 msecs_to_jiffies(SMB_GUARD_PERIOD_MS));
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(smb_pm_ops, smb_suspend, smb_resume);
 
 static const struct of_device_id smb_match_id_table[] = {
 	{ .compatible = "qcom,pmi8998-charger", .data = "pmi8998" },
@@ -1303,9 +1986,11 @@ MODULE_DEVICE_TABLE(of, smb_match_id_table);
 
 static struct platform_driver qcom_spmi_smb = {
 	.probe = smb_probe,
+	.shutdown = smb_shutdown,
 	.driver = {
 		.name = "qcom-smbx-charger",
 		.of_match_table = smb_match_id_table,
+		.pm = pm_sleep_ptr(&smb_pm_ops),
 		},
 };
 
