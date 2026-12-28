@@ -130,6 +130,8 @@ struct slim_val_inf {
  * @port_mask: port mask of ports to use for this stream
  * @direction: direction of the stream, SNDRV_PCM_STREAM_PLAYBACK
  *	or SNDRV_PCM_STREAM_CAPTURE.
+ * @lpcm: announce the content of the channels as LPCM audio instead of leaving
+ *	it undefined
  */
 struct slim_stream_config {
 	unsigned int rate;
@@ -140,6 +142,7 @@ struct slim_stream_config {
 	/* Max 32 ports per device */
 	unsigned long port_mask;
 	int direction;
+	bool lpcm;
 };
 
 /*
