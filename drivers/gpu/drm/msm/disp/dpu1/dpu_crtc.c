@@ -303,12 +303,20 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 
 	line = dpu_encoder_get_linecount(encoder);
 
-	if (line < vactive_start)
+	if (dpu_encoder_counts_te(encoder)) {
+		/* the counter runs on when the panel stops sending TE */
+		if (line >= 2 * mode->crtc_vtotal)
+			return false;
+
+		/* line 0 is the TE signal, the start of vblank in the panel */
+		line -= mode->crtc_vtotal - mode->crtc_vdisplay;
+	} else if (line < vactive_start) {
 		line -= vactive_start;
-	else if (line > vactive_end)
+	} else if (line > vactive_end) {
 		line = line - vfp_end - vactive_start;
-	else
+	} else {
 		line -= vactive_start;
+	}
 
 	*vpos = line;
 	*hpos = 0;

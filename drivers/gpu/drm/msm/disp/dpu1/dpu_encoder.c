@@ -548,6 +548,20 @@ int dpu_encoder_get_vsync_count(struct drm_encoder *drm_enc)
 }
 
 /**
+ * dpu_encoder_counts_te - the vsync count comes from the TE counter
+ * @drm_enc:    Pointer to previously created drm encoder structure
+ *
+ * This is command mode with the tearcheck block in the ping-pong. The line
+ * count starts with the TE signal of the panel, the start of its vblank.
+ */
+bool dpu_encoder_counts_te(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_phys *phys = to_dpu_encoder_virt(drm_enc)->cur_master;
+
+	return phys && phys->ops.get_vsync_count;
+}
+
+/**
  * dpu_encoder_get_linecount - get interface line count for the encoder.
  * @drm_enc:    Pointer to previously created drm encoder structure
  */
