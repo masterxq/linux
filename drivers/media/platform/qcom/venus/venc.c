@@ -1058,6 +1058,41 @@ static int venc_set_properties(struct venus_inst *inst)
 	return 0;
 }
 
+static int venc_set_input_layout(struct venus_inst *inst)
+{
+	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO;
+	struct hfi_uncompressed_plane_actual_constraints_info info = {};
+	u32 stride = inst->out_width;
+	u32 height = inst->out_height;
+	int ret;
+
+	ret = venus_helper_set_stride(inst, stride, height);
+	if (ret || !IS_V4(inst->core))
+		return ret;
+
+	if (stride == ALIGN(inst->width, 128) &&
+	    height == ALIGN(inst->height, 32))
+		return 0;
+
+	/*
+	 * The firmware computes the layout anew when the session starts, from
+	 * the visible size and the multiples given here. Only with the stride
+	 * and the height of the buffers themselves does it get to these.
+	 */
+	info.buffer_type = HFI_BUFFER_INPUT;
+	info.num_planes = 2;
+	info.plane_format[0].stride_multiples = stride;
+	info.plane_format[0].max_stride = 16384;
+	info.plane_format[0].min_plane_buffer_height_multiple = height;
+	info.plane_format[0].buffer_alignment = 256;
+	info.plane_format[1].stride_multiples = stride;
+	info.plane_format[1].max_stride = 16384;
+	info.plane_format[1].min_plane_buffer_height_multiple = height / 2;
+	info.plane_format[1].buffer_alignment = 256;
+
+	return hfi_session_set_property(inst, ptype, &info);
+}
+
 static int venc_init_session(struct venus_inst *inst)
 {
 	int ret;
@@ -1068,8 +1103,7 @@ static int venc_init_session(struct venus_inst *inst)
 	else if (ret)
 		return ret;
 
-	ret = venus_helper_set_stride(inst, inst->out_width,
-				      inst->out_height);
+	ret = venc_set_input_layout(inst);
 	if (ret)
 		goto deinit;
 
