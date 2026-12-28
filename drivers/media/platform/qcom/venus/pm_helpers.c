@@ -313,6 +313,17 @@ static void mbs_to_bw(struct venus_inst *inst, u32 mbs, u32 *avg, u32 *peak)
 			*peak = bw_tbl[i].peak;
 		}
 	}
+
+	/*
+	 * The tables have no numbers for encoding with 10 bits. The input takes
+	 * twice the bandwidth and the compressed reference pictures a quarter
+	 * more, which makes up to one and a half times the total.
+	 */
+	if (inst->session_type == VIDC_SESSION_TYPE_ENC &&
+	    inst->bit_depth == VIDC_BITDEPTH_10) {
+		*avg += *avg / 2;
+		*peak += *peak / 2;
+	}
 }
 
 static int load_scale_bw(struct venus_core *core)

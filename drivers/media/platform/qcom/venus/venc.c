@@ -41,6 +41,11 @@ static const struct venus_format venc_formats[] = {
 		.num_planes = 1,
 		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
 	},
+	[VENUS_FMT_P010] = {
+		.pixfmt = V4L2_PIX_FMT_P010,
+		.num_planes = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+	},
 	[VENUS_FMT_H264] = {
 		.pixfmt = V4L2_PIX_FMT_H264,
 		.num_planes = 1,
@@ -68,6 +73,49 @@ static const struct venus_format venc_formats[] = {
 	},
 };
 
+static bool venc_is_10bit(const struct venus_format *fmt)
+{
+	return fmt->pixfmt == V4L2_PIX_FMT_P010;
+}
+
+/*
+ * HEVC is the only codec to be encoded with 10 bits per sample. For the others
+ * the firmware would take 10-bit input for pictures with 8 bits.
+ */
+static bool venc_check_codec_10bit(struct venus_inst *inst, u32 pixfmt_cap)
+{
+	struct hfi_plat_caps *caps;
+	unsigned int i;
+
+	if (pixfmt_cap != V4L2_PIX_FMT_HEVC ||
+	    !venus_helper_check_codec(inst, pixfmt_cap))
+		return false;
+
+	caps = venus_caps_by_codec(inst->core, HFI_VIDEO_CODEC_HEVC,
+				   VIDC_SESSION_TYPE_ENC);
+	if (!caps)
+		return false;
+
+	for (i = 0; i < caps->num_fmts; i++) {
+		if (caps->fmts[i].buftype == HFI_BUFFER_INPUT &&
+		    caps->fmts[i].fmt == HFI_COLOR_FORMAT_P010)
+			return true;
+	}
+
+	return false;
+}
+
+/* Whether the format is supported, raw ones together with the coded format set */
+static bool venc_check_format(struct venus_inst *inst,
+			      const struct venus_format *fmt)
+{
+	if (fmt->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		return venus_helper_check_codec(inst, fmt->pixfmt);
+
+	return !venc_is_10bit(fmt) ||
+	       venc_check_codec_10bit(inst, inst->fmt_cap->pixfmt);
+}
+
 static const struct venus_format *
 find_format(struct venus_inst *inst, u32 pixfmt, u32 type)
 {
@@ -83,8 +131,7 @@ find_format(struct venus_inst *inst, u32 pixfmt, u32 type)
 	if (i == size || fmt[i].type != type)
 		return NULL;
 
-	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
-	    !venus_helper_check_codec(inst, fmt[i].pixfmt))
+	if (!venc_check_format(inst, &fmt[i]))
 		return NULL;
 
 	return &fmt[i];
@@ -105,8 +152,7 @@ find_format_by_index(struct venus_inst *inst, unsigned int index, u32 type)
 
 		if (fmt[i].type != type)
 			continue;
-		valid = type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ||
-			venus_helper_check_codec(inst, fmt[i].pixfmt);
+		valid = venc_check_format(inst, &fmt[i]);
 		if (k == index && valid)
 			break;
 		if (valid)
@@ -176,6 +222,18 @@ static int venc_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 	return 0;
 }
 
+static u32 venc_bytesperline(const struct venus_format *fmt, u32 width)
+{
+	return ALIGN(width, 128) * (venc_is_10bit(fmt) ? 2 : 1);
+}
+
+static void venc_set_raw_format(struct venus_inst *inst,
+				const struct venus_format *fmt)
+{
+	inst->fmt_out = fmt;
+	inst->bit_depth = venc_is_10bit(fmt) ? VIDC_BITDEPTH_10 : VIDC_BITDEPTH_8;
+}
+
 static const struct venus_format *
 venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 {
@@ -222,7 +280,7 @@ venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	pfmt[0].sizeimage = max(ALIGN(pfmt[0].sizeimage, SZ_4K), sizeimage);
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-		pfmt[0].bytesperline = ALIGN(pixmp->width, 128);
+		pfmt[0].bytesperline = venc_bytesperline(fmt, pixmp->width);
 	else
 		pfmt[0].bytesperline = 0;
 
@@ -258,6 +316,16 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	fmt = venc_try_fmt_common(inst, f);
 	if (!fmt)
 		return -EINVAL;
+
+	/* The coded format decides which raw formats there are */
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+	    venc_is_10bit(inst->fmt_out) &&
+	    !venc_check_codec_10bit(inst, fmt->pixfmt)) {
+		if (vb2_is_busy(v4l2_m2m_get_src_vq(inst->m2m_ctx)))
+			return -EBUSY;
+
+		venc_set_raw_format(inst, &venc_formats[VENUS_FMT_NV12]);
+	}
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		pixfmt_out = pixmp->pixelformat;
@@ -296,7 +364,7 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	inst->height = format.fmt.pix_mp.height;
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-		inst->fmt_out = fmt;
+		venc_set_raw_format(inst, fmt);
 	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
 		inst->output_buf_size = pixmp->plane_fmt[0].sizeimage;
@@ -790,8 +858,7 @@ static int venc_set_properties(struct venus_inst *inst)
 	}
 
 	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_HEVC &&
-	    ctr->profile.hevc == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 &&
-	    ctr->mastering_valid) {
+	    venc_is_10bit(inst->fmt_out) && ctr->mastering_valid) {
 		struct hfi_hdr10_pq_sei hdr10 = {};
 		unsigned int c;
 
@@ -986,7 +1053,16 @@ static int venc_set_properties(struct venus_inst *inst)
 		level = ctr->level.vp9;
 		break;
 	case HFI_VIDEO_CODEC_HEVC:
+		/*
+		 * The firmware encodes with the bit depth of the input. It
+		 * reads 8-bit input as 10-bit when the profile says so, and
+		 * does not raise the profile for 10-bit input.
+		 */
 		profile = ctr->profile.hevc;
+		if (venc_is_10bit(inst->fmt_out))
+			profile = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
+		else if (profile == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)
+			profile = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
 		level = ctr->level.hevc;
 		break;
 	case HFI_VIDEO_CODEC_MPEG2:
@@ -1062,7 +1138,7 @@ static int venc_set_input_layout(struct venus_inst *inst)
 {
 	const u32 ptype = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO;
 	struct hfi_uncompressed_plane_actual_constraints_info info = {};
-	u32 stride = inst->out_width;
+	u32 stride = venc_bytesperline(inst->fmt_out, inst->out_width);
 	u32 height = inst->out_height;
 	int ret;
 
@@ -1070,7 +1146,8 @@ static int venc_set_input_layout(struct venus_inst *inst)
 	if (ret || !IS_V4(inst->core))
 		return ret;
 
-	if (stride == ALIGN(inst->width, 128) &&
+	if (!venc_is_10bit(inst->fmt_out) &&
+	    stride == ALIGN(inst->width, 128) &&
 	    height == ALIGN(inst->height, 32))
 		return 0;
 
@@ -1516,7 +1593,8 @@ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 static void venc_inst_init(struct venus_inst *inst)
 {
 	inst->fmt_cap = &venc_formats[VENUS_FMT_H264];
-	inst->fmt_out = &venc_formats[VENUS_FMT_NV12];
+	inst->hfi_codec = HFI_VIDEO_CODEC_H264;
+	venc_set_raw_format(inst, &venc_formats[VENUS_FMT_NV12]);
 	inst->width = 1280;
 	inst->height = ALIGN(720, 32);
 	inst->out_width = 1280;
@@ -1524,7 +1602,6 @@ static void venc_inst_init(struct venus_inst *inst)
 	inst->fps = 15;
 	inst->timeperframe.numerator = 1;
 	inst->timeperframe.denominator = 15;
-	inst->hfi_codec = HFI_VIDEO_CODEC_H264;
 }
 
 static int venc_open(struct file *file)
