@@ -4088,7 +4088,7 @@
 		};
 
 		slim: slim-ngd@171c0000 {
-			compatible = "qcom,slim-ngd-v2.1.0";
+			compatible = "qcom,sdm845-slim-ngd", "qcom,slim-ngd-v2.1.0";
 			reg = <0 0x171c0000 0 0x2c000>;
 			interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>;
 
@@ -4096,6 +4096,20 @@
 			dma-names = "rx", "tx";
 
 			iommus = <&apps_smmu 0x1806 0x0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		slim_qca: slim-ngd@17240000 {
+			compatible = "qcom,sdm845-slim-ngd", "qcom,slim-ngd-v2.1.0";
+			reg = <0 0x17240000 0 0x2c000>;
+			interrupts = <GIC_SPI 291 IRQ_TYPE_LEVEL_HIGH>;
+
+			dmas = <&slimbam_qca 3>, <&slimbam_qca 4>;
+			dma-names = "rx", "tx";
+
+			iommus = <&apps_smmu 0x1813 0x0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -5538,6 +5552,19 @@
 			qcom,ee = <1>;
 			qcom,num-ees = <4>;
 			iommus = <&apps_smmu 0x1806 0x0>;
+		};
+
+		slimbam_qca: dma-controller@17204000 {
+			compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+			qcom,controlled-remotely;
+			reg = <0 0x17204000 0 0x20000>;
+			num-channels = <31>;
+			interrupts = <GIC_SPI 292 IRQ_TYPE_LEVEL_HIGH>;
+			#dma-cells = <1>;
+			qcom,ee = <1>;
+			qcom,num-ees = <2>;
+			iommus = <&apps_smmu 0x1813 0x0>;
+			status = "disabled";
 		};
 
 		timer@17c90000 {
