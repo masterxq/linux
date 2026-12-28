@@ -377,6 +377,8 @@
 /* Input voltage a 5 V source never reaches, and back */
 #define SMB_GUARD_VBUS_MAX_UV				5800000
 #define SMB_GUARD_VBUS_OK_UV				5700000
+/* Capacity in percent charging starts again below the end threshold */
+#define SMB_THRESHOLD_HYST				5
 #define SMB_GUARD_CHARGE_TIME_S				(10 * 3600)
 /* Charge current taken away per cooling state, and what is always left */
 #define SMB_COOLING_STEP_UA				250000
@@ -414,6 +416,7 @@ enum smb_hold {
 	SMB_HOLD_VBAT,		/* battery voltage above the limit of the zone */
 	SMB_HOLD_VBUS,		/* input voltage too high */
 	SMB_HOLD_TIMEOUT,	/* charging took too long, until the next plug-in */
+	SMB_HOLD_THRESHOLD,	/* charged up to the end threshold */
 	SMB_HOLD_SLEEP,		/* nothing to charge or no way to wake up */
 	SMB_HOLD_COUNT
 };
@@ -423,6 +426,7 @@ static const char * const smb_hold_name[SMB_HOLD_COUNT] = {
 	[SMB_HOLD_VBAT] = "battery voltage",
 	[SMB_HOLD_VBUS] = "input voltage",
 	[SMB_HOLD_TIMEOUT] = "charging time",
+	[SMB_HOLD_THRESHOLD] = "charge threshold",
 	[SMB_HOLD_SLEEP] = "system sleep",
 };
 
@@ -443,6 +447,7 @@ struct smb_guard_sample {
 	bool present;
 	bool gauge_ok;
 	int temp;
+	int capacity;
 	int vbat_uv;
 	int vbus_uv;
 };
@@ -485,6 +490,9 @@ struct smb_init_register {
  * @charging:		Charging is enabled
  * @vbat_over:		Checks in a row that found the battery voltage too high
  * @charge_start:	Boot time when charging started, 0 if not charging
+ * @start_threshold:	Charge below this capacity in percent, 0 to follow
+ *			@end_threshold
+ * @end_threshold:	Charge up to this capacity in percent
  * @max_current_ua:	Highest charge current of all zones
  * @cooling_state:	State set by the thermal framework
  */
@@ -524,6 +532,8 @@ struct smb_chip {
 	bool charging;
 	unsigned int vbat_over;
 	time64_t charge_start;
+	int start_threshold;
+	int end_threshold;
 	u32 max_current_ua;
 	unsigned long cooling_state;
 };
@@ -815,7 +825,7 @@ static bool smb_usb_present(struct smb_chip *chip)
 static void smb_guard_sample(struct smb_chip *chip,
 			     struct smb_guard_sample *s)
 {
-	union power_supply_propval temp, vbat;
+	union power_supply_propval temp, vbat, capacity;
 
 	memset(s, 0, sizeof(*s));
 
@@ -827,11 +837,14 @@ static void smb_guard_sample(struct smb_chip *chip,
 				       &temp) &&
 	    !power_supply_get_property(chip->gauge,
 				       POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat) &&
+	    !power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_CAPACITY,
+				       &capacity) &&
 	    temp.intval >= SMB_GUARD_TEMP_MIN &&
 	    temp.intval <= SMB_GUARD_TEMP_MAX) {
 		s->gauge_ok = true;
 		s->temp = temp.intval;
 		s->vbat_uv = vbat.intval;
+		s->capacity = capacity.intval;
 	}
 
 	/* The hardware has its own overvoltage lockout, so a failure is fine */
@@ -898,6 +911,23 @@ static void smb_guard_set_hold(struct smb_chip *chip, enum smb_hold hold,
 	__assign_bit(hold, &chip->holds, on);
 }
 
+/*
+ * Charging stops at the end threshold and starts again below the start
+ * threshold, or SMB_THRESHOLD_HYST below the end if none is set. A cable that
+ * is plugged in between the two does not start charging if a start threshold
+ * is set.
+ */
+static void smb_guard_check_thresholds(struct smb_chip *chip, int capacity)
+{
+	int start = chip->start_threshold ?:
+		    max(chip->end_threshold - SMB_THRESHOLD_HYST, 1);
+
+	if (chip->end_threshold >= 100 || capacity < start)
+		smb_guard_set_hold(chip, SMB_HOLD_THRESHOLD, false);
+	else if (capacity >= chip->end_threshold)
+		smb_guard_set_hold(chip, SMB_HOLD_THRESHOLD, true);
+}
+
 static void smb_guard_check_holds(struct smb_chip *chip,
 				  const struct smb_guard_sample *s, bool sleep)
 {
@@ -908,7 +938,8 @@ static void smb_guard_check_holds(struct smb_chip *chip,
 
 	if (!s->present) {
 		chip->zone = -1;
-		chip->holds = 0;
+		/* Until the first check with a cable */
+		chip->holds = chip->start_threshold ? BIT(SMB_HOLD_THRESHOLD) : 0;
 		chip->vbat_over = 0;
 		chip->charge_start = 0;
 		return;
@@ -933,6 +964,9 @@ static void smb_guard_check_holds(struct smb_chip *chip,
 		else if (s->vbat_uv < zone->voltage_uv - SMB_GUARD_VBAT_UNDER_UV)
 			smb_guard_set_hold(chip, SMB_HOLD_VBAT, false);
 	}
+
+	if (s->gauge_ok)
+		smb_guard_check_thresholds(chip, s->capacity);
 
 	if (s->vbus_uv > SMB_GUARD_VBUS_MAX_UV)
 		smb_guard_set_hold(chip, SMB_HOLD_VBUS, true);
@@ -1067,16 +1101,16 @@ static void smb_guard_log(struct smb_chip *chip,
 	} else if (chip->holds) {
 		hold = __ffs(chip->holds);
 		if (s->gauge_ok)
-			dev_info(chip->dev, "charging off (%s): battery %d mC, %d mV\n",
+			dev_info(chip->dev, "charging off (%s): battery %d mC, %d mV, %d %%\n",
 				 smb_hold_name[hold], s->temp * 100,
-				 s->vbat_uv / 1000);
+				 s->vbat_uv / 1000, s->capacity);
 		else
 			dev_warn(chip->dev, "charging off: cannot read the battery gauge\n");
 	} else if (chip->charging) {
 		limits = smb_guard_limits(chip);
-		dev_info(chip->dev, "charging with up to %u mA, %u mV: battery %d mC, %d mV\n",
+		dev_info(chip->dev, "charging with up to %u mA, %u mV: battery %d mC, %d mV, %d %%\n",
 			 limits.current_ua / 1000, limits.voltage_uv / 1000,
-			 s->temp * 100, s->vbat_uv / 1000);
+			 s->temp * 100, s->vbat_uv / 1000, s->capacity);
 	}
 }
 
@@ -1133,6 +1167,111 @@ static void smb_guard_kick(struct smb_chip *chip)
 	/* Pairs with the release at the end of smb_probe() */
 	if (smp_load_acquire(&chip->guard_ready))
 		mod_delayed_work(system_freezable_wq, &chip->guard_work, 0);
+}
+
+/*
+ * The charge thresholds belong to the battery, so they show up as properties
+ * of the gauge.
+ */
+static const enum power_supply_property smb_battery_properties[] = {
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+};
+
+static int smb_battery_get_property(struct power_supply *psy,
+				    const struct power_supply_ext *ext,
+				    void *data, enum power_supply_property psp,
+				    union power_supply_propval *val)
+{
+	struct smb_chip *chip = data;
+
+	guard(mutex)(&chip->guard_lock);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = chip->start_threshold;
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = chip->end_threshold;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * User space sets the two thresholds one after the other in either order. A
+ * value that crosses the other threshold therefore resets that one to its
+ * default (start 0, end 100) instead of failing.
+ */
+static int smb_battery_set_property(struct power_supply *psy,
+				    const struct power_supply_ext *ext,
+				    void *data, enum power_supply_property psp,
+				    const union power_supply_propval *val)
+{
+	struct smb_chip *chip = data;
+
+	scoped_guard(mutex, &chip->guard_lock) {
+		switch (psp) {
+		case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+			if (val->intval < 0 || val->intval >= 100)
+				return -EINVAL;
+			chip->start_threshold = val->intval;
+			if (chip->end_threshold <= chip->start_threshold)
+				chip->end_threshold = 100;
+			break;
+		case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+			if (val->intval < 1 || val->intval > 100)
+				return -EINVAL;
+			chip->end_threshold = val->intval;
+			if (chip->start_threshold >= chip->end_threshold)
+				chip->start_threshold = 0;
+			break;
+		default:
+			return -EINVAL;
+		}
+	}
+
+	smb_guard_kick(chip);
+
+	return 0;
+}
+
+static int smb_battery_property_is_writeable(struct power_supply *psy,
+					     const struct power_supply_ext *ext,
+					     void *data,
+					     enum power_supply_property psp)
+{
+	return true;
+}
+
+static const struct power_supply_ext smb_battery_ext = {
+	.name = "qcom-smbx-charger",
+	.properties = smb_battery_properties,
+	.num_properties = ARRAY_SIZE(smb_battery_properties),
+	.get_property = smb_battery_get_property,
+	.set_property = smb_battery_set_property,
+	.property_is_writeable = smb_battery_property_is_writeable,
+};
+
+static void smb_battery_ext_unregister(void *data)
+{
+	struct smb_chip *chip = data;
+
+	power_supply_unregister_extension(chip->gauge, &smb_battery_ext);
+}
+
+static int smb_battery_ext_register(struct smb_chip *chip)
+{
+	int rc;
+
+	rc = power_supply_register_extension(chip->gauge, &smb_battery_ext,
+					     chip->dev, chip);
+	if (rc)
+		return rc;
+
+	return devm_add_action_or_reset(chip->dev, smb_battery_ext_unregister,
+					chip);
 }
 
 static int smb_cooling_get_max(struct thermal_cooling_device *cdev,
@@ -1766,6 +1905,7 @@ static int smb_guard_init(struct smb_chip *chip)
 	INIT_DELAYED_WORK(&chip->guard_work, smb_guard_work);
 	alarm_init(&chip->guard_alarm, ALARM_BOOTTIME, smb_guard_alarm);
 	chip->zone = -1;
+	chip->end_threshold = 100;
 
 	rc = smb_guard_parse_zones(chip);
 	if (!rc && !chip->zones)
@@ -1992,6 +2132,11 @@ skip_float_voltage:
 		if (rc)
 			return dev_err_probe(chip->dev, rc,
 					     "Couldn't register the cooling device\n");
+
+		rc = smb_battery_ext_register(chip);
+		if (rc)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't add the charge thresholds\n");
 	}
 
 	/* Under the guard this disables charging again when we unbind */
@@ -2028,7 +2173,7 @@ static void smb_shutdown(struct platform_device *pdev)
 
 	guard(mutex)(&chip->guard_lock);
 	smb_guard_set_charging(chip, false);
-	if (!chip->holds &&
+	if ((!smb_usb_present(chip) || !chip->holds) &&
 	    smb_guard_set_limits(chip, &chip->idle_limits) >= 0)
 		smb_guard_set_charging(chip, true);
 }
