@@ -172,14 +172,9 @@ static void nci_core_init_rsp_packet(struct nci_dev *ndev, const struct sk_buff 
 		 ndev->nfcc_features);
 	pr_debug("num_supported_rf_interfaces %d\n",
 		 ndev->num_supported_rf_interfaces);
-	pr_debug("supported_rf_interfaces[0] 0x%x\n",
-		 ndev->supported_rf_interfaces[0]);
-	pr_debug("supported_rf_interfaces[1] 0x%x\n",
-		 ndev->supported_rf_interfaces[1]);
-	pr_debug("supported_rf_interfaces[2] 0x%x\n",
-		 ndev->supported_rf_interfaces[2]);
-	pr_debug("supported_rf_interfaces[3] 0x%x\n",
-		 ndev->supported_rf_interfaces[3]);
+	pr_debug("supported_rf_interfaces %*ph\n",
+		 ndev->num_supported_rf_interfaces,
+		 ndev->supported_rf_interfaces);
 	pr_debug("max_logical_connections %d\n",
 		 ndev->max_logical_connections);
 	pr_debug("max_routing_table_size %d\n",

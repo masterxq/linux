@@ -90,7 +90,7 @@ struct nci_ops {
 	size_t n_core_ops;
 };
 
-#define NCI_MAX_SUPPORTED_RF_INTERFACES		4
+#define NCI_MAX_SUPPORTED_RF_INTERFACES		16
 #define NCI_MAX_DISCOVERED_TARGETS		10
 #define NCI_MAX_NUM_NFCEE   255
 #define NCI_MAX_CONN_ID		7
