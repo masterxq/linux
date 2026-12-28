@@ -25,6 +25,7 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/thermal.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -377,6 +378,9 @@
 #define SMB_GUARD_VBUS_MAX_UV				5800000
 #define SMB_GUARD_VBUS_OK_UV				5700000
 #define SMB_GUARD_CHARGE_TIME_S				(10 * 3600)
+/* Charge current taken away per cooling state, and what is always left */
+#define SMB_COOLING_STEP_UA				250000
+#define SMB_COOLING_MIN_UA				500000
 /* Time to detect the source before the system may sleep again */
 #define SMB_PLUGIN_AWAKE_MS				5000
 /* clang-format on */
@@ -481,6 +485,8 @@ struct smb_init_register {
  * @charging:		Charging is enabled
  * @vbat_over:		Checks in a row that found the battery voltage too high
  * @charge_start:	Boot time when charging started, 0 if not charging
+ * @max_current_ua:	Highest charge current of all zones
+ * @cooling_state:	State set by the thermal framework
  */
 struct smb_chip {
 	struct device *dev;
@@ -518,6 +524,8 @@ struct smb_chip {
 	bool charging;
 	unsigned int vbat_over;
 	time64_t charge_start;
+	u32 max_current_ua;
+	unsigned long cooling_state;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -983,6 +991,18 @@ static int smb_guard_set_limits(struct smb_chip *chip,
 	return current_rc || voltage_rc;
 }
 
+/* The limits of the current zone, with the charge current the cooling leaves */
+static struct smb_zone smb_guard_limits(struct smb_chip *chip)
+{
+	struct smb_zone limits = chip->zones[chip->zone];
+	u32 cooled_ua = chip->max_current_ua -
+			chip->cooling_state * SMB_COOLING_STEP_UA;
+
+	limits.current_ua = min(limits.current_ua, cooled_ua);
+
+	return limits;
+}
+
 /*
  * Bring the hardware in line with the zone and the holds. This runs on every
  * check, so a register that changed behind the driver is restored.
@@ -991,6 +1011,7 @@ static int smb_guard_apply(struct smb_chip *chip, bool present, bool expected)
 {
 	bool on = present && !chip->holds;
 	int src, limits, enable;
+	struct smb_zone want;
 
 	lockdep_assert_held(&chip->guard_lock);
 
@@ -1010,7 +1031,8 @@ static int smb_guard_apply(struct smb_chip *chip, bool present, bool expected)
 		goto err;
 	}
 
-	limits = smb_guard_set_limits(chip, &chip->zones[chip->zone]);
+	want = smb_guard_limits(chip);
+	limits = smb_guard_set_limits(chip, &want);
 	if (limits < 0) {
 		enable = limits;
 		goto err;
@@ -1037,7 +1059,7 @@ err:
 static void smb_guard_log(struct smb_chip *chip,
 			  const struct smb_guard_sample *s)
 {
-	const struct smb_zone *zone;
+	struct smb_zone limits;
 	unsigned int hold;
 
 	if (!s->present) {
@@ -1051,9 +1073,9 @@ static void smb_guard_log(struct smb_chip *chip,
 		else
 			dev_warn(chip->dev, "charging off: cannot read the battery gauge\n");
 	} else if (chip->charging) {
-		zone = &chip->zones[chip->zone];
+		limits = smb_guard_limits(chip);
 		dev_info(chip->dev, "charging with up to %u mA, %u mV: battery %d mC, %d mV\n",
-			 zone->current_ua / 1000, zone->voltage_uv / 1000,
+			 limits.current_ua / 1000, limits.voltage_uv / 1000,
 			 s->temp * 100, s->vbat_uv / 1000);
 	}
 }
@@ -1111,6 +1133,74 @@ static void smb_guard_kick(struct smb_chip *chip)
 	/* Pairs with the release at the end of smb_probe() */
 	if (smp_load_acquire(&chip->guard_ready))
 		mod_delayed_work(system_freezable_wq, &chip->guard_work, 0);
+}
+
+static int smb_cooling_get_max(struct thermal_cooling_device *cdev,
+			       unsigned long *state)
+{
+	struct smb_chip *chip = cdev->devdata;
+
+	*state = 0;
+	if (chip->max_current_ua > SMB_COOLING_MIN_UA)
+		*state = (chip->max_current_ua - SMB_COOLING_MIN_UA) /
+			 SMB_COOLING_STEP_UA;
+
+	return 0;
+}
+
+static int smb_cooling_get_cur(struct thermal_cooling_device *cdev,
+			       unsigned long *state)
+{
+	struct smb_chip *chip = cdev->devdata;
+
+	*state = READ_ONCE(chip->cooling_state);
+
+	return 0;
+}
+
+static int smb_cooling_set_cur(struct thermal_cooling_device *cdev,
+			       unsigned long state)
+{
+	struct smb_chip *chip = cdev->devdata;
+	unsigned long max;
+
+	smb_cooling_get_max(cdev, &max);
+	if (state > max)
+		return -EINVAL;
+
+	guard(mutex)(&chip->guard_lock);
+
+	if (state == chip->cooling_state)
+		return 0;
+
+	WRITE_ONCE(chip->cooling_state, state);
+	dev_dbg(chip->dev, "cooling state %lu\n", state);
+
+	/* Otherwise the guard takes it when charging starts */
+	if (!chip->charging)
+		return 0;
+
+	return smb_guard_apply(chip, true, true);
+}
+
+static const struct thermal_cooling_device_ops smb_cooling_ops = {
+	.get_max_state = smb_cooling_get_max,
+	.get_cur_state = smb_cooling_get_cur,
+	.set_cur_state = smb_cooling_set_cur,
+};
+
+static int smb_cooling_init(struct smb_chip *chip)
+{
+	struct thermal_cooling_device *cdev;
+
+	if (!device_property_present(chip->dev, "#cooling-cells"))
+		return 0;
+
+	cdev = devm_thermal_of_cooling_device_register(chip->dev, 0,
+						       chip->chg_psy->desc->name,
+						       chip, &smb_cooling_ops);
+
+	return PTR_ERR_OR_ZERO(cdev);
 }
 
 /* The alarm only has to wake the system up, smb_resume() does the check */
@@ -1654,6 +1744,7 @@ static int smb_guard_limit_zones(struct smb_chip *chip)
 		z->current_ua = min_t(u32, z->current_ua,
 				      info->constant_charge_current_max_ua);
 		z->voltage_uv = min_t(u32, z->voltage_uv, voltage_uv);
+		chip->max_current_ua = max(chip->max_current_ua, z->current_ua);
 		idle->current_ua = min(idle->current_ua, z->current_ua);
 		idle->voltage_uv = min(idle->voltage_uv, z->voltage_uv);
 	}
@@ -1895,6 +1986,13 @@ skip_float_voltage:
 	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc, "Couldn't set wake irq\n");
+
+	if (chip->zones) {
+		rc = smb_cooling_init(chip);
+		if (rc)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't register the cooling device\n");
+	}
 
 	/* Under the guard this disables charging again when we unbind */
 	if (!chip->zones)
