@@ -1005,6 +1005,8 @@ static const struct venus_resources sdm845_res = {
 	.vmem_size = 0,
 	.vmem_addr = 0,
 	.dma_mask = 0xe0000000 - 1,
+	/* the firmware decodes MPEG-2 to compressed (UBWC) buffers only */
+	.dec_codec_blacklist = HFI_VIDEO_CODEC_MPEG2,
 	.fwname = "qcom/venus-5.2/venus.mbn",
 };
 
@@ -1032,6 +1034,8 @@ static const struct venus_resources sdm845_res_v2 = {
 	.vmem_size = 0,
 	.vmem_addr = 0,
 	.dma_mask = 0xe0000000 - 1,
+	/* the firmware decodes MPEG-2 to compressed (UBWC) buffers only */
+	.dec_codec_blacklist = HFI_VIDEO_CODEC_MPEG2,
 	.cp_start = 0,
 	.cp_size = 0x70800000,
 	.cp_nonpixel_start = 0x1000000,
