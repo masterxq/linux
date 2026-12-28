@@ -416,7 +416,8 @@ static int vfe170_disable(struct vfe_line *line)
 		return vfe_disable(line);
 
 	/* Without another line there is a reset that clears the bus */
-	vfe170_isp_drain(vfe, vfe->stream_count > 1);
+	vfe170_isp_drain(vfe, vfe->stream_count > 1 &&
+			      !line->video_out.suspended);
 	ret = vfe_disable(line);
 	vfe170_isp_stopped(vfe);
 
@@ -542,6 +543,7 @@ static const struct vfe_isr_ops vfe_isr_ops_170 = {
 static const struct camss_video_ops vfe_video_ops_170 = {
 	.queue_buffer = vfe_queue_buffer_v2,
 	.flush_buffers = vfe_flush_buffers,
+	.requeue_buffers = vfe_requeue_buffers,
 };
 
 static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)

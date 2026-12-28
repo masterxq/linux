@@ -602,7 +602,7 @@ int vfe_enable_output_v2(struct vfe_line *line)
 
 	output->state = VFE_OUTPUT_ON;
 
-	output->sequence = 0;
+	output->sequence = line->video_out.sequence;
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
@@ -868,7 +868,6 @@ static void vfe_init_outputs(struct vfe_device *vfe)
 		output->state = VFE_OUTPUT_OFF;
 		output->buf[0] = NULL;
 		output->buf[1] = NULL;
-		INIT_LIST_HEAD(&output->pending_bufs);
 	}
 }
 
@@ -997,9 +996,11 @@ static void vfe_disable_output(struct vfe_line *line)
 	 * Without another active line the whole VFE is reset afterwards. With
 	 * one, the write masters have to consume the addresses they were given,
 	 * which stay in their queue and shift all later frames otherwise, and
-	 * the stop has to be latched before the buffers are given back.
+	 * the stop has to be latched before the buffers are given back. For a
+	 * system sleep all lines stop and the driver keeps the buffers.
 	 */
-	drain = vfe->stream_count > 1 && ops == &vfe_ops_170 && !vfe->failed;
+	drain = vfe->stream_count > 1 && ops == &vfe_ops_170 && !vfe->failed &&
+		!line->video_out.suspended;
 	if (drain) {
 		reinit_completion(&output->reg_update);
 		output->state = VFE_OUTPUT_STOPPING;
@@ -1437,6 +1438,39 @@ int vfe_flush_buffers(struct camss_video *vid,
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	return 0;
+}
+
+void vfe_requeue_buffers(struct camss_video *vid)
+{
+	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_output *output = &line->output;
+	struct camss_buffer *done;
+	unsigned long flags;
+	unsigned int first;
+	int i;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+
+	/* The buffer being filled comes before the next one */
+	first = vfe->ops_gen1 ? output->gen1.active_buf : 0;
+	for (i = 1; i >= 0; i--) {
+		struct camss_buffer **buf = &output->buf[first ^ i];
+
+		if (*buf)
+			list_add(&(*buf)->queue, &output->pending_bufs);
+		*buf = NULL;
+	}
+
+	/* This one has been filled already */
+	done = output->last_buffer;
+	output->last_buffer = NULL;
+	vid->sequence = output->sequence;
+
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (done)
+		vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
 }
 
 /*
@@ -2199,6 +2233,7 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 		l->id = i;
 		init_completion(&l->output.sof);
 		init_completion(&l->output.reg_update);
+		INIT_LIST_HEAD(&l->output.pending_bufs);
 
 		if (i == VFE_LINE_PIX && !res->vfe.is_lite) {
 			l->nformats = res->vfe.formats_pix->nformats;

@@ -228,7 +228,7 @@ static int vfe_enable_output(struct vfe_line *line)
 		break;
 	}
 
-	output->sequence = 0;
+	output->sequence = line->video_out.sequence;
 	output->gen1.wait_sof = 0;
 	output->wait_reg_update = 0;
 	reinit_completion(&output->sof);
@@ -740,4 +740,5 @@ const struct vfe_isr_ops vfe_isr_ops_gen1 = {
 const struct camss_video_ops vfe_video_ops_gen1 = {
 	.queue_buffer = vfe_queue_buffer,
 	.flush_buffers = vfe_flush_buffers,
+	.requeue_buffers = vfe_requeue_buffers,
 };

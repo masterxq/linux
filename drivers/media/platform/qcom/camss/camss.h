@@ -134,6 +134,7 @@ struct camss {
 	void __iomem *csid_wrapper_base;
 	atomic_t ref_count;
 	struct mutex stream_lock; /* start and stop of the pipelines */
+	struct list_head streams; /* running streams, in the order of their start */
 	int genpd_num;
 	struct device *genpd;
 	struct device_link *genpd_link;

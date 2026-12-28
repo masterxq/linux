@@ -214,6 +214,15 @@ struct camss_buffer *vfe_buf_get_pending(struct vfe_output *output);
 int vfe_flush_buffers(struct camss_video *vid, enum vb2_buffer_state state);
 
 /*
+ * vfe_requeue_buffers - Take back the buffers of a stopped stream
+ * @vid: Video device structure
+ *
+ * The buffers given to the hardware are the first ones of the next start, which
+ * continues with the number of the next frame.
+ */
+void vfe_requeue_buffers(struct camss_video *vid);
+
+/*
  * vfe_isr_comp_done - Process composite image done interrupt
  * @vfe: VFE Device
  * @comp: Composite image id

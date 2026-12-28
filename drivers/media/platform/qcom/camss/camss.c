@@ -5408,6 +5408,7 @@ static int camss_probe(struct platform_device *pdev)
 
 	atomic_set(&camss->ref_count, 0);
 	mutex_init(&camss->stream_lock);
+	INIT_LIST_HEAD(&camss->streams);
 	camss->dev = dev;
 	platform_set_drvdata(pdev, camss);
 
@@ -5841,7 +5842,25 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * The sensors and their bus may be suspended before and resumed after this
+ * device. Stop and start the streams while all devices are functional.
+ */
+static int camss_pm_prepare(struct device *dev)
+{
+	msm_video_suspend(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+static void camss_pm_complete(struct device *dev)
+{
+	msm_video_resume(dev_get_drvdata(dev));
+}
+
 static const struct dev_pm_ops camss_pm_ops = {
+	.prepare = pm_sleep_ptr(camss_pm_prepare),
+	.complete = pm_sleep_ptr(camss_pm_complete),
 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(camss_runtime_suspend, camss_runtime_resume, NULL)

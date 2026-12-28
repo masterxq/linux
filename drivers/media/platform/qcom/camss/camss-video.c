@@ -371,7 +371,10 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		goto error;
 
 	mutex_lock(&video->camss->stream_lock);
+	video->sequence = 0;
 	ret = video_start_subdevs(video);
+	if (!ret)
+		list_add_tail(&video->stream, &video->camss->streams);
 	mutex_unlock(&video->camss->stream_lock);
 	if (ret < 0)
 		goto error;
@@ -392,7 +395,10 @@ static void video_stop_streaming(struct vb2_queue *q)
 	struct camss_video *video = vb2_get_drv_priv(q);
 
 	mutex_lock(&video->camss->stream_lock);
-	video_stop_subdevs(video, NULL);
+	if (!video->suspended) {
+		video_stop_subdevs(video, NULL);
+		list_del(&video->stream);
+	}
 	mutex_unlock(&video->camss->stream_lock);
 
 	video_device_pipeline_stop(&video->vdev);
@@ -405,7 +411,80 @@ static void video_unprepare_streaming(struct vb2_queue *q)
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
 
-	v4l2_pipeline_pm_put(&vdev->entity);
+	if (!video->suspended)
+		v4l2_pipeline_pm_put(&vdev->entity);
+	video->suspended = false;
+}
+
+/*
+ * msm_video_suspend - Stop all streams for a system sleep
+ * @camss: CAMSS device
+ *
+ * The queues keep streaming and the driver keeps the buffers. Called with user
+ * space frozen, while the sensors can still be accessed.
+ */
+void msm_video_suspend(struct camss *camss)
+{
+	struct camss_video *video;
+
+	mutex_lock(&camss->stream_lock);
+
+	list_for_each_entry_reverse(video, &camss->streams, stream) {
+		video->suspended = true;
+		video_stop_subdevs(video, NULL);
+		video->ops->requeue_buffers(video);
+	}
+
+	list_for_each_entry_reverse(video, &camss->streams, stream)
+		v4l2_pipeline_pm_put(&video->vdev.entity);
+
+	mutex_unlock(&camss->stream_lock);
+}
+
+static int video_resume(struct camss_video *video)
+{
+	int ret;
+
+	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
+	if (ret < 0)
+		return ret;
+
+	ret = video_start_subdevs(video);
+	if (ret < 0)
+		v4l2_pipeline_pm_put(&video->vdev.entity);
+
+	return ret;
+}
+
+/*
+ * msm_video_resume - Start all streams again that msm_video_suspend() stopped
+ * @camss: CAMSS device
+ *
+ * A stream that does not start reports an error to user space, which has to
+ * stop it.
+ */
+void msm_video_resume(struct camss *camss)
+{
+	struct camss_video *video, *tmp;
+	int ret;
+
+	mutex_lock(&camss->stream_lock);
+
+	list_for_each_entry_safe(video, tmp, &camss->streams, stream) {
+		ret = video_resume(video);
+		if (!ret) {
+			video->suspended = false;
+			continue;
+		}
+
+		dev_err(camss->dev, "Failed to restart %s: %d\n",
+			video->vdev.name, ret);
+		list_del(&video->stream);
+		vb2_queue_error(&video->vb2_q);
+		video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
+	}
+
+	mutex_unlock(&camss->stream_lock);
 }
 
 static const struct vb2_ops msm_video_vb2_q_ops = {

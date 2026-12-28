@@ -2074,17 +2074,22 @@ static void isp_configure(struct vfe170_isp *isp)
  * vfe170_isp_start - Set up the pipeline for a new stream
  * @line: PIX line
  *
- * Starts with neutral settings and the first parameters queued so far.
+ * Starts with neutral settings, or the last ones after a system sleep, and the
+ * first parameters queued so far.
  */
 void vfe170_isp_start(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe170_isp *isp = vfe->isp;
+	u32 sequence = line->video_out.sequence;
+	enum isp_block_state last[ISP_NUM_BLOCKS];
 	struct isp_params_buffer *buf;
 	unsigned long flags;
 	unsigned int i;
 
 	mutex_lock(&isp->apply_lock);
+
+	memcpy(last, isp->block_state, sizeof(last));
 
 	isp->phase_map_valid = false;
 	bitmap_zero(isp->reg_valid, ISP_NUM_REGS);
@@ -2092,8 +2097,14 @@ void vfe170_isp_start(struct vfe_line *line)
 	memset(isp->block_state, 0, sizeof(isp->block_state));
 
 	isp_configure(isp);
-	for (i = 0; i < ARRAY_SIZE(isp_blocks); i++)
-		isp_apply_default(isp, i);
+	for (i = 0; i < ARRAY_SIZE(isp_blocks); i++) {
+		if (line->video_out.suspended && last[i] == ISP_BLOCK_PARAMS) {
+			isp_blocks[i].apply(isp, isp->block_params[i]);
+			isp->block_state[i] = ISP_BLOCK_PARAMS;
+		} else {
+			isp_apply_default(isp, i);
+		}
+	}
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	buf = isp_first_params(isp);
@@ -2107,12 +2118,12 @@ void vfe170_isp_start(struct vfe_line *line)
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
-	isp->sequence = ~0;
+	isp->sequence = sequence - 1;
 	isp->frame_over = true;
 	isp->frame_ended = false;
 	isp->epoch_to_eof = 0;
 	reinit_completion(&isp->drained);
-	isp_finish_params(isp, 0);
+	isp_finish_params(isp, sequence);
 
 	isp_stats_wm_start(isp);
 	isp->streaming = true;
@@ -2194,6 +2205,7 @@ void vfe170_isp_stopped(struct vfe_device *vfe)
 		list_add(&isp->params_buf->queue, &isp->params.pending);
 	isp->params_buf = NULL;
 	isp->params_ready = false;
+	isp->line->output.sequence = isp->sequence + 1;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
 
