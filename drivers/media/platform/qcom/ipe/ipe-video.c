@@ -472,8 +472,12 @@ static void recover(struct ipe *ipe)
 		finish_job(ipe, &ipe->jobs[i], ipe->jobs[i].cookie,
 			   VB2_BUF_STATE_ERROR);
 
-	ret = ipe_power_on(ipe);
-	if (ret) {
+	/* Runtime PM thinks that it is off if the system has failed to resume it */
+	if (pm_runtime_status_suspended(ipe->dev))
+		ret = pm_runtime_resume(ipe->dev);
+	else
+		ret = ipe_power_on(ipe);
+	if (ret < 0) {
 		dev_err(ipe->dev, "restart fails: %d\n", ret);
 		return;
 	}
@@ -578,7 +582,8 @@ void ipe_video_suspend(struct ipe *ipe)
 	cancel_delayed_work_sync(&ipe->watchdog);
 }
 
-void ipe_video_resume(struct ipe *ipe)
+/* With @failed the work tries to start the firmware again */
+void ipe_video_resume(struct ipe *ipe, bool failed)
 {
 	int i;
 
@@ -588,7 +593,7 @@ void ipe_video_resume(struct ipe *ipe)
 			   VB2_BUF_STATE_ERROR);
 	scoped_guard(spinlock_irqsave, &ipe->lock) {
 		ipe->suspended = false;
-		ipe->failed = false;
+		ipe->failed = failed;
 	}
 	queue_work(ipe->wq, &ipe->work);
 }

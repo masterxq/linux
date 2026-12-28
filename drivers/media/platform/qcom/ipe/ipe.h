@@ -128,7 +128,7 @@ void ipe_video_frame_done(struct ipe *ipe, u32 cookie, int error);
 void ipe_video_failed(struct ipe *ipe);
 void ipe_video_powered_off(struct ipe *ipe);
 void ipe_video_suspend(struct ipe *ipe);
-void ipe_video_resume(struct ipe *ipe);
+void ipe_video_resume(struct ipe *ipe, bool failed);
 
 int ipe_power_on(struct ipe *ipe);
 void ipe_power_off(struct ipe *ipe);

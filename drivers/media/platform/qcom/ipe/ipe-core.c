@@ -225,7 +225,7 @@ static int ipe_suspend(struct device *dev)
 	ipe_video_suspend(ipe);
 	ret = pm_runtime_force_suspend(dev);
 	if (ret)
-		ipe_video_resume(ipe);
+		ipe_video_resume(ipe, false);
 	return ret;
 }
 
@@ -234,10 +234,8 @@ static int ipe_resume(struct device *dev)
 	int ret;
 
 	ret = pm_runtime_force_resume(dev);
-	if (ret)
-		return ret;
-	ipe_video_resume(dev_get_drvdata(dev));
-	return 0;
+	ipe_video_resume(dev_get_drvdata(dev), ret);
+	return ret;
 }
 
 static const struct dev_pm_ops ipe_pm_ops = {
