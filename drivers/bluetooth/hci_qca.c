@@ -2063,8 +2063,13 @@ retry:
 		hu->hdev->hw_error = qca_hw_error;
 		hu->hdev->reset = qca_reset;
 		if (hu->serdev) {
-			if (device_can_wakeup(hu->serdev->ctrl->host))
+			if (device_can_wakeup(hu->serdev->ctrl->host)) {
 				hu->hdev->wakeup = qca_wakeup;
+				/* Stays powered and serves its links alone */
+				if (soc_type == QCA_WCN3990)
+					hci_set_quirk(hdev,
+						      HCI_QUIRK_KEEP_LINKS_ON_SUSPEND);
+			}
 		}
 	} else if (ret == -ENOENT) {
 		/* No patch/nvm-config found, run with original fw/config */
