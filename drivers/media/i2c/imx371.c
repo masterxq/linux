@@ -1402,6 +1402,8 @@ static void imx371_remove(struct i2c_client *client)
 }
 
 static const struct dev_pm_ops imx371_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(imx371_power_off, imx371_power_on, NULL)
 };
 
