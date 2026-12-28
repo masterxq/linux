@@ -671,6 +671,12 @@ static void nci_nfcee_discover_req(struct nci_dev *ndev, const void *opt)
 	struct nci_nfcee_discover_cmd cmd;
 	__u8 action = (unsigned long)opt;
 
+	/* The discovery action is gone in NCI 2.0, the command has no payload */
+	if (ndev->nci_ver & NCI_VER_2_MASK) {
+		nci_send_cmd(ndev, NCI_OP_NFCEE_DISCOVER_CMD, 0, NULL);
+		return;
+	}
+
 	cmd.discovery_action = action;
 
 	nci_send_cmd(ndev, NCI_OP_NFCEE_DISCOVER_CMD, 1, &cmd);
@@ -679,6 +685,11 @@ static void nci_nfcee_discover_req(struct nci_dev *ndev, const void *opt)
 int nci_nfcee_discover(struct nci_dev *ndev, u8 action)
 {
 	unsigned long opt = action;
+
+	/* NCI 2.0 can only start a discovery, not disable it */
+	if ((ndev->nci_ver & NCI_VER_2_MASK) &&
+	    action != NCI_NFCEE_DISCOVERY_ACTION_ENABLE)
+		return -EOPNOTSUPP;
 
 	return __nci_request(ndev, nci_nfcee_discover_req, (void *)opt,
 				msecs_to_jiffies(NCI_CMD_TIMEOUT));
