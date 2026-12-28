@@ -259,10 +259,11 @@ static int set_flash_module_en(struct qcom_flash_led *led, bool en)
  */
 static int qcom_flash_read_battery_limit(struct qcom_flash_data *flash_data, u32 *limit_ma)
 {
-	union power_supply_propval volt, curr;
+	union power_supply_propval volt, curr, temp;
+	struct power_supply_battery_info *info;
 	s64 volt_uv, load_ua = 0, avail_ua;
 	struct power_supply *psy;
-	int res_uohm = 0, rc;
+	int res_uohm = 0, percent, rc;
 
 	if (!IS_ENABLED(CONFIG_POWER_SUPPLY))
 		return -EOPNOTSUPP;
@@ -275,8 +276,19 @@ static int qcom_flash_read_battery_limit(struct qcom_flash_data *flash_data, u32
 	rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &volt);
 	if (!rc)
 		rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &curr);
-	if (psy->battery_info)
-		res_uohm = psy->battery_info->factory_internal_resistance_uohm;
+	info = psy->battery_info;
+	if (info)
+		res_uohm = info->factory_internal_resistance_uohm;
+	/* The resistance rises a lot in the cold */
+	if (!rc && res_uohm > 0 && info->resist_table_size > 0) {
+		rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP, &temp);
+		if (!rc) {
+			percent = power_supply_temp2resist_simple(info->resist_table,
+								  info->resist_table_size,
+								  temp.intval / 10);
+			res_uohm = mult_frac(res_uohm, percent, 100);
+		}
+	}
 	power_supply_put(psy);
 	if (rc)
 		return rc;
