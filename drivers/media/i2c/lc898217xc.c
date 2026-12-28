@@ -134,9 +134,11 @@ static int lc898217xc_set_ctrl(struct v4l2_ctrl *ctrl)
 
 	/*
 	 * While powered off the value is only kept in the control; runtime
-	 * resume writes it.
+	 * resume writes it. Without a user the actuator stays powered until
+	 * the autosuspend delay is over, and there is no resume if a user
+	 * comes back before that.
 	 */
-	if (!pm_runtime_get_if_in_use(dev))
+	if (pm_runtime_get_if_active(dev) <= 0)
 		return 0;
 
 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
