@@ -9,8 +9,10 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mfd/syscon.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 
 #include <drm/drm_print.h>
 
@@ -111,6 +113,25 @@ void panfrost_gpu_amlogic_quirk(struct panfrost_device *pfdev)
 	 */
 	gpu_write(pfdev, GPU_PWR_KEY, GPU_PWR_KEY_UNLOCK);
 	gpu_write(pfdev, GPU_PWR_OVERRIDE1, 0xfff | (0x20 << 16));
+}
+
+#define MFGCFG_TIMESTAMP		0x130
+#define   MFGCFG_TIMESTAMP_EN		BIT(0)
+
+void panfrost_gpu_mt6785_quirk(struct panfrost_device *pfdev)
+{
+	if (!pfdev->mfgcfg)
+		pfdev->mfgcfg = syscon_regmap_lookup_by_compatible("mediatek,mt6785-mfgcfg");
+	if (IS_ERR(pfdev->mfgcfg)) {
+		dev_warn_once(pfdev->base.dev, "no MFGCFG registers, GPU timestamps stay at 0\n");
+		return;
+	}
+
+	/*
+	 * The counter behind GPU_TIMESTAMP is part of the MFG power domain. It
+	 * is stopped after power-up and starts at 0 every time.
+	 */
+	regmap_write(pfdev->mfgcfg, MFGCFG_TIMESTAMP, MFGCFG_TIMESTAMP_EN);
 }
 
 static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)

@@ -114,6 +114,12 @@ struct panfrost_compatible {
 	/* Only required if num_pm_domains > 1. */
 	const char * const *pm_domain_names;
 
+	/*
+	 * Rate of the counter behind GPU_TIMESTAMP in Hz, 0 if it is the one of
+	 * the architected timer.
+	 */
+	u32 timestamp_rate;
+
 	/* Vendor implementation quirks callback */
 	void (*vendor_quirk)(struct panfrost_device *pfdev);
 
@@ -151,6 +157,8 @@ struct panfrost_device {
 	struct device_link *pm_domain_links[MAX_PM_DOMAINS];
 	/* runtime PM link to the provider of the core clock */
 	struct device_link *clk_provider_link;
+	/* MFGCFG registers of MediaTek SoCs, NULL if not used */
+	struct regmap *mfgcfg;
 	bool coherent;
 
 	struct panfrost_features features;

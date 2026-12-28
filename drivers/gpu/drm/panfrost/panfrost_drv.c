@@ -48,7 +48,12 @@ static int panfrost_ioctl_query_timestamp(struct panfrost_device *pfdev,
 		panfrost_cycle_counter_put(pfdev);
 	}
 
-	pm_runtime_put(pfdev->base.dev);
+	/*
+	 * The timestamp may be compared with one that a job writes soon after.
+	 * Some counters restart with the power of the GPU, so do not let it go
+	 * off early.
+	 */
+	pm_runtime_put_autosuspend(pfdev->base.dev);
 	return 0;
 }
 
@@ -107,6 +112,10 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 		break;
 
 	case DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY:
+		if (pfdev->comp->timestamp_rate) {
+			param->value = pfdev->comp->timestamp_rate;
+			break;
+		}
 #ifdef CONFIG_ARM_ARCH_TIMER
 		param->value = arch_timer_get_cntfrq();
 #else
@@ -1107,6 +1116,8 @@ static const struct panfrost_compatible mediatek_mt6785_data = {
 	.pm_domain_names = mediatek_pm_domains,
 	.pm_features = BIT(GPU_PM_RT) | BIT(GPU_PM_RT_CLK_UNPREPARE) |
 		       BIT(GPU_PM_RT_OPP_OFF),
+	.timestamp_rate = 26000000,
+	.vendor_quirk = panfrost_gpu_mt6785_quirk,
 };
 
 /*
