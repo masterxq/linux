@@ -1090,6 +1090,14 @@
 	dai@5 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA6>;
 	};
+
+	dai@6 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA7>;
+	};
+
+	dai@7 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA8>;
+	};
 };
 
 &q6voicedai {
@@ -1134,6 +1142,32 @@
 &slpi_pas {
 	firmware-name = "qcom/sdm845/OnePlus/enchilada/slpi.mbn";
 
+	status = "okay";
+};
+
+&slim_qca {
+	status = "okay";
+
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		wcn3990_ifd: ifd@0,0 {
+			compatible = "slim217,220";
+			reg = <0 0>;
+		};
+
+		wcn3990_sco: codec@1,0 {
+			compatible = "slim217,220";
+			reg = <1 0>;
+			slim-ifc-dev = <&wcn3990_ifd>;
+			#sound-dai-cells = <1>;
+		};
+	};
+};
+
+&slimbam_qca {
 	status = "okay";
 };
 
@@ -1190,6 +1224,20 @@
 
 		cpu {
 			sound-dai = <&q6voicedai VOICEMMODE1>;
+		};
+	};
+
+	mm7-dai-link {
+		link-name = "MultiMedia7";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA7>;
+		};
+	};
+
+	mm8-dai-link {
+		link-name = "MultiMedia8";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA8>;
 		};
 	};
 
@@ -1276,6 +1324,36 @@
 
 		codec {
 			sound-dai = <&wcd9340 5>; /* AIF3_CAP */
+		};
+	};
+
+	btsco-dai-link {
+		link-name = "Bluetooth SCO Playback";
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcn3990_sco 0>;
+		};
+	};
+
+	btscocap-dai-link {
+		link-name = "Bluetooth SCO Capture";
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_7_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcn3990_sco 1>;
 		};
 	};
 };
