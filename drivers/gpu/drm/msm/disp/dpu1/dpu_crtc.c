@@ -589,6 +589,28 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
 	}
 }
 
+static bool dpu_crtc_counts_te(struct drm_crtc *crtc)
+{
+	struct drm_encoder *encoder;
+
+	drm_for_each_encoder(encoder, crtc->dev)
+		if (encoder->crtc == crtc && dpu_encoder_counts_te(encoder))
+			return true;
+
+	return false;
+}
+
+/*
+ * In command mode CTL_START is accepted at once, but the frame goes out with the
+ * next TE signal, so the flip belongs to the next vblank. Without a TE counter it
+ * is not known whether that has passed since the kickoff.
+ */
+static bool dpu_crtc_flip_waits_for_te(struct drm_crtc *crtc)
+{
+	return dpu_crtc_counts_te(crtc) &&
+		drm_crtc_accurate_vblank_count(crtc) == to_dpu_crtc(crtc)->kickoff_vblank;
+}
+
 /**
  *  _dpu_crtc_complete_flip - signal pending page_flip events
  * Any pending vblank events are added to the vblank_event_list
@@ -609,10 +631,35 @@ static void _dpu_crtc_complete_flip(struct drm_crtc *crtc)
 		DRM_DEBUG_VBL("%s: send event: %p\n", dpu_crtc->name,
 			      dpu_crtc->event);
 		trace_dpu_crtc_complete_flip(DRMID(crtc));
+		if (!drm_crtc_vblank_get(crtc)) {
+			if (dpu_crtc_flip_waits_for_te(crtc)) {
+				/* dpu_crtc_vblank_callback() sends the event */
+				dpu_crtc->flip_pending = true;
+				goto unlock;
+			}
+			drm_crtc_vblank_put(crtc);
+		}
 		drm_crtc_send_vblank_event(crtc, dpu_crtc->event);
 		dpu_crtc->event = NULL;
 	}
+unlock:
 	spin_unlock_irqrestore(&dev->event_lock, flags);
+}
+
+/* Send the event of a flip that waited for the TE signal */
+static void dpu_crtc_finish_flip(struct drm_crtc *crtc, bool force)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (dpu_crtc->flip_pending && (force || !dpu_crtc_flip_waits_for_te(crtc))) {
+		drm_crtc_send_vblank_event(crtc, dpu_crtc->event);
+		dpu_crtc->event = NULL;
+		dpu_crtc->flip_pending = false;
+		drm_crtc_vblank_put(crtc);
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
 /**
@@ -658,6 +705,7 @@ void dpu_crtc_vblank_callback(struct drm_crtc *crtc)
 	dpu_crtc_get_crc(crtc);
 
 	drm_crtc_handle_vblank(crtc);
+	dpu_crtc_finish_flip(crtc, false);
 	trace_dpu_crtc_vblank_cb(DRMID(crtc));
 }
 
@@ -1127,6 +1175,9 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		dpu_vbif_clear_errors(dpu_kms);
 
+		if (dpu_crtc_counts_te(crtc))
+			dpu_crtc->kickoff_vblank = drm_crtc_accurate_vblank_count(crtc);
+
 		drm_for_each_encoder_mask(encoder, crtc->dev,
 				crtc->state->encoder_mask) {
 			dpu_encoder_kickoff(encoder);
@@ -1219,6 +1270,9 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 		}
 		return;
 	}
+
+	/* The vblank interrupt cannot send it any more */
+	dpu_crtc_finish_flip(crtc, true);
 
 	/* Disable/save vblank irq handling */
 	drm_crtc_vblank_off(crtc);

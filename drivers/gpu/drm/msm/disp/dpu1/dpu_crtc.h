@@ -126,6 +126,8 @@ struct dpu_crtc_frame_event {
  * @name          : ASCII description of this crtc
  * @event         : Pointer to last received drm vblank event. If there is a
  *                  pending vblank event, this will be non-null.
+ * @flip_pending  : event waits for the TE signal and holds a vblank reference
+ * @kickoff_vblank : Vblank count at the last kickoff
  * @vsync_count   : Running count of received vsync events
  * @drm_requested_vblank : Whether vblanks have been enabled in the encoder
  * @property_info : Opaque structure for generic property support
@@ -158,6 +160,8 @@ struct dpu_crtc {
 	char name[DPU_CRTC_NAME_SIZE];
 
 	struct drm_pending_vblank_event *event;
+	bool flip_pending;
+	u64 kickoff_vblank;
 	u32 vsync_count;
 
 	u32 vblank_cb_count;
