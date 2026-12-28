@@ -5,6 +5,7 @@
  * Copyright (C) 2016 Linaro Ltd
  * Copyright (C) 2015 Sony Mobile Communications Inc
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
+ * Copyright (C) 2026 Dawid Wróbel <me@dawidwrobel.com>
  */
 
 #include <linux/cleanup.h>
@@ -139,6 +140,128 @@ ssize_t qcom_mdt_get_size(const struct firmware *fw)
 	return min_addr < max_addr ? max_addr - min_addr : -EINVAL;
 }
 EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
+
+static bool qcom_mdt_bins_are_split(const struct firmware *fw)
+{
+	const struct elf32_phdr *phdrs;
+	const struct elf32_hdr *ehdr;
+	uint64_t seg_start, seg_end;
+	int i;
+
+	ehdr = (struct elf32_hdr *)fw->data;
+	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		/*
+		 * The size of the MDT file is not padded to include any
+		 * zero-sized segments at the end. Ignore these, as they should
+		 * not affect the decision about image being split or not.
+		 */
+		if (!phdrs[i].p_filesz)
+			continue;
+
+		seg_start = phdrs[i].p_offset;
+		seg_end = phdrs[i].p_offset + phdrs[i].p_filesz;
+		if (seg_start > fw->size || seg_end > fw->size)
+			return true;
+	}
+
+	return false;
+}
+
+/**
+ * qcom_mdt_get_image_size() - size of an image as one contiguous blob
+ * @fw:		firmware object for the mdt file
+ *
+ * The secure world takes trusted applications as a single buffer: the mdt file
+ * followed by the payload of every segment. This is the size of that buffer,
+ * not of the memory region covered by the segments, see qcom_mdt_get_size().
+ *
+ * Only ELF32 images are supported.
+ *
+ * Return: size in bytes, or negative errno on failure.
+ */
+ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
+{
+	const struct elf32_phdr *phdrs;
+	const struct elf32_hdr *ehdr;
+	size_t size = fw->size;
+	int i;
+
+	if (!mdt_header_valid(fw))
+		return -EINVAL;
+
+	ehdr = (struct elf32_hdr *)fw->data;
+	if (ehdr->e_ident[EI_CLASS] != ELFCLASS32)
+		return -EINVAL;
+
+	/* An unsplit file already is the blob. */
+	if (!qcom_mdt_bins_are_split(fw))
+		return size;
+
+	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+	for (i = 0; i < ehdr->e_phnum; i++)
+		size = size_add(size, phdrs[i].p_filesz);
+
+	return size > SSIZE_MAX ? -EOVERFLOW : size;
+}
+EXPORT_SYMBOL_GPL(qcom_mdt_get_image_size);
+
+/**
+ * qcom_mdt_read_image() - assemble an image as one contiguous blob
+ * @dev:	device handle to associate resources with
+ * @fw:		firmware object for the mdt file
+ * @fw_name:	name of the firmware, for construction of segment file names
+ * @mem:	buffer to assemble into
+ * @mem_size:	size of @mem, at least qcom_mdt_get_image_size()
+ *
+ * Copies the mdt file and then the payload of every segment, in program header
+ * order. This includes the headers and the hash segment, which the mdt file
+ * already contains: the image is authenticated as a whole and rejected if one
+ * is missing. The p_offset of the segments must not be used for placement,
+ * segments of real images overlap there.
+ *
+ * Return: number of bytes assembled, or negative errno on failure.
+ */
+ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
+			    const char *fw_name, void *mem, size_t mem_size)
+{
+	const struct elf32_phdr *phdrs;
+	const struct elf32_hdr *ehdr;
+	size_t offset;
+	ssize_t ret;
+	int i;
+
+	ret = qcom_mdt_get_image_size(fw);
+	if (ret < 0)
+		return ret;
+
+	if (mem_size < ret)
+		return -ENOSPC;
+
+	memcpy(mem, fw->data, fw->size);
+	offset = fw->size;
+
+	if (!qcom_mdt_bins_are_split(fw))
+		return offset;
+
+	ehdr = (struct elf32_hdr *)fw->data;
+	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+
+	for (i = 0; i < ehdr->e_phnum; i++) {
+		if (!phdrs[i].p_filesz)
+			continue;
+
+		ret = mdt_load_split_segment(mem + offset, phdrs, i, fw_name, dev);
+		if (ret)
+			return ret;
+
+		offset += phdrs[i].p_filesz;
+	}
+
+	return offset;
+}
+EXPORT_SYMBOL_GPL(qcom_mdt_read_image);
 
 /**
  * qcom_mdt_read_metadata() - read header and metadata from mdt or mbn
@@ -292,34 +415,6 @@ static int __qcom_mdt_pas_init(struct device *dev, const struct firmware *fw,
 
 out:
 	return ret;
-}
-
-static bool qcom_mdt_bins_are_split(const struct firmware *fw)
-{
-	const struct elf32_phdr *phdrs;
-	const struct elf32_hdr *ehdr;
-	uint64_t seg_start, seg_end;
-	int i;
-
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
-
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		/*
-		 * The size of the MDT file is not padded to include any
-		 * zero-sized segments at the end. Ignore these, as they should
-		 * not affect the decision about image being split or not.
-		 */
-		if (!phdrs[i].p_filesz)
-			continue;
-
-		seg_start = phdrs[i].p_offset;
-		seg_end = phdrs[i].p_offset + phdrs[i].p_filesz;
-		if (seg_start > fw->size || seg_end > fw->size)
-			return true;
-	}
-
-	return false;
 }
 
 /**
