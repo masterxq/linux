@@ -494,6 +494,15 @@ struct tcpm_port {
 	bool connected;
 	bool registered;
 	bool pd_supported;
+
+	/* tcpm_psy_set_sink_pd(): no USB PD in the sink role */
+	bool sink_pd_off;
+	/* ... which ended a contract with the attached source */
+	bool sink_pd_dropped;
+	/* tcpm_psy_ignore_vbus_loss() */
+	bool ignore_vbus_loss;
+	/* ... since then the data lines are not for USB, until the detach */
+	bool data_lines_used;
 	enum typec_port_type port_type;
 
 	/*
@@ -1229,6 +1238,9 @@ static int tcpm_mux_set(struct tcpm_port *port, int state,
 			enum typec_orientation orientation)
 {
 	int ret;
+
+	if (port->data_lines_used && usb_role == USB_ROLE_DEVICE)
+		usb_role = USB_ROLE_NONE;
 
 	tcpm_log(port, "Requesting mux state %d, usb-role %d, orientation %d",
 		 state, usb_role, orientation);
@@ -5199,8 +5211,29 @@ static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
 	port->spr_avs_data.active = false;
 }
 
+static int tcpm_set_ignore_vbus_loss(struct tcpm_port *port, bool ignore)
+{
+	int ret = 0;
+
+	if (port->ignore_vbus_loss == ignore)
+		return 0;
+
+	if (port->tcpc->ignore_vbus_loss)
+		ret = port->tcpc->ignore_vbus_loss(port->tcpc, ignore);
+	if (ret < 0 && ignore)
+		return ret;
+
+	tcpm_log(port, "VBUS loss %s", ignore ? "ignored" : "detaches");
+	port->ignore_vbus_loss = ignore;
+
+	return ret;
+}
+
 static void tcpm_reset_port(struct tcpm_port *port)
 {
+	tcpm_set_ignore_vbus_loss(port, false);
+	port->data_lines_used = false;
+	port->sink_pd_dropped = false;
 	tcpm_enable_auto_vbus_discharge(port, false);
 	port->in_ams = false;
 	port->ams = NONE_AMS;
@@ -5852,6 +5885,12 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_set_state(port, SNK_DISCOVERY, 0);
 		break;
 	case SNK_DISCOVERY:
+		if (port->sink_pd_off) {
+			/* May still be set from before the hard reset */
+			port->pd_capable = false;
+			port->usb_type = POWER_SUPPLY_USB_TYPE_C;
+		}
+
 		if (port->vbus_present) {
 			u32 current_lim = tcpm_get_current_limit(port);
 
@@ -5860,9 +5899,10 @@ static void run_state_machine(struct tcpm_port *port)
 			tcpm_set_current_limit(port, current_lim, 5000);
 			/* Not sink vbus if operational current is 0mA */
 			tcpm_set_charge(port, !port->pd_supported ||
+					port->sink_pd_off ||
 					pdo_max_current(port->snk_pdo[0]));
 
-			if (!port->pd_supported)
+			if (!port->pd_supported || port->sink_pd_off)
 				tcpm_set_state(port, SNK_READY, 0);
 			else
 				tcpm_set_state(port, SNK_WAIT_CAPABILITIES, 0);
@@ -7145,6 +7185,9 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 			vbus = port->tcpc->get_vbus(port->tcpc);
 			if (vbus) {
 				_tcpm_pd_vbus_on(port);
+			} else if (port->ignore_vbus_loss &&
+				   port->state == SNK_READY) {
+				tcpm_log(port, "VBUS off ignored");
 			} else {
 				_tcpm_pd_vbus_off(port);
 				/*
@@ -8818,6 +8861,118 @@ static int tcpm_psy_set_prop(struct power_supply *psy,
 	power_supply_changed(port->psy);
 	return ret;
 }
+
+static struct tcpm_port *tcpm_port_from_psy(struct power_supply *psy)
+{
+	if (psy->desc->get_property != tcpm_psy_get_prop)
+		return NULL;
+
+	return power_supply_get_drvdata(psy);
+}
+
+/**
+ * tcpm_psy_set_sink_pd() - use USB PD in the sink role or not
+ * @psy: power supply of the port
+ * @enable: false to do without USB PD
+ * @may_reset: the system can do without VBUS for a moment
+ *
+ * For sources with a proprietary protocol on the data lines, which has to run
+ * instead of USB PD. Ends an existing contract with a hard reset, so VBUS goes
+ * away for about a second; the source then stays at 5 V and the current it
+ * advertises with Rp. Enabling USB PD again resets a source that lost its
+ * contract this way once more, or without @may_reset takes effect with the next
+ * source. The setting outlasts a disconnect and does not affect the source
+ * role.
+ *
+ * Return: 0 if nothing had to be done for the attached partner, 1 if a hard
+ * reset is on its way, -EBUSY if a contract cannot be ended without @may_reset,
+ * -EAGAIN if the port is busy with the partner, or -EINVAL if @psy does not
+ * belong to a port. Nothing is changed on errors.
+ */
+int tcpm_psy_set_sink_pd(struct power_supply *psy, bool enable, bool may_reset)
+{
+	struct tcpm_port *port = tcpm_port_from_psy(psy);
+	bool reset;
+
+	if (!port)
+		return -EINVAL;
+
+	guard(mutex)(&port->lock);
+
+	if (!port->pd_supported || port->sink_pd_off == !enable)
+		return 0;
+
+	if (!port->attached || port->pwr_role != TYPEC_SINK ||
+	    (enable && !may_reset)) {
+		reset = false;
+	} else {
+		if (port->state != SNK_READY ||
+		    port->delayed_state != INVALID_STATE)
+			return -EAGAIN;
+		reset = enable ? port->sink_pd_dropped : port->explicit_contract;
+		if (reset && !may_reset)
+			return -EBUSY;
+	}
+
+	tcpm_log(port, "USB PD as sink %s", enable ? "on" : "off");
+	port->sink_pd_off = !enable;
+	port->sink_pd_dropped = reset && !enable;
+	if (!reset)
+		return 0;
+
+	tcpm_set_state(port, HARD_RESET_SEND, 0);
+
+	return 1;
+}
+EXPORT_SYMBOL_GPL(tcpm_psy_set_sink_pd);
+
+/**
+ * tcpm_psy_ignore_vbus_loss() - keep the source attached without VBUS
+ * @psy: power supply of the port
+ * @ignore: true to detach on the CC lines only
+ *
+ * With some proprietary protocols the source leaves the VBUS range of USB on
+ * purpose, down to the battery voltage. To be set just before and cleared
+ * after that; also cleared when the source is detached.
+ *
+ * A source with such a protocol is a charger. As the pull-up of a USB device
+ * would disturb the protocol as well as another detection of the charger, the
+ * USB device role ends here and comes back with the next source.
+ *
+ * Return: 0, -ENOTCONN if there is no source or the port is still busy with it,
+ * or another negative error code.
+ */
+int tcpm_psy_ignore_vbus_loss(struct power_supply *psy, bool ignore)
+{
+	struct tcpm_port *port = tcpm_port_from_psy(psy);
+	int ret;
+
+	if (!port)
+		return -EINVAL;
+
+	guard(mutex)(&port->lock);
+
+	if (ignore && port->state != SNK_READY)
+		return -ENOTCONN;
+
+	ret = tcpm_set_ignore_vbus_loss(port, ignore);
+	if (!ignore) {
+		tcpm_vbus_change(port);
+		return ret;
+	}
+	if (ret < 0 || port->data_lines_used)
+		return ret;
+
+	port->data_lines_used = true;
+	if (port->role_sw && port->data_role == TYPEC_DEVICE) {
+		tcpm_log(port, "data lines in use, usb-role none");
+		if (usb_role_switch_set_role(port->role_sw, USB_ROLE_NONE))
+			tcpm_log(port, "cannot end the usb-role");
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(tcpm_psy_ignore_vbus_loss);
 
 static int tcpm_psy_prop_writeable(struct power_supply *psy,
 				   enum power_supply_property psp)

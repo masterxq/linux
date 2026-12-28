@@ -130,6 +130,10 @@ enum tcpm_transmit_type {
  *		swap following Discover Identity on SOP' occurs.
  *		Return true when the TCPM is allowed to request a Vconn swap
  *		after Discovery Identity on SOP.
+ * @ignore_vbus_loss:
+ *		Optional; needed if the hardware leaves the attached sink state
+ *		by itself when VBUS goes away. Called with true when this must
+ *		only depend on the CC pins, see tcpm_psy_ignore_vbus_loss().
  */
 struct tcpc_dev {
 	struct fwnode_handle *fwnode;
@@ -170,8 +174,10 @@ struct tcpc_dev {
 	void (*check_contaminant)(struct tcpc_dev *dev);
 	bool (*cable_comm_capable)(struct tcpc_dev *dev);
 	bool (*attempt_vconn_swap_discovery)(struct tcpc_dev *dev);
+	int (*ignore_vbus_loss)(struct tcpc_dev *dev, bool ignore);
 };
 
+struct power_supply;
 struct tcpm_port;
 
 struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc);
@@ -191,5 +197,8 @@ void tcpm_tcpc_reset(struct tcpm_port *port);
 void tcpm_port_clean(struct tcpm_port *port);
 bool tcpm_port_is_toggling(struct tcpm_port *port);
 void tcpm_port_error_recovery(struct tcpm_port *port);
+
+int tcpm_psy_set_sink_pd(struct power_supply *psy, bool enable, bool may_reset);
+int tcpm_psy_ignore_vbus_loss(struct power_supply *psy, bool ignore);
 
 #endif /* __LINUX_USB_TCPM_H */
