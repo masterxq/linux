@@ -727,6 +727,7 @@
 		rotation = <270>;
 
 		lens-focus = <&rear_cam_actuator>;
+		flash-leds = <&rear_flash_white>, <&rear_flash_yellow>;
 
 		status = "okay";
 
@@ -789,6 +790,7 @@
 		rotation = <270>;
 
 		lens-focus = <&sub_cam_actuator>;
+		flash-leds = <&rear_flash_white>, <&rear_flash_yellow>;
 
 		status = "okay";
 
@@ -1048,7 +1050,7 @@
 &pmi8998_flash {
 	status = "okay";
 
-	led-0 {
+	rear_flash_white: led-0 {
 		function = LED_FUNCTION_FLASH;
 		color = <LED_COLOR_ID_WHITE>;
 		led-sources = <1>;
@@ -1057,7 +1059,7 @@
 		flash-max-timeout-us = <1280000>;
 	};
 
-	led-1 {
+	rear_flash_yellow: led-1 {
 		function = LED_FUNCTION_FLASH;
 		color = <LED_COLOR_ID_YELLOW>;
 		led-sources = <2>;
