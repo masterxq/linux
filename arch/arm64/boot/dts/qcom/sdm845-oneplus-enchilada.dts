@@ -144,6 +144,12 @@
 	};
 };
 
+&ipe {
+	firmware-name = "qcom/sdm845/OnePlus/enchilada/camera_icp.elf";
+
+	status = "okay";
+};
+
 &i2c10 {
 	charging-controller@26 {
 		compatible = "oneplus,enchilada-dash";
