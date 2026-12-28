@@ -40,6 +40,8 @@ properties:
 
   monitored-battery: true
 
+  power-supplies: true
+
   input-current-limit-microamp:
     description:
       Input current limit at a USB dedicated charging port (DCP).
