@@ -283,9 +283,14 @@ static void nci_nfcee_discover_rsp_packet(struct nci_dev *ndev,
 
 	discover_rsp = (struct nci_nfcee_discover_rsp *)skb->data;
 
+	ndev->num_nfcee_announced = discover_rsp->num_nfcee;
+
+	/* Otherwise completed by the last announced NFCEE_DISCOVER_NTF */
 	if (discover_rsp->status != NCI_STATUS_OK ||
-	    discover_rsp->num_nfcee == 0)
+	    discover_rsp->num_nfcee == 0) {
+		ndev->nfcee_discovering = false;
 		nci_req_complete(ndev, discover_rsp->status);
+	}
 }
 
 static void nci_nfcee_mode_set_rsp_packet(struct nci_dev *ndev,

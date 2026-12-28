@@ -966,23 +966,61 @@ static int nci_rf_deactivate_ntf_packet(struct nci_dev *ndev,
 static int nci_nfcee_discover_ntf_packet(struct nci_dev *ndev,
 					 const struct sk_buff *skb)
 {
-	u8 status = NCI_STATUS_OK;
-	const struct nci_nfcee_discover_ntf *nfcee_ntf;
+	const struct nci_nfcee_discover_ntf *ntf;
+	struct nci_nfcee *nfcee = NULL;
+	u8 num_protocols;
+	int i;
 
-	if (skb->len < sizeof(struct nci_nfcee_discover_ntf))
+	if (skb->len < offsetofend(struct nci_nfcee_discover_ntf,
+				   supported_protocols))
 		return -EINVAL;
 
-	nfcee_ntf = (struct nci_nfcee_discover_ntf *)skb->data;
+	ntf = (struct nci_nfcee_discover_ntf *)skb->data;
+	num_protocols = ntf->supported_protocols.num_protocol;
+
+	if (skb->len < offsetofend(struct nci_nfcee_discover_ntf,
+				   supported_protocols) + num_protocols)
+		return -EINVAL;
+
+	/* A known NFCEE is notified again when its status changes */
+	for (i = 0; i < min_t(int, ndev->num_nfcee, NCI_MAX_STORED_NFCEE); i++) {
+		if (ndev->nfcee[i].id == ntf->nfcee_id)
+			nfcee = &ndev->nfcee[i];
+	}
+
+	if (!nfcee && ndev->num_nfcee < NCI_MAX_NUM_NFCEE) {
+		if (ndev->num_nfcee < NCI_MAX_STORED_NFCEE)
+			nfcee = &ndev->nfcee[ndev->num_nfcee];
+		ndev->num_nfcee++;
+	}
+
+	if (nfcee) {
+		nfcee->id = ntf->nfcee_id;
+		nfcee->status = ntf->nfcee_status;
+		nfcee->num_protocols = min(num_protocols,
+					   NCI_MAX_NFCEE_PROTOCOLS);
+		memcpy(nfcee->protocols,
+		       ntf->supported_protocols.supported_protocol,
+		       nfcee->num_protocols);
+	}
 
 	/* NFCForum NCI 9.2.1 HCI Network Specific Handling
 	 * If the NFCC supports the HCI Network, it SHALL return one,
 	 * and only one, NFCEE_DISCOVER_NTF with a Protocol type of
 	 * “HCI Access”, even if the HCI Network contains multiple NFCEEs.
 	 */
-	ndev->hci_dev->nfcee_id = nfcee_ntf->nfcee_id;
-	ndev->cur_params.id = nfcee_ntf->nfcee_id;
+	if (memchr(ntf->supported_protocols.supported_protocol,
+		   NCI_NFCEE_INTERFACE_HCI_ACCESS, num_protocols)) {
+		ndev->hci_dev->nfcee_id = ntf->nfcee_id;
+		ndev->cur_params.id = ntf->nfcee_id;
+	}
 
-	nci_req_complete(ndev, status);
+	/* Notifications outside of a discovery must not end other requests */
+	if (ndev->nfcee_discovering && ndev->num_nfcee_announced &&
+	    ndev->num_nfcee >= ndev->num_nfcee_announced) {
+		ndev->nfcee_discovering = false;
+		nci_req_complete(ndev, NCI_STATUS_OK);
+	}
 
 	return 0;
 }

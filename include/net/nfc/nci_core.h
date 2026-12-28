@@ -93,6 +93,8 @@ struct nci_ops {
 #define NCI_MAX_SUPPORTED_RF_INTERFACES		16
 #define NCI_MAX_DISCOVERED_TARGETS		10
 #define NCI_MAX_NUM_NFCEE   255
+#define NCI_MAX_STORED_NFCEE	8
+#define NCI_MAX_NFCEE_PROTOCOLS	4
 #define NCI_MAX_CONN_ID		7
 #define NCI_MAX_PROPRIETARY_CMD 64
 
@@ -192,6 +194,14 @@ struct nci_hci_dev {
 	struct sk_buff_head msg_rx_queue;
 };
 
+/* NFC Execution Environment announced by NFCEE_DISCOVER_NTF */
+struct nci_nfcee {
+	__u8	id;
+	__u8	status;
+	__u8	num_protocols;
+	__u8	protocols[NCI_MAX_NFCEE_PROTOCOLS];
+};
+
 /* NCI Core structures */
 struct nci_dev {
 	struct nfc_dev		*nfc_dev;
@@ -253,6 +263,12 @@ struct nci_dev {
 	__u16			max_size_for_large_params;
 	__u8			manufact_id;
 	__u32			manufact_specific_info;
+
+	/* received during NCI_OP_NFCEE_DISCOVER_RSP and its notifications */
+	bool			nfcee_discovering;
+	__u8			num_nfcee_announced;
+	__u8			num_nfcee;
+	struct nci_nfcee	nfcee[NCI_MAX_STORED_NFCEE];
 
 	/* Save RF Discovery ID or NFCEE ID under conn_create */
 	struct dest_spec_params cur_params;
