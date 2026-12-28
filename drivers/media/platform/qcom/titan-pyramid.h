@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Layout of V4L2_PIX_FMT_QCOM_P010_DS, which the VFE writes for the IPE: the
+ * image in P010, followed by the image reduced to a quarter and to a sixteenth
+ * of its width and height.
+ */
+#ifndef __QCOM_TITAN_PYRAMID_H__
+#define __QCOM_TITAN_PYRAMID_H__
+
+#include <linux/align.h>
+#include <linux/types.h>
+
+#define TITAN_PYRAMID_ALIGN		64
+#define TITAN_PYRAMID_REDUCED		2
+
+/**
+ * struct titan_reduced_image - Reduced image
+ *
+ * 8 bytes hold 2x2 pixels, so that a line of memory has two lines of the image.
+ *
+ * @offset: Position in the buffer
+ * @width: Width in pixels
+ * @height: Height in pixels
+ * @stride: Bytes from one line of memory to the next
+ */
+struct titan_reduced_image {
+	u32 offset;
+	u32 width;
+	u32 height;
+	u32 stride;
+};
+
+/**
+ * titan_pyramid_layout() - Calculate the position of the reduced images
+ * @width: Width of the image in pixels
+ * @height: Height of the image in pixels
+ * @stride: Bytes from one line of the image to the next
+ * @reduced: Reduced images, larger one first
+ *
+ * Return: Size of the buffer
+ */
+static inline u32 titan_pyramid_layout(u32 width, u32 height, u32 stride,
+				       struct titan_reduced_image *reduced)
+{
+	u32 offset = stride * height / 2 * 3;
+	int i;
+
+	for (i = 0; i < TITAN_PYRAMID_REDUCED; i++) {
+		width = ALIGN(width, 8) / 4;
+		height = ALIGN(height, 8) / 4;
+		reduced[i].offset = offset;
+		reduced[i].width = width;
+		reduced[i].height = height;
+		reduced[i].stride = ALIGN(width * 4, TITAN_PYRAMID_ALIGN);
+		offset += reduced[i].stride * height / 2;
+	}
+
+	return offset;
+}
+
+#endif

@@ -1,0 +1,120 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Qualcomm Titan 170 IPE - image processing engine */
+
+#ifndef __QCOM_IPE_H__
+#define __QCOM_IPE_H__
+
+#include <linux/clk.h>
+#include <linux/interconnect.h>
+#include <linux/pm_domain.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+#include <media/media-device.h>
+#include <media/v4l2-dev.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-subdev.h>
+#include <media/videobuf2-v4l2.h>
+
+#include "ipe-hfi.h"
+#include "ipe-packet.h"
+
+/* Video nodes */
+enum ipe_node_id {
+	IPE_NODE_INPUT,
+	IPE_NODE_OUTPUT0,
+	IPE_NODE_OUTPUT1,
+	IPE_NUM_NODES
+};
+
+struct ipe_buffer {
+	struct vb2_v4l2_buffer vb;
+	struct list_head list;
+};
+
+struct ipe_node {
+	struct ipe *ipe;
+	enum ipe_node_id id;
+	struct video_device vdev;
+	struct media_pad pad;
+	struct vb2_queue queue;
+	/* Serializes the ioctls of the node and its queue */
+	struct mutex lock;
+	struct v4l2_format format;
+	/* Buffers that wait for a job, protected by ipe->lock */
+	struct list_head buffers;
+	bool streaming;
+};
+
+/* Frames that are given to the firmware at the same time */
+#define IPE_NUM_JOBS		3
+
+struct ipe_job {
+	bool busy;
+	/* Differs for each use of the job, to find late answers */
+	u32 cookie;
+	ktime_t start;
+	struct ipe_buffer *buffers[IPE_NUM_NODES];
+
+	/* Packet and register programs, readable by the processor */
+	struct ipe_packet *packet;
+	u32 packet_dma;
+	/* Images between the stages, for the cores only */
+	void *scratch;
+	dma_addr_t scratch_dma;
+};
+
+struct ipe {
+	struct device *dev;
+	void __iomem *cpas;
+	void __iomem *camnoc;
+	struct clk_bulk_data *clks;
+	int num_clks;
+	struct dev_pm_domain_list *gdscs;
+	struct dev_pm_domain_list *opp_domains;
+	struct icc_path *icc_mem;
+	struct icc_path *icc_cfg;
+	bool powered;
+
+	struct ipe_hfi hfi;
+
+	struct media_device mdev;
+	struct v4l2_device v4l2_dev;
+	struct v4l2_subdev sd;
+	struct media_pad pads[IPE_NUM_NODES];
+	struct ipe_node nodes[IPE_NUM_NODES];
+
+	/* Protects the lists of buffers, the state of the nodes and jobs */
+	spinlock_t lock;
+	struct ipe_job jobs[IPE_NUM_JOBS];
+	unsigned int next_job;
+	u32 next_cookie;
+	bool suspended;
+	bool failed;
+	wait_queue_head_t idle;
+
+	/* All below is only used by the worker and while it can't run */
+	struct workqueue_struct *wq;
+	struct work_struct work;
+	struct delayed_work watchdog;
+	bool configured;
+	u32 handle;
+	struct ipe_fw_config_io io;
+	struct ipe_fw_config_io *io_shared;
+	u32 io_dma;
+	size_t scratch_size;
+	size_t packet_size;
+	struct ipe_stripe_work *stripe_work;
+};
+
+int ipe_video_init(struct ipe *ipe);
+void ipe_video_cleanup(struct ipe *ipe);
+void ipe_video_frame_done(struct ipe *ipe, u32 cookie, int error);
+void ipe_video_failed(struct ipe *ipe);
+void ipe_video_suspend(struct ipe *ipe);
+void ipe_video_resume(struct ipe *ipe);
+
+int ipe_power_on(struct ipe *ipe);
+void ipe_power_off(struct ipe *ipe);
+int ipe_set_load(struct ipe *ipe, u64 bytes, u64 cycles);
+
+#endif
