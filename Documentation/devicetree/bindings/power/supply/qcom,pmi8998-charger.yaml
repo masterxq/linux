@@ -40,6 +40,13 @@ properties:
 
   monitored-battery: true
 
+  input-current-limit-microamp:
+    description:
+      Input current limit at a USB dedicated charging port (DCP).
+    minimum: 500000
+    maximum: 3000000
+    default: 1500000
+
 required:
   - compatible
   - reg
@@ -78,5 +85,6 @@ examples:
                            "usbin_v";
 
         monitored-battery = <&battery>;
+        input-current-limit-microamp = <1800000>;
       };
     };
