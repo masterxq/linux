@@ -47,6 +47,30 @@ properties:
     maximum: 3000000
     default: 1500000
 
+  qcom,battery-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Fuel gauge that measures the temperature and the voltage of the battery
+      this charger charges.
+
+  qcom,charge-temperature-zones:
+    $ref: /schemas/types.yaml#/definitions/int32-matrix
+    description:
+      Charge limits by battery temperature, in ascending order. A zone reaches
+      up to the lower boundary of the next one. The battery is not charged
+      below the first boundary, in zones with a current of 0 and while the
+      temperature is unknown. The last zone must have a current of 0. The
+      limits of the monitored battery apply in addition.
+    minItems: 2
+    items:
+      items:
+        - description: lower boundary in millidegree Celsius
+        - description: charge current in microampere, 0 to not charge
+        - description: charge voltage in microvolt
+
+dependentRequired:
+  qcom,charge-temperature-zones: [ 'qcom,battery-gauge' ]
+
 required:
   - compatible
   - reg
@@ -86,5 +110,12 @@ examples:
 
         monitored-battery = <&battery>;
         input-current-limit-microamp = <1800000>;
+
+        qcom,battery-gauge = <&fuel_gauge>;
+        qcom,charge-temperature-zones =
+            <0 500000 4400000>,
+            <10000 1500000 4400000>,
+            <45000 750000 4100000>,
+            <55000 0 0>;
       };
     };
