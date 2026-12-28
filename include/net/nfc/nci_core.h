@@ -244,6 +244,12 @@ struct nci_dev {
 	void			*driver_data;
 
 	__u32			poll_prots;
+	__u32			poll_tm_prots;
+
+	/* System sleep: switched off by nci_suspend(), what to continue */
+	bool			suspended;
+	bool			resume_ce;
+
 	__u32			target_active_prot;
 
 	struct nfc_target	targets[NCI_MAX_DISCOVERED_TARGETS];
@@ -302,6 +308,8 @@ struct nci_dev *nci_allocate_device(const struct nci_ops *ops,
 void nci_free_device(struct nci_dev *ndev);
 int nci_register_device(struct nci_dev *ndev);
 void nci_unregister_device(struct nci_dev *ndev);
+void nci_suspend(struct nci_dev *ndev);
+void nci_resume(struct nci_dev *ndev);
 int nci_request(struct nci_dev *ndev,
 		void (*req)(struct nci_dev *ndev,
 			    const void *opt),

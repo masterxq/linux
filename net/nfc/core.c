@@ -367,6 +367,7 @@ error:
 
 	return rc;
 }
+EXPORT_SYMBOL(nfc_dep_link_down);
 
 int nfc_dep_link_is_up(struct nfc_dev *dev, u32 target_idx,
 		       u8 comm_mode, u8 rf_mode)

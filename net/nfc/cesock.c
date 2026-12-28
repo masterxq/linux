@@ -168,6 +168,7 @@ void nfc_ce_detach(struct nfc_dev *dev, int err)
 	}
 	spin_unlock(&dev->ce_lock);
 }
+EXPORT_SYMBOL(nfc_ce_detach);
 
 static int nfc_ce_start(struct nfc_dev *dev, struct sock *sk)
 {

@@ -299,6 +299,7 @@ int nfc_tm_activated(struct nfc_dev *dev, u32 protocol, u8 comm_mode,
 int nfc_tm_deactivated(struct nfc_dev *dev);
 int nfc_tm_data_received(struct nfc_dev *dev, struct sk_buff *skb);
 
+void nfc_ce_detach(struct nfc_dev *dev, int err);
 void nfc_ce_activated(struct nfc_dev *dev);
 void nfc_ce_deactivated(struct nfc_dev *dev);
 void nfc_ce_data_received(struct nfc_dev *dev, struct sk_buff *skb);

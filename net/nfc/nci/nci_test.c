@@ -38,6 +38,12 @@ struct nci_test_ctrl {
 	u8 map_cmd[32];
 	int map_cmd_len;
 	int num_se_callbacks;
+	int num_discover_cmds;
+	u8 discover_cmd[16];
+	int discover_cmd_len;
+	bool discover_fails;
+	bool powered;
+	bool open_fails;
 };
 
 static const struct nci_test_frame reset_rsp_v1 =
@@ -49,6 +55,14 @@ static const struct nci_test_frame reset_ntf_v2 =
 	FRAME(0x60, 0x00, 0x09, 0x02, 0x01, 0x20, 0x04,
 	      0x04, 0x11, 0x22, 0x33, 0x44);
 static const struct nci_test_frame map_rsp = FRAME(0x41, 0x00, 0x01, 0x00);
+static const struct nci_test_frame discover_rsp = FRAME(0x41, 0x03, 0x01, 0x00);
+static const struct nci_test_frame discover_rsp_failed =
+	FRAME(0x41, 0x03, 0x01, 0x03);
+/* An NFC-A card with ISO-DEP: ID 1, interface 02, ATQA 0344, UID, SAK 20, ATS */
+static const struct nci_test_frame activated_ntf =
+	FRAME(0x61, 0x05, 0x18, 0x01, 0x02, 0x04, 0x00, 0xff, 0x01,
+	      0x09, 0x44, 0x03, 0x04, 0x08, 0x01, 0x02, 0x03, 0x01, 0x20,
+	      0x00, 0x00, 0x00, 0x04, 0x03, 0x78, 0x80, 0x70);
 
 /* RF interfaces 01, 80, 81, 82, 02, 03 */
 static const struct nci_test_frame init_rsp_v1 =
@@ -75,11 +89,21 @@ static void nci_test_reply(struct nci_test_ctrl *ctrl,
 
 static int nci_test_open(struct nci_dev *ndev)
 {
+	struct nci_test_ctrl *ctrl = nci_get_drvdata(ndev);
+
+	if (ctrl->open_fails)
+		return -EIO;
+	ctrl->powered = true;
+
 	return 0;
 }
 
 static int nci_test_close(struct nci_dev *ndev)
 {
+	struct nci_test_ctrl *ctrl = nci_get_drvdata(ndev);
+
+	ctrl->powered = false;
+
 	return 0;
 }
 
@@ -121,6 +145,15 @@ static int nci_test_send(struct nci_dev *ndev, struct sk_buff *skb)
 				break;
 			nci_test_reply(ctrl, &ctrl->nfcee_answer[i]);
 		}
+		break;
+
+	case NCI_OP_RF_DISCOVER_CMD:
+		ctrl->num_discover_cmds++;
+		ctrl->discover_cmd_len = plen;
+		memcpy(ctrl->discover_cmd, payload,
+		       min_t(int, plen, sizeof(ctrl->discover_cmd)));
+		nci_test_reply(ctrl, ctrl->discover_fails ?
+			       &discover_rsp_failed : &discover_rsp);
 		break;
 
 	default:
@@ -402,6 +435,106 @@ static void nci_test_nfcee_unsolicited(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ndev->num_nfcee, 1);
 }
 
+static void nci_test_start_poll(struct kunit *test, struct nci_test_ctrl *ctrl)
+{
+	struct nfc_dev *nfc_dev = ctrl->ndev->nfc_dev;
+
+	KUNIT_ASSERT_EQ(test, nfc_dev->ops->start_poll(nfc_dev,
+						       NFC_PROTO_ISO14443_MASK,
+						       0), 0);
+	nfc_dev->polling = true;
+}
+
+/* The controller is off during the sleep and comes back as it was */
+static void nci_test_suspend_idle(struct kunit *test)
+{
+	struct nci_test_ctrl *ctrl = test->priv;
+
+	nci_suspend(ctrl->ndev);
+	KUNIT_EXPECT_FALSE(test, ctrl->powered);
+	nci_resume(ctrl->ndev);
+	KUNIT_EXPECT_TRUE(test, ctrl->powered);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctrl->ndev->state), NCI_IDLE);
+
+	/* one switched off before stays off */
+	nci_test_down(ctrl);
+	nci_suspend(ctrl->ndev);
+	nci_resume(ctrl->ndev);
+	KUNIT_EXPECT_FALSE(test, ctrl->powered);
+
+	KUNIT_EXPECT_EQ(test, ctrl->num_discover_cmds, 0);
+}
+
+static void nci_test_suspend_polling(struct kunit *test)
+{
+	struct nci_test_ctrl *ctrl = test->priv;
+	u8 cmd[sizeof(ctrl->discover_cmd)];
+
+	nci_test_start_poll(test, ctrl);
+	memcpy(cmd, ctrl->discover_cmd, sizeof(cmd));
+	memset(ctrl->discover_cmd, 0, sizeof(cmd));
+
+	nci_suspend(ctrl->ndev);
+	KUNIT_EXPECT_FALSE(test, ctrl->powered);
+
+	nci_resume(ctrl->ndev);
+	KUNIT_EXPECT_EQ(test, ctrl->num_discover_cmds, 2);
+	KUNIT_EXPECT_MEMEQ(test, ctrl->discover_cmd, cmd, sizeof(cmd));
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctrl->ndev->state), NCI_DISCOVERY);
+	KUNIT_EXPECT_TRUE(test, ctrl->ndev->nfc_dev->polling);
+
+	/* only once per sleep */
+	nci_resume(ctrl->ndev);
+	KUNIT_EXPECT_EQ(test, ctrl->num_discover_cmds, 2);
+}
+
+/* A card in the field is lost, finding one had ended the polling */
+static void nci_test_suspend_target(struct kunit *test)
+{
+	struct nci_test_ctrl *ctrl = test->priv;
+	struct nfc_dev *nfc_dev = ctrl->ndev->nfc_dev;
+
+	nci_test_start_poll(test, ctrl);
+	nci_test_reply(ctrl, &activated_ntf);
+	flush_workqueue(ctrl->ndev->rx_wq);
+	KUNIT_ASSERT_EQ(test, nfc_dev->n_targets, 1);
+
+	nci_suspend(ctrl->ndev);
+	KUNIT_EXPECT_FALSE(test, ctrl->powered);
+	KUNIT_EXPECT_EQ(test, nfc_dev->n_targets, 0);
+
+	nci_resume(ctrl->ndev);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctrl->ndev->state), NCI_IDLE);
+	KUNIT_EXPECT_EQ(test, ctrl->num_discover_cmds, 1);
+}
+
+/* User space can start again after a failure */
+static void nci_test_resume_failed(struct kunit *test)
+{
+	struct nci_test_ctrl *ctrl = test->priv;
+	struct nfc_dev *nfc_dev = ctrl->ndev->nfc_dev;
+
+	nci_test_start_poll(test, ctrl);
+	nci_suspend(ctrl->ndev);
+	ctrl->discover_fails = true;
+	nci_resume(ctrl->ndev);
+	KUNIT_EXPECT_FALSE(test, nfc_dev->polling);
+
+	ctrl->discover_fails = false;
+	nci_test_start_poll(test, ctrl);
+	KUNIT_EXPECT_EQ(test, atomic_read(&ctrl->ndev->state), NCI_DISCOVERY);
+
+	nfc_dev->dev_up = true;
+	nci_suspend(ctrl->ndev);
+	ctrl->open_fails = true;
+	nci_resume(ctrl->ndev);
+	KUNIT_EXPECT_FALSE(test, nfc_dev->dev_up);
+	KUNIT_EXPECT_FALSE(test, nfc_dev->polling);
+
+	ctrl->open_fails = false;
+	KUNIT_EXPECT_EQ(test, nci_test_up(ctrl), 0);
+}
+
 static const bool nci_test_versions[] = { false, true };
 
 static void nci_test_version_desc(const bool *v2, char *desc)
@@ -425,6 +558,10 @@ static struct kunit_case nci_test_cases[] = {
 	KUNIT_CASE_PARAM(nci_test_nfcee_abort, nci_test_version_gen_params),
 	KUNIT_CASE_PARAM(nci_test_nfcee_unsolicited,
 			 nci_test_version_gen_params),
+	KUNIT_CASE_PARAM(nci_test_suspend_idle, nci_test_version_gen_params),
+	KUNIT_CASE_PARAM(nci_test_suspend_polling, nci_test_version_gen_params),
+	KUNIT_CASE_PARAM(nci_test_suspend_target, nci_test_version_gen_params),
+	KUNIT_CASE_PARAM(nci_test_resume_failed, nci_test_version_gen_params),
 	{}
 };
 

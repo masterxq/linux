@@ -911,8 +911,10 @@ static int nci_start_poll(struct nfc_dev *nfc_dev,
 	rc = nci_request(ndev, nci_rf_discover_req, &param,
 			 msecs_to_jiffies(NCI_RF_DISC_TIMEOUT));
 
-	if (!rc)
+	if (!rc) {
 		ndev->poll_prots = im_protocols;
+		ndev->poll_tm_prots = tm_protocols;
+	}
 
 	return rc;
 }
@@ -1587,6 +1589,70 @@ void nci_unregister_device(struct nci_dev *ndev)
 	nfc_remove_device(ndev->nfc_dev);
 }
 EXPORT_SYMBOL(nci_unregister_device);
+
+/**
+ * nci_suspend - switch the controller off for system sleep
+ * @ndev: The nci device
+ *
+ * For the suspend callback of the driver, while the controller can still be
+ * reached. Nobody handles what the controller finds during the sleep, and even
+ * an idle one takes power. nci_resume() continues with the polling or card
+ * emulation from before. A target in the field is reported as lost. Drivers
+ * with secure elements cannot use this, their mode is not restored.
+ */
+void nci_suspend(struct nci_dev *ndev)
+{
+	struct nfc_dev *nfc_dev = ndev->nfc_dev;
+
+	if (nfc_dev->dep_link_up)
+		nfc_dep_link_down(nfc_dev);
+
+	device_lock(&nfc_dev->dev);
+	ndev->suspended = test_bit(NCI_UP, &ndev->flags);
+	if (ndev->suspended) {
+		ndev->resume_ce = ndev->ce_running;
+		if (ndev->ce_running)
+			nfc_ce_deactivated(nfc_dev);
+		nci_close_device(ndev);
+	}
+	device_unlock(&nfc_dev->dev);
+
+	while (nfc_dev->n_targets)
+		nfc_target_lost(nfc_dev, nfc_dev->targets[0].idx);
+}
+EXPORT_SYMBOL(nci_suspend);
+
+/**
+ * nci_resume - undo nci_suspend()
+ * @ndev: The nci device
+ */
+void nci_resume(struct nci_dev *ndev)
+{
+	struct nfc_dev *nfc_dev = ndev->nfc_dev;
+	int rc;
+
+	device_lock(&nfc_dev->dev);
+	if (!ndev->suspended)
+		goto unlock;
+	ndev->suspended = false;
+
+	rc = nci_open_device(ndev);
+	if (rc)
+		nfc_dev->dev_up = false;
+	else if (ndev->resume_ce)
+		rc = nci_ce_start(nfc_dev);
+	else if (nfc_dev->polling)
+		rc = nci_start_poll(nfc_dev, ndev->poll_prots,
+				    ndev->poll_tm_prots);
+	if (rc) {
+		pr_err("failed to continue after system sleep: %d\n", rc);
+		nfc_ce_detach(nfc_dev, -rc);
+		nfc_dev->polling = false;
+	}
+unlock:
+	device_unlock(&nfc_dev->dev);
+}
+EXPORT_SYMBOL(nci_resume);
 
 /**
  * nci_recv_frame - receive frame from NCI drivers

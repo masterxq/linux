@@ -43,7 +43,6 @@ struct nfc_sock_list {
 
 int cesock_init(void);
 void cesock_exit(void);
-void nfc_ce_detach(struct nfc_dev *dev, int err);
 
 struct nfc_llcp_sdp_tlv;
 
