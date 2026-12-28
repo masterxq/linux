@@ -73,6 +73,9 @@ static int slim_device_probe(struct device *dev)
 	ret = slim_get_logical_addr(sbdev);
 	if (!ret) {
 		slim_device_update_status(sbdev, SLIM_DEVICE_STATUS_UP);
+	} else if (sbdev->may_be_off) {
+		/* The driver asks for the address when it needs the device */
+		ret = 0;
 	} else {
 		dev_err(&sbdev->dev, "Failed to get logical address\n");
 		ret = -EPROBE_DEFER;
@@ -530,6 +533,33 @@ int slim_get_logical_addr(struct slim_device *sbdev)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(slim_get_logical_addr);
+
+/**
+ * slim_query_logical_addr() - Ask the manager for the current logical address
+ *
+ * @sbdev: client handle requesting the address.
+ *
+ * Unlike slim_get_logical_addr() this does not rely on the address known so
+ * far. It is meant for devices that lose their address without a report to
+ * the controller driver, because they are powered off independently of the bus.
+ *
+ * Return: zero if the device is present on the bus, a negative errno otherwise
+ */
+int slim_query_logical_addr(struct slim_device *sbdev)
+{
+	struct slim_controller *ctrl = sbdev->ctrl;
+
+	/* Only a manager outside of this driver knows better */
+	if (!ctrl->get_laddr)
+		return slim_get_logical_addr(sbdev);
+
+	mutex_lock(&ctrl->lock);
+	sbdev->is_laddr_valid = false;
+	mutex_unlock(&ctrl->lock);
+
+	return slim_device_alloc_laddr(sbdev, false);
+}
+EXPORT_SYMBOL_GPL(slim_query_logical_addr);
 
 static void __exit slimbus_exit(void)
 {

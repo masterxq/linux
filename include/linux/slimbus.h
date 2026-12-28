@@ -48,6 +48,8 @@ struct slim_controller;
  * @ctrl: slim controller instance.
  * @laddr: 1-byte Logical address of this device.
  * @is_laddr_valid: indicates if the laddr is valid or not
+ * @may_be_off: set by the driver in probe() if the device can be powered off
+ *	independently of the bus; binding does not wait for the device then
  * @stream_list: List of streams on this device
  * @stream_list_lock: lock to protect the stream list
  *
@@ -62,6 +64,7 @@ struct slim_device {
 	enum slim_device_status	status;
 	u8			laddr;
 	bool			is_laddr_valid;
+	bool			may_be_off;
 	struct list_head	stream_list;
 	spinlock_t stream_list_lock;
 };
@@ -180,6 +183,7 @@ struct slim_device *of_slim_get_device(struct slim_controller *ctrl,
 struct slim_device *slim_get_device(struct slim_controller *ctrl,
 				    struct slim_eaddr *e_addr);
 int slim_get_logical_addr(struct slim_device *sbdev);
+int slim_query_logical_addr(struct slim_device *sbdev);
 
 /* Information Element management messages */
 #define SLIM_MSG_MC_REQUEST_INFORMATION          0x20
