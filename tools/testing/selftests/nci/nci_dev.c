@@ -13,6 +13,8 @@
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <linux/genetlink.h>
 #include <sys/socket.h>
 #include <linux/nfc.h>
@@ -910,6 +912,422 @@ TEST_F(NCI, deinit)
 	rc = send_cmd_with_idx(self->sd, self->fid, self->pid,
 			       NFC_CMD_DEV_UP, self->dev_idex);
 	EXPECT_EQ(rc, 0);
+}
+
+/* Card emulation: the test plays the controller and the reader behind it */
+
+#define MAX_ANSWERS	3
+
+struct nci_step {
+	__u8 cmd[16];			/* expected command */
+	__u8 answers[MAX_ANSWERS][16];	/* the packet header has the length */
+};
+
+struct nci_script {
+	int fd;
+	int num_steps;
+	const struct nci_step *steps;
+};
+
+#define PKT_LEN(p)	(3 + (p)[2])
+
+static void *run_script(void *data)
+{
+	const struct nci_script *script = data;
+	const struct nci_step *step;
+	__u8 buf[258];
+	int i, j, len;
+
+	for (i = 0; i < script->num_steps; i++) {
+		step = &script->steps[i];
+		len = read(script->fd, buf, sizeof(buf));
+		if (len != PKT_LEN(step->cmd) || memcmp(buf, step->cmd, len))
+			return (void *)(intptr_t)(i + 1);
+
+		for (j = 0; j < MAX_ANSWERS && step->answers[j][0]; j++)
+			write(script->fd, step->answers[j],
+			      PKT_LEN(step->answers[j]));
+	}
+
+	return NULL;
+}
+
+#define CE_SEL_INFO(x)	{ { 0x20, 0x02, 0x04, 0x01, 0x32, 0x01, x },	\
+			  { { 0x40, 0x02, 0x02, 0x00, 0x00 } } }
+#define CE_FWI		{ { 0x20, 0x02, 0x04, 0x01, 0x58, 0x01, 0x07 },	\
+			  { { 0x40, 0x02, 0x02, 0x00, 0x00 } } }
+#define CE_ROUTE_HOST	{ { 0x21, 0x01, 0x0c, 0x00, 0x02,		\
+			    0x01, 0x03, 0x00, 0x01, 0x04,		\
+			    0x00, 0x03, 0x00, 0x01, 0x00 },		\
+			  { { 0x41, 0x01, 0x01, 0x00 } } }
+#define CE_ROUTE_NONE	{ { 0x21, 0x01, 0x02, 0x00, 0x00 },		\
+			  { { 0x41, 0x01, 0x01, 0x00 } } }
+#define CE_DISCOVER	{ { 0x21, 0x03, 0x03, 0x01, 0x80, 0x01 },	\
+			  { { 0x41, 0x03, 0x01, 0x00 } } }
+
+/* The routing table comes in two parts and has a route to the host */
+static const struct nci_step ce_start_steps[] = {
+	CE_SEL_INFO(0x20),
+	CE_FWI,
+	{ { 0x21, 0x02, 0x00 },
+	  { { 0x41, 0x02, 0x01, 0x00 },
+	    { 0x61, 0x02, 0x07, 0x01, 0x01, 0x00, 0x03, 0x00, 0x01, 0x00 },
+	    { 0x61, 0x02, 0x02, 0x00, 0x00 } } },
+	CE_ROUTE_HOST,
+	CE_DISCOVER,
+};
+
+/* ISO-DEP is routed to a secure element: the table stays as it is */
+static const struct nci_step ce_offhost_steps[] = {
+	CE_SEL_INFO(0x20),
+	CE_FWI,
+	{ { 0x21, 0x02, 0x00 },
+	  { { 0x41, 0x02, 0x01, 0x00 },
+	    { 0x61, 0x02, 0x07, 0x00, 0x01, 0x01, 0x03, 0x80, 0x01, 0x04 } } },
+	CE_SEL_INFO(0x00),
+};
+
+static const struct nci_step ce_stop_steps[] = {
+	{ { 0x21, 0x06, 0x01, 0x00 }, { { 0x41, 0x06, 0x01, 0x00 } } },
+	CE_ROUTE_NONE,
+	CE_SEL_INFO(0x00),
+};
+
+/* With a reader in the field, a notification ends the deactivation */
+static const struct nci_step ce_stop_active_steps[] = {
+	{ { 0x21, 0x06, 0x01, 0x00 },
+	  { { 0x41, 0x06, 0x01, 0x00 }, { 0x61, 0x06, 0x02, 0x00, 0x00 } } },
+	/* Some controllers clear the table, but report a failure */
+	{ { 0x21, 0x01, 0x02, 0x00, 0x00 }, { { 0x41, 0x01, 0x01, 0x03 } } },
+	{ { 0x21, 0x02, 0x00 },
+	  { { 0x41, 0x02, 0x01, 0x00 }, { 0x61, 0x02, 0x02, 0x00, 0x00 } } },
+	CE_SEL_INFO(0x00),
+};
+
+/* ISO-DEP on NFC-A listen, data packets of up to 16 bytes, one credit */
+static const __u8 ce_activated[] = { 0x61, 0x05, 0x0d, 0x01, 0x02, 0x04, 0x80,
+				     0x10, 0x01, 0x00, 0x80, 0x00, 0x00, 0x02,
+				     0x01, 0x80 };
+static const __u8 ce_field_lost[] = { 0x61, 0x06, 0x02, 0x03, 0x02 };
+static const __u8 ce_credit[] = { 0x60, 0x06, 0x03, 0x01, 0x00, 0x01 };
+static const __u8 ce_cmd[] = { 0x00, 0x00, 0x05, 0x00, 0xb0, 0x00, 0x00, 0x0f };
+static const __u8 ce_rsp[] = { 0x00, 0x00, 0x02, 0x90, 0x00 };
+
+static int ce_socket(void)
+{
+	struct timeval timeout = { .tv_sec = 2 };
+	int sock;
+
+	sock = socket(AF_NFC, SOCK_SEQPACKET, NFC_SOCKPROTO_CE);
+	if (sock >= 0)
+		setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+			   sizeof(timeout));
+
+	return sock;
+}
+
+static int ce_bind(int sock, int dev_idx)
+{
+	struct sockaddr_nfc addr = {
+		.sa_family = AF_NFC,
+		.dev_idx = dev_idx,
+		.nfc_protocol = NFC_PROTO_ISO14443,
+	};
+
+	return bind(sock, (struct sockaddr *)&addr, sizeof(addr)) ? -errno : 0;
+}
+
+/* Returns the step that failed, or the result of bind() */
+static int ce_bind_script(int sock, int dev_idx, int fd,
+			  const struct nci_step *steps, int num_steps)
+{
+	struct nci_script script = { fd, num_steps, steps };
+	pthread_t thread;
+	int failed, rc;
+
+	if (pthread_create(&thread, NULL, run_script, &script))
+		return -1;
+
+	rc = ce_bind(sock, dev_idx);
+	failed = join_thread_status(thread);
+
+	return failed ? : rc;
+}
+
+static int ce_close_script(int sock, int fd, const struct nci_step *steps,
+			   int num_steps)
+{
+	struct nci_script script = { fd, num_steps, steps };
+	pthread_t thread;
+
+	if (pthread_create(&thread, NULL, run_script, &script))
+		return -1;
+
+	close(sock);
+
+	return join_thread_status(thread);
+}
+
+#define CE_BIND(sock, self, steps) \
+	ce_bind_script(sock, (self)->dev_idex, (self)->virtual_nci_fd, steps, \
+		       ARRAY_SIZE(steps))
+#define CE_CLOSE(sock, self, steps) \
+	ce_close_script(sock, (self)->virtual_nci_fd, steps, ARRAY_SIZE(steps))
+
+/* Returns the length of the packet without its type, or an error */
+static int ce_recv(int sock, int type, __u8 *data)
+{
+	__u8 buf[1 + NFC_CE_MAX_LEN];
+	int len = recv(sock, buf, sizeof(buf), 0);
+
+	if (len < 0)
+		return -errno;
+	if (!len || buf[0] != type)
+		return -EPROTO;
+	if (data)
+		memcpy(data, buf + 1, len - 1);
+
+	return len - 1;
+}
+
+static int ce_send(int sock, const __u8 *data, int len)
+{
+	return send(sock, data, len, 0) == len ? 0 : -errno;
+}
+
+static int ce_expect(int fd, const __u8 *pkt, int len)
+{
+	__u8 buf[258];
+
+	return read(fd, buf, sizeof(buf)) == len && !memcmp(buf, pkt, len) ?
+	       0 : -1;
+}
+
+TEST_F(NCI, ce_session)
+{
+	int fd = self->virtual_nci_fd;
+	__u8 data[NFC_CE_MAX_LEN];
+	int sock, other;
+
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+
+	/* The card emulation has one owner */
+	other = ce_socket();
+	ASSERT_GE(other, 0);
+	EXPECT_EQ(ce_bind(other, self->dev_idex), -EBUSY);
+	close(other);
+
+	write(fd, ce_activated, sizeof(ce_activated));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_ACTIVATED, NULL), 0);
+
+	/* One response for each command */
+	EXPECT_EQ(ce_send(sock, &ce_rsp[3], 2), -ENOTCONN);
+	write(fd, ce_cmd, sizeof(ce_cmd));
+	ASSERT_EQ(ce_recv(sock, NFC_CE_MSG_DATA, data), 5);
+	EXPECT_EQ(memcmp(data, &ce_cmd[3], 5), 0);
+	EXPECT_EQ(ce_send(sock, &ce_rsp[3], 2), 0);
+	EXPECT_EQ(ce_expect(fd, ce_rsp, sizeof(ce_rsp)), 0);
+	EXPECT_EQ(ce_send(sock, &ce_rsp[3], 2), -ENOTCONN);
+
+	write(fd, ce_field_lost, sizeof(ce_field_lost));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DEACTIVATED, NULL), 0);
+
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_steps), 0);
+
+	/* Everything is as before */
+	EXPECT_EQ(start_polling(self->dev_idex, self->proto, fd, self->sd,
+				self->fid, self->pid), 0);
+	EXPECT_EQ(stop_polling(self->dev_idex, fd, self->sd, self->fid,
+			       self->pid), 0);
+}
+
+TEST_F(NCI, ce_fragments)
+{
+	int fd = self->virtual_nci_fd;
+	__u8 data[NFC_CE_MAX_LEN];
+	__u8 pkt[3 + 16];
+	__u8 rsp[20];
+	int i, sock;
+
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+	write(fd, ce_activated, sizeof(ce_activated));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_ACTIVATED, NULL), 0);
+
+	/* A command beyond the limit is dropped up to its last packet */
+	memset(pkt, 0x55, sizeof(pkt));
+	pkt[1] = 0;
+	pkt[2] = 16;
+	for (i = 0; i < NFC_CE_MAX_LEN / 16 + 2; i++) {
+		pkt[0] = 0x10;
+		write(fd, pkt, sizeof(pkt));
+	}
+	pkt[0] = 0x00;
+	write(fd, pkt, sizeof(pkt));
+
+	/* The next one comes in two packets */
+	pkt[0] = 0x10;
+	write(fd, pkt, sizeof(pkt));
+	write(fd, ce_cmd, sizeof(ce_cmd));
+	ASSERT_EQ(ce_recv(sock, NFC_CE_MSG_DATA, data), 21);
+	EXPECT_EQ(memcmp(data, &pkt[3], 16), 0);
+	EXPECT_EQ(memcmp(&data[16], &ce_cmd[3], 5), 0);
+
+	/* The second part of the response waits for the credit */
+	memset(rsp, 0x55, sizeof(rsp));
+	EXPECT_EQ(ce_send(sock, rsp, sizeof(rsp)), 0);
+	EXPECT_EQ(ce_expect(fd, pkt, sizeof(pkt)), 0);
+	write(fd, ce_credit, sizeof(ce_credit));
+	pkt[0] = 0x00;
+	pkt[2] = 4;
+	EXPECT_EQ(ce_expect(fd, pkt, 3 + 4), 0);
+
+	EXPECT_EQ(ce_send(sock, data, 0), -EINVAL);
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_active_steps), 0);
+}
+
+/* Nothing of a session gets into the next one */
+TEST_F(NCI, ce_field_lost)
+{
+	int fd = self->virtual_nci_fd;
+	__u8 data[NFC_CE_MAX_LEN];
+	__u8 rsp[20] = {};
+	__u8 pkt[3 + 16] = { 0x10, 0x00, 16 };
+	int sock;
+
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+
+	/* The field goes after the first packet of a response ... */
+	write(fd, ce_activated, sizeof(ce_activated));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_ACTIVATED, NULL), 0);
+	write(fd, ce_cmd, sizeof(ce_cmd));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DATA, data), 5);
+	EXPECT_EQ(ce_send(sock, rsp, sizeof(rsp)), 0);
+	EXPECT_EQ(ce_expect(fd, pkt, sizeof(pkt)), 0);
+	write(fd, ce_field_lost, sizeof(ce_field_lost));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DEACTIVATED, NULL), 0);
+
+	/* ... within a command ... */
+	write(fd, ce_activated, sizeof(ce_activated));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_ACTIVATED, NULL), 0);
+	write(fd, pkt, sizeof(pkt));
+	write(fd, ce_field_lost, sizeof(ce_field_lost));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DEACTIVATED, NULL), 0);
+
+	/* ... and before the response, with a new reader at once */
+	write(fd, ce_activated, sizeof(ce_activated));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_ACTIVATED, NULL), 0);
+	write(fd, ce_cmd, sizeof(ce_cmd));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DATA, data), 5);
+	write(fd, ce_field_lost, sizeof(ce_field_lost));
+	write(fd, ce_activated, sizeof(ce_activated));
+	write(fd, ce_cmd, sizeof(ce_cmd));
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DEACTIVATED, NULL), 0);
+	EXPECT_EQ(ce_send(sock, rsp, sizeof(rsp)), -ENOTCONN);
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_ACTIVATED, NULL), 0);
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DATA, data), 5);
+	EXPECT_EQ(ce_send(sock, &ce_rsp[3], 2), 0);
+	EXPECT_EQ(ce_expect(fd, ce_rsp, sizeof(ce_rsp)), 0);
+
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_active_steps), 0);
+}
+
+/* A killed owner leaves only after the controller stopped listening */
+TEST_F(NCI, ce_owner_killed)
+{
+	struct nci_script script = { self->virtual_nci_fd,
+				     ARRAY_SIZE(ce_stop_steps), ce_stop_steps };
+	pthread_t thread;
+	int ready[2];
+	pid_t child;
+	int rc, sock;
+
+	ASSERT_EQ(pipe(ready), 0);
+	child = fork();
+	ASSERT_GE(child, 0);
+	if (!child) {
+		sock = ce_socket();
+		rc = CE_BIND(sock, self, ce_start_steps);
+		write(ready[1], &rc, sizeof(rc));
+		pause();
+		_exit(0);
+	}
+
+	ASSERT_EQ(read(ready[0], &rc, sizeof(rc)), sizeof(rc));
+	ASSERT_EQ(rc, 0);
+	ASSERT_EQ(kill(child, SIGKILL), 0);
+
+	/* Let the first command wait for its response */
+	usleep(200000);
+	EXPECT_EQ(waitpid(child, NULL, WNOHANG), 0);
+
+	ASSERT_EQ(pthread_create(&thread, NULL, run_script, &script), 0);
+	EXPECT_EQ(waitpid(child, NULL, 0), child);
+	EXPECT_EQ(join_thread_status(thread), 0);
+
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_steps), 0);
+}
+
+TEST_F(NCI, ce_offhost_route)
+{
+	int sock;
+
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	EXPECT_EQ(CE_BIND(sock, self, ce_offhost_steps), -EBUSY);
+
+	/* The socket and the device can still be used */
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_steps), 0);
+}
+
+/* Switching the device off ends the emulation, closing the socket is silent */
+TEST_F(NCI, ce_device_down)
+{
+	int fd = self->virtual_nci_fd;
+	pthread_t thread;
+	int sock;
+
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+
+	ASSERT_EQ(pthread_create(&thread, NULL,
+				 self->isNCI2 ? virtual_deinit_v2 :
+						virtual_deinit, &fd), 0);
+	EXPECT_EQ(send_cmd_with_idx(self->sd, self->fid, self->pid,
+				    NFC_CMD_DEV_DOWN, self->dev_idex), 0);
+	EXPECT_EQ(join_thread_status(thread), 0);
+	self->open_state = false;
+
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DATA, NULL), -ENETDOWN);
+	EXPECT_EQ(ce_send(sock, &ce_rsp[3], 2), -ENOTCONN);
+	close(sock);
+}
+
+/* The device goes away while a socket still has it */
+TEST_F(NCI, ce_device_removed)
+{
+	int sock;
+
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+
+	close(self->virtual_nci_fd);
+	self->virtual_nci_fd = -1;
+	self->open_state = false;
+
+	EXPECT_EQ(ce_recv(sock, NFC_CE_MSG_DATA, NULL), -ENODEV);
+	close(sock);
 }
 
 TEST_HARNESS_MAIN
