@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/oneplus,enchilada-dash.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OnePlus Dash charging controller
+
+maintainers:
+  - masterxq <masterxq@users.noreply.github.com>
+
+description:
+  Microcontroller of the OnePlus 6 which lets a Dash adapter charge the battery
+  directly, past the converter of the charger. It talks to the adapter over the
+  USB data lines, reads the fuel gauge as a second master on the I2C bus, and
+  asks the phone for permission over two GPIOs. Its own I2C address belongs to
+  its boot loader.
+
+properties:
+  compatible:
+    const: oneplus,enchilada-dash
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+    description: Reset of the microcontroller.
+
+  switch-gpios:
+    description:
+      Switches of the USB data lines. Active connects them to the
+      microcontroller, inactive to the USB PHY.
+    items:
+      - description: first data line
+      - description: second data line
+
+  clk-gpios:
+    maxItems: 1
+    description: Clock of the messages, driven by the phone.
+
+  data-gpios:
+    maxItems: 1
+    description:
+      Data of the messages, bidirectional. The microcontroller announces a
+      message with a rising edge, so this has to be able to trigger interrupts.
+
+  oneplus,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Fuel gauge of the battery, which the microcontroller reads too.
+
+  oneplus,charger:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Conventional charger of the same battery and port.
+
+  oneplus,usb-c-port:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: USB Type-C port controller of the port the adapter is plugged into.
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+  - switch-gpios
+  - clk-gpios
+  - data-gpios
+  - oneplus,fuel-gauge
+  - oneplus,charger
+  - oneplus,usb-c-port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        charging-controller@26 {
+            compatible = "oneplus,enchilada-dash";
+            reg = <0x26>;
+            reset-gpios = <&tlmm 102 GPIO_ACTIVE_HIGH>;
+            switch-gpios = <&tlmm 37 GPIO_ACTIVE_HIGH>,
+                           <&tlmm 51 GPIO_ACTIVE_HIGH>;
+            clk-gpios = <&tlmm 43 GPIO_ACTIVE_HIGH>;
+            data-gpios = <&tlmm 44 GPIO_ACTIVE_HIGH>;
+            oneplus,fuel-gauge = <&bq27441_fg>;
+            oneplus,charger = <&pmi8998_charger>;
+            oneplus,usb-c-port = <&pmi8998_typec>;
+        };
+    };
