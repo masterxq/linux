@@ -17,6 +17,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/media/qcom/vfe170-config.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
@@ -166,6 +167,13 @@ struct vfe170_isp {
 	bool bank_free;
 	/* Set by the interrupt handler without the lock */
 	bool frame_over;
+
+	/* Only used by the interrupt handler */
+	/* The frame of the epoch being handled has ended already */
+	bool frame_ended;
+	ktime_t epoch_time;
+	s64 epoch_to_eof;
+
 	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
 	struct completion drained;
 	struct isp_stats_setup setup;
@@ -1840,12 +1848,30 @@ void vfe170_isp_isr_sof(struct vfe_device *vfe)
 /*
  * vfe170_isp_isr_eof - Process the end of a frame
  * @vfe: VFE device
+ * @epoch: There is an epoch interrupt as well
  *
- * To be called before the interrupt status is cleared.
+ * To be called before the interrupt status is cleared, and before
+ * vfe170_isp_isr_epoch().
+ *
+ * If the interrupt is late, the end of a frame and the epoch of the next one
+ * come together. That is the case if the epoch of the frame that ends has been
+ * seen before, unless the handler was so late that the next frame has ended as
+ * well. This takes longer than two times the time from the epoch to the end.
  */
-void vfe170_isp_isr_eof(struct vfe_device *vfe)
+void vfe170_isp_isr_eof(struct vfe_device *vfe, bool epoch)
 {
-	WRITE_ONCE(vfe->isp->frame_over, true);
+	struct vfe170_isp *isp = vfe->isp;
+	s64 time = ktime_us_delta(ktime_get(), isp->epoch_time);
+
+	if (epoch)
+		isp->frame_ended = isp->frame_over ||
+				   time >= 2 * isp->epoch_to_eof;
+	else if (!isp->epoch_to_eof)
+		isp->epoch_to_eof = time;
+	else
+		isp->epoch_to_eof += (time - isp->epoch_to_eof) >> 3;
+
+	WRITE_ONCE(isp->frame_over, true);
 
 	/* Set the flag before the status is cleared */
 	wmb();
@@ -1854,17 +1880,19 @@ void vfe170_isp_isr_eof(struct vfe_device *vfe)
 /*
  * vfe170_isp_isr_epoch - Process the first lines of a frame
  * @vfe: VFE device
- * @over: The frame has ended already
  *
  * The registers written during the last frame have been taken over by now.
  */
-void vfe170_isp_isr_epoch(struct vfe_device *vfe, bool over)
+void vfe170_isp_isr_epoch(struct vfe_device *vfe)
 {
 	struct vfe170_isp *isp = vfe->isp;
 
+	isp->epoch_time = ktime_get();
+
 	spin_lock(&vfe->output_lock);
-	if (!over)
+	if (!isp->frame_ended)
 		WRITE_ONCE(isp->frame_over, false);
+	isp->frame_ended = false;
 	isp->bank_free = true;
 	if (isp->streaming && (isp->params_ready || isp_first_params(isp)))
 		kthread_queue_work(isp->worker, &isp->params_work);
@@ -2082,6 +2110,8 @@ void vfe170_isp_start(struct vfe_line *line)
 
 	isp->sequence = ~0;
 	isp->frame_over = true;
+	isp->frame_ended = false;
+	isp->epoch_to_eof = 0;
 	reinit_completion(&isp->drained);
 	isp_finish_params(isp, 0);
 

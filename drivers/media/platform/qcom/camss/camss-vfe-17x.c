@@ -263,7 +263,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	status1 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_1);
 
 	if (vfe_has_isp(vfe) && status0 & STATUS_0_CAMIF_EOF)
-		vfe170_isp_isr_eof(vfe);
+		vfe170_isp_isr_eof(vfe, status0 & STATUS_0_CAMIF_EPOCH0);
 
 	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
 	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
@@ -325,7 +325,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
 
 		if (status0 & STATUS_0_CAMIF_EPOCH0)
-			vfe170_isp_isr_epoch(vfe, status0 & STATUS_0_CAMIF_EOF);
+			vfe170_isp_isr_epoch(vfe);
 	}
 
 	return IRQ_HANDLED;
