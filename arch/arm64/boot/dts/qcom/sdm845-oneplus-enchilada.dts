@@ -20,13 +20,16 @@
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4400000>;
 
-		/*
-		 * Typical designs have multiple charger ICs which can handle more
-		 * current but the OnePlus 6/T do not, hence the lower limit. This
-		 * does not apply when using the Dash Charger, however this is not
-		 * yet supported.
-		 */
-		constant-charge-current-max-microamp = <1800000>;
+		/* Limit of the switching charger, Dash Charge bypasses it */
+		constant-charge-current-max-microamp = <1950000>;
+	};
+
+	/* Die temperature of the PMIC that contains the charger */
+	charger_die: charger-temperature-sensor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmi8998_rradc 7>;
+		io-channel-names = "sensor-channel";
 	};
 
 	main_cam_ois: main-cam-ois-regulator {
@@ -41,6 +44,32 @@
 		enable-active-high;
 
 		vin-supply = <&vreg_l22a_3p3>;
+	};
+};
+
+/ {
+	thermal-zones {
+		charger-thermal {
+			polling-delay-passive = <5000>;
+			polling-delay = <30000>;
+			thermal-sensors = <&charger_die>;
+
+			trips {
+				charger_warm: charger-warm {
+					temperature = <65000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&charger_warm>;
+					cooling-device = <&pmi8998_charger THERMAL_NO_LIMIT
+							  THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 };
 
@@ -80,6 +109,19 @@
 
 &pmi8998_charger {
 	monitored-battery = <&battery>;
+	input-current-limit-microamp = <1800000>;
+	#cooling-cells = <2>;
+
+	/* The thermistor of the battery is connected to its fuel gauge */
+	qcom,battery-gauge = <&bq27441_fg>;
+	qcom,charge-temperature-zones =
+		<(-3000)  275000 3975000>,
+		<     0   425000 4400000>,
+		<  5000   725000 4400000>,
+		< 12000  1375000 4400000>,
+		< 16000  1950000 4400000>,
+		< 45000   750000 4080000>,
+		< 53000        0       0>;
 };
 
 &pmi8998_lpg {
