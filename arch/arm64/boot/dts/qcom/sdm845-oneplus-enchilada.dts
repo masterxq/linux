@@ -222,6 +222,11 @@
 	};
 };
 
+&rear_cam {
+	nvmem-cells = <&rear_cam_phase_gains>;
+	nvmem-cell-names = "phase-gains";
+};
+
 &rear_cam_eeprom {
 	nvmem-layout {
 		compatible = "fixed-layout";
@@ -230,6 +235,10 @@
 
 		rear_cam_ois_calibration: calibration@112 {
 			reg = <0x112 0x26>;
+		};
+
+		rear_cam_phase_gains: phase-gains@700 {
+			reg = <0x700 0x8e>;
 		};
 	};
 };
