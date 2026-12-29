@@ -333,6 +333,24 @@ static void vfe_violation_read(struct vfe_device *vfe)
 }
 
 /*
+ * vfe_isr_return_buffers - Give the complete buffers back
+ * @vfe: VFE device
+ *
+ * This takes the time to invalidate the caches for a whole image, about as
+ * long as the blanking of a fast sensor mode. The new buffers have to reach
+ * the hardware before the next frame, so do that for all outputs first.
+ */
+static void vfe_isr_return_buffers(struct vfe_device *vfe)
+{
+	struct camss_buffer *buf, *next;
+
+	list_for_each_entry_safe(buf, next, &vfe->done_bufs, queue) {
+		list_del(&buf->queue);
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	}
+}
+
+/*
  * vfe_isr - VFE module interrupt handler
  * @irq: Interrupt line
  * @dev: VFE device
@@ -412,10 +430,12 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	}
 
 	/* A finished frame belongs in front of the start of the next one */
-	if (vfe_has_isp(vfe)) {
-		if (vfe_bus_status[1] & STATUS1_WM_STATS)
-			vfe170_isp_isr_stats_done(vfe, vfe_bus_status[1]);
+	if (vfe_has_isp(vfe) && vfe_bus_status[1] & STATUS1_WM_STATS)
+		vfe170_isp_isr_stats_done(vfe, vfe_bus_status[1]);
 
+	vfe_isr_return_buffers(vfe);
+
+	if (vfe_has_isp(vfe)) {
 		if (status0 & STATUS_0_CAMIF_SOF)
 			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
 
@@ -611,7 +631,7 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	if (ready_buf)
-		vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+		list_add_tail(&ready_buf->queue, &vfe->done_bufs);
 }
 
 /*
@@ -744,7 +764,7 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	if (ready_buf)
-		vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+		list_add_tail(&ready_buf->queue, &vfe->done_bufs);
 
 	return;
 
@@ -784,6 +804,7 @@ static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
 {
 	vfe->isr_ops = vfe_isr_ops_170;
 	vfe->video_ops = vfe_video_ops_170;
+	INIT_LIST_HEAD(&vfe->done_bufs);
 }
 
 const struct vfe_hw_ops vfe_ops_170 = {

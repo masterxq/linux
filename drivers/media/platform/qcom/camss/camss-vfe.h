@@ -204,6 +204,7 @@ struct vfe_device {
 	bool blanking; /* between two frames of the PIX interface, set by the ISR */
 	spinlock_t output_lock;
 	enum vfe_line_id wm_output_map[VFE_WM_NUM];
+	struct list_head done_bufs; /* complete, used by the ISR only */
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
 	u8 was_streaming;
