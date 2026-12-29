@@ -748,6 +748,10 @@ static void dpu_crtc_frame_event_work(struct kthread_work *work)
 		DPU_ERROR("crtc%d ts:%lld received panel dead event\n",
 				crtc->base.id, ktime_to_ns(fevent->ts));
 
+	/* Without a TE signal the vblank interrupt never sends the event */
+	if (fevent->event & DPU_ENCODER_FRAME_EVENT_ERROR)
+		dpu_crtc_finish_flip(crtc, true);
+
 	if (frame_done)
 		complete_all(&dpu_crtc->frame_done_comp);
 
