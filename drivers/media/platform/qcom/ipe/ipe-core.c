@@ -368,11 +368,12 @@ static void ipe_remove(struct platform_device *pdev)
 {
 	struct ipe *ipe = platform_get_drvdata(pdev);
 
-	ipe_video_cleanup(ipe);
+	ipe_video_unregister(ipe);
 	pm_runtime_dont_use_autosuspend(ipe->dev);
 	pm_runtime_disable(ipe->dev);
 	if (!pm_runtime_status_suspended(ipe->dev))
 		ipe_power_off(ipe);
+	ipe_video_cleanup(ipe);
 	ipe_hfi_cleanup(&ipe->hfi);
 }
 

@@ -123,6 +123,7 @@ struct ipe {
 };
 
 int ipe_video_init(struct ipe *ipe);
+void ipe_video_unregister(struct ipe *ipe);
 void ipe_video_cleanup(struct ipe *ipe);
 void ipe_video_frame_done(struct ipe *ipe, u32 cookie, int error);
 void ipe_video_failed(struct ipe *ipe);

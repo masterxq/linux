@@ -464,6 +464,13 @@ static void recover(struct ipe *ipe)
 {
 	int i, ret;
 
+	/* Runtime PM must not turn it off at the same time */
+	pm_runtime_get_noresume(ipe->dev);
+	pm_runtime_barrier(ipe->dev);
+	/* It has been turned off, the next start is a new one anyway */
+	if (!READ_ONCE(ipe->failed))
+		goto out;
+
 	dev_err(ipe->dev, "restart of the firmware\n");
 	ipe_power_off(ipe);
 	ipe->configured = false;
@@ -479,10 +486,13 @@ static void recover(struct ipe *ipe)
 		ret = ipe_power_on(ipe);
 	if (ret < 0) {
 		dev_err(ipe->dev, "restart fails: %d\n", ret);
-		return;
+		goto out;
 	}
-	guard(spinlock_irqsave)(&ipe->lock);
-	ipe->failed = false;
+	scoped_guard(spinlock_irqsave, &ipe->lock)
+		ipe->failed = false;
+out:
+	pm_runtime_mark_last_busy(ipe->dev);
+	pm_runtime_put_autosuspend(ipe->dev);
 }
 
 static void ipe_work(struct work_struct *work)
@@ -567,6 +577,10 @@ void ipe_video_failed(struct ipe *ipe)
 /* No job is left. The references are large, do not keep them without a user */
 void ipe_video_powered_off(struct ipe *ipe)
 {
+	/* The last interrupt may have started it again */
+	cancel_delayed_work_sync(&ipe->watchdog);
+	scoped_guard(spinlock_irqsave, &ipe->lock)
+		ipe->failed = false;
 	ipe->configured = false;
 	free_references(ipe);
 }
@@ -1101,7 +1115,7 @@ err_media:
 	return ret;
 }
 
-void ipe_video_cleanup(struct ipe *ipe)
+void ipe_video_unregister(struct ipe *ipe)
 {
 	int i;
 
@@ -1111,6 +1125,13 @@ void ipe_video_cleanup(struct ipe *ipe)
 	v4l2_device_unregister_subdev(&ipe->sd);
 	v4l2_device_unregister(&ipe->v4l2_dev);
 	media_device_cleanup(&ipe->mdev);
+	/* Nothing may start the firmware again from here on */
+	ipe_video_suspend(ipe);
+}
+
+/* The interrupt uses the work, the engine has to be off */
+void ipe_video_cleanup(struct ipe *ipe)
+{
 	cancel_delayed_work_sync(&ipe->watchdog);
 	destroy_workqueue(ipe->wq);
 	free_scratch(ipe);
