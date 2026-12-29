@@ -495,6 +495,11 @@ static int load_firmware(struct ipe_hfi *hfi, const char *name)
 	return ret;
 }
 
+/*
+ * On its start the firmware resets the cores and waits until they are done. It
+ * does not answer the first command before that, so that success also means that
+ * no core uses the memory any more.
+ */
 int ipe_hfi_start(struct ipe_hfi *hfi)
 {
 	/* Errors only, unless the log is wanted */
@@ -563,6 +568,7 @@ err_halt:
 	return ret;
 }
 
+/* Sets hfi->failed if the firmware does not come to a rest by itself */
 void ipe_hfi_stop(struct ipe_hfi *hfi)
 {
 	const u32 cmd[] = { 8, CMD_POWER_DOWN };
@@ -573,9 +579,11 @@ void ipe_hfi_stop(struct ipe_hfi *hfi)
 		scoped_guard(mutex, &hfi->call_lock)
 			call(hfi, cmd, ARRAY_SIZE(cmd), MSG_POWER_DOWN_DONE);
 		if (readl_poll_timeout(hfi->csr + CSR_STATUS, value,
-				       value & CSR_STATUS_WFI, 100, 100000))
+				       value & CSR_STATUS_WFI, 100, 100000)) {
 			dev_warn(hfi->dev, "firmware does not idle: %#x\n",
 				 value);
+			hfi->failed = true;
+		}
 	}
 	reason[SHARED_FAILURE_SIZE - 1] = 0;
 	if (reason[0] >= ' ' && reason[0] <= '~')

@@ -31,6 +31,9 @@
 /* The firmware gives up after 1 s */
 #define WATCHDOG_MS		2000
 
+/* With a second failure in this time the engine is not used any more */
+#define RESTART_INTERVAL_MS	10000
+
 #define PARAMS_SIZE		v4l2_isp_buffer_size(IPE170_PARAMS_MAX_SIZE)
 
 /* Room for the packet and the register programs of a job */
@@ -151,7 +154,7 @@ static struct ipe_job *take_job(struct ipe *ipe)
 	guard(spinlock_irqsave)(&ipe->lock);
 
 	job = &ipe->jobs[ipe->next_job];
-	if (ipe->suspended || ipe->failed || job->busy)
+	if (ipe->suspended || ipe->failed || ipe->broken || job->busy)
 		return NULL;
 	if (!ipe->nodes[IPE_NODE_INPUT].streaming ||
 	    (!ipe->nodes[IPE_NODE_OUTPUT0].streaming &&
@@ -170,6 +173,7 @@ static struct ipe_job *take_job(struct ipe *ipe)
 						   struct ipe_buffer, list);
 		list_del(&job->buffers[i]->list);
 	}
+	job->buffers[IPE_NODE_INPUT]->vb.sequence = ipe->sequence++;
 	job->busy = true;
 	job->cookie = ++ipe->next_cookie;
 	ipe->next_job = (ipe->next_job + 1) % IPE_NUM_JOBS;
@@ -464,6 +468,8 @@ static int run_job(struct ipe *ipe, struct ipe_job *job)
 /* Start the firmware again and return the frames it still had */
 static void recover(struct ipe *ipe)
 {
+	ktime_t now = ktime_get();
+	bool broken;
 	int i, ret;
 
 	/* Runtime PM must not turn it off at the same time */
@@ -474,27 +480,49 @@ static void recover(struct ipe *ipe)
 		goto out;
 
 	dev_err(ipe->dev, "restart of the firmware\n");
-	ipe_power_off(ipe);
+	broken = ipe->last_restart &&
+		 ktime_ms_delta(now, ipe->last_restart) < RESTART_INTERVAL_MS;
+	ipe->last_restart = now;
 	ipe->configured = false;
-
-	for (i = 0; i < IPE_NUM_JOBS; i++)
-		finish_job(ipe, &ipe->jobs[i], ipe->jobs[i].cookie,
-			   VB2_BUF_STATE_ERROR);
 
 	/* Runtime PM thinks that it is off if the system has failed to resume it */
 	if (pm_runtime_status_suspended(ipe->dev))
 		ret = pm_runtime_resume(ipe->dev);
 	else
-		ret = ipe_power_on(ipe);
-	if (ret < 0) {
+		ret = ipe_restart(ipe);
+
+	/* The cores use the buffers until they are reset */
+	for (i = 0; i < IPE_NUM_JOBS; i++)
+		finish_job(ipe, &ipe->jobs[i], ipe->jobs[i].cookie,
+			   VB2_BUF_STATE_ERROR);
+
+	if (ret < 0)
 		dev_err(ipe->dev, "restart fails: %d\n", ret);
-		goto out;
-	}
-	scoped_guard(spinlock_irqsave, &ipe->lock)
+	if (ret < 0 || broken)
+		dev_err(ipe->dev, "too many failures, not used any more\n");
+	scoped_guard(spinlock_irqsave, &ipe->lock) {
 		ipe->failed = false;
+		ipe->broken |= ret < 0 || broken;
+	}
 out:
 	pm_runtime_mark_last_busy(ipe->dev);
 	pm_runtime_put_autosuspend(ipe->dev);
+}
+
+/* Return what is queued to the nodes that stream */
+static void fail_buffers(struct ipe *ipe)
+{
+	struct ipe_buffer *buf, *next;
+	LIST_HEAD(buffers);
+	int i;
+
+	scoped_guard(spinlock_irqsave, &ipe->lock)
+		for (i = 0; i < IPE_NUM_NODES; i++)
+			if (ipe->nodes[i].streaming)
+				list_splice_tail_init(&ipe->nodes[i].buffers,
+						      &buffers);
+	list_for_each_entry_safe(buf, next, &buffers, list)
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 }
 
 static void ipe_work(struct work_struct *work)
@@ -508,6 +536,9 @@ static void ipe_work(struct work_struct *work)
 
 	if (READ_ONCE(ipe->failed) && !READ_ONCE(ipe->suspended))
 		recover(ipe);
+
+	if (READ_ONCE(ipe->broken))
+		fail_buffers(ipe);
 
 	while ((job = take_job(ipe))) {
 		if (job->buffers[IPE_NODE_PARAMS])
@@ -747,7 +778,8 @@ static int ipe_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct ipe *ipe = node->ipe;
 	int ret;
 
-	ret = pm_runtime_resume_and_get(ipe->dev);
+	ret = READ_ONCE(ipe->broken) ? -EIO :
+				       pm_runtime_resume_and_get(ipe->dev);
 	if (ret) {
 		return_buffers(node, VB2_BUF_STATE_QUEUED);
 		return ret;
@@ -758,8 +790,11 @@ static int ipe_start_streaming(struct vb2_queue *q, unsigned int count)
 		ipe->params.enabled = 0;
 		ipe->reference_valid = false;
 	}
-	scoped_guard(spinlock_irqsave, &ipe->lock)
+	scoped_guard(spinlock_irqsave, &ipe->lock) {
 		node->streaming = true;
+		if (node->id == IPE_NODE_INPUT)
+			ipe->sequence = 0;
+	}
 	queue_work(ipe->wq, &ipe->work);
 	return 0;
 }
@@ -898,6 +933,9 @@ static int ipe_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 	if (vb2_is_busy(&node->queue))
 		return -EBUSY;
+	/* Tell the user before the buffers get allocated */
+	if (READ_ONCE(node->ipe->broken))
+		return -EIO;
 	adjust_format(node, f);
 	node->format = *f;
 	return 0;

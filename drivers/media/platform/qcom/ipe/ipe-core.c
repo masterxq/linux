@@ -91,6 +91,9 @@ int ipe_power_on(struct ipe *ipe)
 	u32 version, core;
 	int i, ret;
 
+	if (ipe->broken)
+		return -EIO;
+
 	ret = icc_set_bw(ipe->icc_cfg, 0, MBps_to_icc(300));
 	if (ret)
 		return ret;
@@ -145,22 +148,66 @@ err_icc_cfg:
 	return ret;
 }
 
-void ipe_power_off(struct ipe *ipe)
+/*
+ * Start the firmware again after a failure. The cores can still be at work on a
+ * frame. Without their clocks they stall the bus, which resets the system. So
+ * keep all on and let the firmware reset the cores.
+ */
+int ipe_restart(struct ipe *ipe)
+{
+	int ret;
+
+	ipe_hfi_stop(&ipe->hfi);
+	ret = ipe_hfi_start(&ipe->hfi);
+	if (ret && !ipe->stuck) {
+		dev_err(ipe->dev, "no reset of the cores, leave them on\n");
+		ipe->stuck = true;
+		ipe->broken = true;
+		/* Without the driver the power would go off */
+		__module_get(THIS_MODULE);
+	}
+	return ret;
+}
+
+static int stop_firmware(struct ipe *ipe)
+{
+	int i, ret;
+
+	for (i = 0; i < 2; i++) {
+		if (ipe->hfi.failed) {
+			ret = ipe_restart(ipe);
+			if (ret)
+				return ret;
+		}
+		ipe_hfi_stop(&ipe->hfi);
+		if (!ipe->hfi.failed)
+			return 0;
+	}
+	/* The cores have been reset, only the processor does not idle */
+	return 0;
+}
+
+/* Fails if the power has to stay on */
+int ipe_power_off(struct ipe *ipe)
 {
 	int i;
 
+	if (ipe->stuck)
+		return -EBUSY;
 	/* Off already if a restart has failed */
 	if (!ipe->powered)
-		return;
+		return 0;
+	if (stop_firmware(ipe))
+		return -EBUSY;
 	ipe->powered = false;
 
-	ipe_hfi_stop(&ipe->hfi);
 	clk_bulk_disable_unprepare(ipe->num_clks, ipe->clks);
 	for (i = ipe->gdscs->num_pds - 1; i >= 0; i--)
 		pm_runtime_put_sync(ipe->gdscs->pd_devs[i]);
 	dev_pm_opp_set_opp(ipe->dev, NULL);
 	icc_set_bw(ipe->icc_mem, 0, 0);
 	icc_set_bw(ipe->icc_cfg, 0, 0);
+	return 0;
 }
 
 /* Select the clock rate and bandwidth for frames of the given size */
@@ -211,8 +258,11 @@ static int ipe_runtime_resume(struct device *dev)
 static int ipe_runtime_suspend(struct device *dev)
 {
 	struct ipe *ipe = dev_get_drvdata(dev);
+	int ret;
 
-	ipe_power_off(ipe);
+	ret = ipe_power_off(ipe);
+	if (ret)
+		return ret;
 	ipe_video_powered_off(ipe);
 	return 0;
 }
@@ -223,6 +273,9 @@ static int ipe_suspend(struct device *dev)
 	int ret;
 
 	ipe_video_suspend(ipe);
+	/* The system can sleep nevertheless */
+	if (ipe->stuck)
+		return 0;
 	ret = pm_runtime_force_suspend(dev);
 	if (ret)
 		ipe_video_resume(ipe, false);
@@ -231,10 +284,12 @@ static int ipe_suspend(struct device *dev)
 
 static int ipe_resume(struct device *dev)
 {
-	int ret;
+	struct ipe *ipe = dev_get_drvdata(dev);
+	int ret = 0;
 
-	ret = pm_runtime_force_resume(dev);
-	ipe_video_resume(dev_get_drvdata(dev), ret);
+	if (!ipe->stuck)
+		ret = pm_runtime_force_resume(dev);
+	ipe_video_resume(ipe, ret);
 	return ret;
 }
 

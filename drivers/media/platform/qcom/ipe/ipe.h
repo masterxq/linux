@@ -79,6 +79,8 @@ struct ipe {
 	struct icc_path *icc_mem;
 	struct icc_path *icc_cfg;
 	bool powered;
+	/* The cores may use the bus, the power must stay on */
+	bool stuck;
 
 	struct ipe_hfi hfi;
 
@@ -93,8 +95,12 @@ struct ipe {
 	struct ipe_job jobs[IPE_NUM_JOBS];
 	unsigned int next_job;
 	u32 next_cookie;
+	u32 sequence;
 	bool suspended;
 	bool failed;
+	/* Failed too often, no jobs any more */
+	bool broken;
+	ktime_t last_restart;
 	wait_queue_head_t idle;
 
 	/* All below is only used by the worker and while it can't run */
@@ -132,7 +138,8 @@ void ipe_video_suspend(struct ipe *ipe);
 void ipe_video_resume(struct ipe *ipe, bool failed);
 
 int ipe_power_on(struct ipe *ipe);
-void ipe_power_off(struct ipe *ipe);
+int ipe_power_off(struct ipe *ipe);
+int ipe_restart(struct ipe *ipe);
 int ipe_set_load(struct ipe *ipe, u64 bytes, u64 cycles);
 
 #endif
