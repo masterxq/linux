@@ -877,11 +877,13 @@ static void sim_start(struct dash_sim *sim)
 	KUNIT_EXPECT_TRUE(test, sim->direct);
 	KUNIT_EXPECT_TRUE(test, sim->vbus_ignored);
 	KUNIT_EXPECT_EQ(test, sim->usb_role, USB_ROLE_NONE);
-	KUNIT_EXPECT_FALSE(test, sim_online(sim));
+	/* From the permission on, not only with the first current */
+	KUNIT_EXPECT_TRUE(test, sim_online(sim));
+	KUNIT_EXPECT_EQ(test, power_supply_am_i_supplied(sim->dash->gauge), 1);
 
 	sim_battery(sim, 270, 3950, 3500, 51);
 	KUNIT_ASSERT_EQ(test, sim_ask(sim, DASH_MSG_BATTERY), DASH_ANSWER_ALLOW);
-	KUNIT_EXPECT_TRUE(test, sim_wait(sim_online(sim), 100));
+	KUNIT_EXPECT_TRUE(test, sim_online(sim));
 }
 
 /* The data lines are gone at once and everything else has been taken back */
@@ -893,6 +895,7 @@ static void sim_expect_stopped(struct dash_sim *sim)
 	KUNIT_EXPECT_TRUE(test, sim_wait(READ_ONCE(sim->dash->state) == DASH_IDLE,
 					 2000));
 	KUNIT_EXPECT_FALSE(test, sim_online(sim));
+	KUNIT_EXPECT_EQ(test, power_supply_am_i_supplied(sim->dash->gauge), 0);
 	KUNIT_EXPECT_FALSE(test, sim->direct);
 	KUNIT_EXPECT_FALSE(test, sim->vbus_ignored);
 	KUNIT_EXPECT_EQ(test, sim->stops, sim->starts);
@@ -1263,7 +1266,7 @@ static void dash_test_no_current(struct kunit *test)
 	for (i = 1; i < DASH_MAX_IDLE_REPORTS; i++)
 		KUNIT_ASSERT_EQ(test, sim_ask(sim, DASH_MSG_BATTERY),
 				DASH_ANSWER_ALLOW);
-	KUNIT_EXPECT_TRUE(test, sim_wait(!sim_online(sim), 100));
+	KUNIT_EXPECT_TRUE(test, sim_online(sim));
 	KUNIT_EXPECT_EQ(test, sim_ask(sim, DASH_MSG_BATTERY), DASH_ANSWER_REJECT);
 	sim_expect_stopped(sim);
 }
@@ -1339,6 +1342,38 @@ static void dash_test_noise(struct kunit *test)
 	for (i = 0; i < DASH_MAX_NOISE; i++)
 		sim_send(sim, 0x0f);
 	KUNIT_EXPECT_TRUE(test, sim_wait(!sim_mcu_connected(sim), 300));
+	sim_expect_stopped(sim);
+}
+
+/* Supplied for as long as the gauge returns values from the time with it */
+static void dash_test_online(struct kunit *test)
+{
+	struct dash_sim *sim = test->priv;
+	int val;
+
+	sim_connect(sim);
+	KUNIT_EXPECT_FALSE(test, sim_online(sim));
+	KUNIT_EXPECT_EQ(test, power_supply_am_i_supplied(sim->dash->gauge), 0);
+	sim->dash->timing.settle = 2000;
+	KUNIT_ASSERT_EQ(test, sim_ask(sim, DASH_MSG_ADAPTER), DASH_ANSWER_ALLOW);
+	KUNIT_EXPECT_TRUE(test, sim_online(sim));
+	sim_battery(sim, 270, 4300, 3500, 51);
+	KUNIT_ASSERT_EQ(test, sim_ask(sim, DASH_MSG_BATTERY), DASH_ANSWER_ALLOW);
+
+	sim_set_enable(false);
+	KUNIT_ASSERT_TRUE(test, sim_wait(!sim_mcu_connected(sim), 1000));
+	sim_battery(sim, 270, 3900, -300, 51);
+	msleep(1000);
+	KUNIT_EXPECT_EQ(test, dash_get(sim->dash->gauge,
+				       POWER_SUPPLY_PROP_VOLTAGE_NOW, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 4300000);
+	KUNIT_EXPECT_TRUE(test, sim_online(sim));
+	KUNIT_EXPECT_EQ(test, power_supply_am_i_supplied(sim->dash->gauge), 1);
+
+	KUNIT_ASSERT_TRUE(test, sim_wait(!sim_online(sim), 2000));
+	KUNIT_EXPECT_EQ(test, dash_get(sim->dash->gauge,
+				       POWER_SUPPLY_PROP_VOLTAGE_NOW, &val), 0);
+	KUNIT_EXPECT_EQ(test, val, 3900000);
 	sim_expect_stopped(sim);
 }
 
@@ -1710,6 +1745,7 @@ static struct kunit_case dash_test_cases[] = {
 			      { .speed = KUNIT_SPEED_SLOW }),
 	KUNIT_CASE_PARAM_ATTR(dash_test_message_early, dash_msg_gen_params,
 			      { .speed = KUNIT_SPEED_SLOW }),
+	KUNIT_CASE_SLOW(dash_test_online),
 	KUNIT_CASE_SLOW(dash_test_noise),
 	KUNIT_CASE_SLOW(dash_test_silence),
 	KUNIT_CASE_SLOW(dash_test_max_failures),

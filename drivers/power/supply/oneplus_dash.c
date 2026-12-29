@@ -217,7 +217,6 @@ static const struct dash_charger_ops dash_smbx_ops = {
  * @charged: the adapter has charged the battery since the last plug-in
  * @got_msg: the MCU sent something since it has the data lines
  * @expect_id: the next message is the adapter ID
- * @online: battery is being charged
  * @cooldown: it got too hot since the last plug-in
  * @done: no more tries before the next plug-in
  * @pd_off: USB PD is switched off at the port
@@ -265,7 +264,6 @@ struct dash {
 	bool charged;
 	bool got_msg;
 	bool expect_id;
-	bool online;
 	bool cooldown;
 	bool done;
 	bool pd_off;
@@ -480,15 +478,6 @@ static void dash_reset_mcu(struct dash *dash)
 	usleep_range(5000, 5500);
 }
 
-static void dash_set_online(struct dash *dash, bool online)
-{
-	if (dash->online == online)
-		return;
-
-	WRITE_ONCE(dash->online, online);
-	power_supply_changed(dash->psy);
-}
-
 static unsigned int dash_remaining(unsigned long deadline)
 {
 	return time_before(jiffies, deadline) ?
@@ -525,6 +514,7 @@ static void dash_settled(struct dash *dash)
 	dash->charger_ops->stop(dash->charger);
 	tcpm_psy_ignore_vbus_loss(dash->port, false);
 	dash_go_idle(dash);
+	power_supply_changed(dash->psy);
 }
 
 /*
@@ -563,7 +553,6 @@ static void dash_stop(struct dash *dash, enum dash_end end, bool answer,
 	}
 
 	dev_info(dash->dev, "%s: %s\n", charging ? "stopped" : "not started", why);
-	dash_set_online(dash, false);
 
 	if (charging) {
 		WRITE_ONCE(dash->state, DASH_SETTLE);
@@ -677,6 +666,7 @@ static void dash_begin(struct dash *dash)
 
 	/* From here on dash_settled() has something to take back */
 	WRITE_ONCE(dash->state, DASH_CHARGE);
+	power_supply_changed(dash->psy);
 	dash->reported = false;
 	dash->idle_reports = 0;
 	dash->reduced = false;
@@ -754,7 +744,6 @@ static void dash_check(struct dash *dash)
 	dash_answer(dash, reduced ? DASH_ANSWER_REDUCED : DASH_ANSWER_ALLOW);
 	if (bat.ibat > 0)
 		dash->charged = true;
-	dash_set_online(dash, bat.ibat > 0);
 }
 
 /*
@@ -1069,11 +1058,17 @@ static int dash_get_property(struct power_supply *psy,
 			     union power_supply_propval *val)
 {
 	struct dash *dash = power_supply_get_drvdata(psy);
+	enum dash_state state = READ_ONCE(dash->state);
 
 	if (psp != POWER_SUPPLY_PROP_ONLINE)
 		return -EINVAL;
 
-	val->intval = READ_ONCE(dash->online);
+	/*
+	 * As long as the adapter can be at the battery and the gauge returns
+	 * values from that time, no matter how much current there is: it also
+	 * carries the load of the phone.
+	 */
+	val->intval = state == DASH_CHARGE || state == DASH_SETTLE;
 
 	return 0;
 }
