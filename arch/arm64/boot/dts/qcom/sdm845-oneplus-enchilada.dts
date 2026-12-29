@@ -170,6 +170,10 @@
 	};
 };
 
+&lrme {
+	status = "okay";
+};
+
 &pmi8998_charger {
 	monitored-battery = <&battery>;
 	input-current-limit-microamp = <1800000>;
