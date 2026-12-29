@@ -177,6 +177,7 @@ struct ipe170_nr_scale {
  * @IPE170_NR_INDICATIONS_LUMA: Filter the indications of luma
  * @IPE170_NR_INDICATIONS_CHROMA: Filter the indications of chroma
  * @IPE170_NR_CHROMA_LOWPASS: Low pass for chroma behind the other filters
+ * @IPE170_NR_LUMA_LOWPASS: The same for luma
  */
 enum ipe170_nr_flags {
 	IPE170_NR_LUMA			= 1 << 0,
@@ -203,6 +204,7 @@ enum ipe170_nr_flags {
 	IPE170_NR_INDICATIONS_LUMA	= 1 << 21,
 	IPE170_NR_INDICATIONS_CHROMA	= 1 << 22,
 	IPE170_NR_CHROMA_LOWPASS	= 1 << 23,
+	IPE170_NR_LUMA_LOWPASS		= 1 << 24,
 };
 
 /**
@@ -319,6 +321,37 @@ struct ipe170_nr_indications {
 };
 
 /**
+ * struct ipe170_nr_lowpass - Low pass for luma behind the other filters
+ *
+ * The first part is a filter with a fixed set of kernels, the second one limits
+ * its result at four levels of the indications.
+ *
+ * @kernel: Kernel of the first part, 5 switches it off, 3 bit
+ * @strength: 2 and 3 bit
+ * @shift: 3 bit
+ * @range: Precision of the weights, 2 bit
+ * @threshold: 3 bit
+ * @level: Levels, 3 bit
+ * @weight: Weights at these levels, 5 bit
+ * @weight2: The same for the upper three levels, 5 bit
+ * @rest: 5 bit
+ * @share: 5 bit
+ */
+struct ipe170_nr_lowpass {
+	__u8 kernel;
+	__u8 strength[2];
+	__u8 shift[2];
+	__u8 range;
+	__u8 threshold;
+	__u8 level[4];
+	__u8 weight[4];
+	__u8 weight2[3];
+	__u8 rest[4];
+	__u8 share[2];
+	__u8 reserved[8];
+};
+
+/**
  * struct ipe170_params_noise_reduction - One stage of the noise reduction
  *
  * @header: Block header, type IPE170_PARAMS_NOISE_REDUCTION or the same with
@@ -348,6 +381,7 @@ struct ipe170_nr_indications {
  * @indications: Filter of the indications, not for the full size
  * @lowpass_threshold: Limit of the low pass for chroma, 3 bit
  * @lowpass_weight: Weight of the low pass for chroma, 5 bit
+ * @luma_lowpass: Low pass for luma
  */
 struct ipe170_params_noise_reduction {
 	struct v4l2_isp_block_header header;
@@ -377,6 +411,7 @@ struct ipe170_params_noise_reduction {
 	__u8 lowpass_threshold;
 	__u8 lowpass_weight;
 	__u8 reserved1[2];
+	struct ipe170_nr_lowpass luma_lowpass;
 } __attribute__((aligned(8)));
 
 /* -----------------------------------------------------------------------------

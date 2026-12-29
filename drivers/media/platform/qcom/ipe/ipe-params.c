@@ -198,6 +198,52 @@ static const struct ipe_field nr_fields[] = {
 	NR_CHROMA_REFERENCE(1, 251),
 };
 
+#define NR_NO_KERNEL		5
+
+static const struct ipe_field nr_lowpass_fields[] = {
+	NR1(luma_lowpass.range, 22, 4, 2),
+	NR1(luma_lowpass.kernel, 24, 0, 3),
+	NR1(luma_lowpass.strength[0], 24, 6, 2),
+	NR1(luma_lowpass.strength[1], 24, 8, 3),
+	NR1(luma_lowpass.shift[0], 24, 11, 3),
+	NR1(luma_lowpass.shift[0], 24, 14, 3),
+	NR1(luma_lowpass.strength[0], 24, 17, 2),
+	NR1(luma_lowpass.strength[1], 24, 19, 3),
+	NR1(luma_lowpass.shift[1], 24, 22, 3),
+	NR1(luma_lowpass.weight[0], 26, 0, 5),
+	NR1(luma_lowpass.level[0], 26, 5, 3),
+	NR1(luma_lowpass.rest[0], 26, 8, 5),
+	NR1(luma_lowpass.weight[1], 26, 13, 5),
+	NR1(luma_lowpass.weight2[0], 26, 18, 5),
+	NR1(luma_lowpass.level[1], 26, 23, 3),
+	NR1(luma_lowpass.rest[1], 26, 26, 5),
+	NR1(luma_lowpass.weight[2], 27, 0, 5),
+	NR1(luma_lowpass.weight2[1], 27, 5, 5),
+	NR1(luma_lowpass.level[2], 27, 10, 3),
+	NR1(luma_lowpass.rest[2], 27, 13, 5),
+	NR1(luma_lowpass.weight[3], 28, 0, 5),
+	NR1(luma_lowpass.weight2[2], 28, 5, 5),
+	NR1(luma_lowpass.level[3], 28, 10, 3),
+	NR1(luma_lowpass.rest[3], 28, 13, 5),
+	NR1(luma_lowpass.share[0], 28, 18, 5),
+	NR1(luma_lowpass.threshold, 28, 23, 3),
+	NR1(luma_lowpass.share[1], 28, 26, 5),
+};
+
+/* Without the low pass for luma */
+static const struct ipe170_params_noise_reduction nr_no_lowpass = {
+	.luma_lowpass = {
+		.kernel = NR_NO_KERNEL,
+		.range = 2,
+		.threshold = 4,
+		.level = { 4, 4, 4, 4 },
+		.weight = { 10, 10, 10, 10 },
+		.weight2 = { 9, 9, 9 },
+		.rest = { 10, 10, 10, 10 },
+		.share = { 10, 10 },
+	},
+};
+
 /* Values without a parameter: neutral weights and shapes of filters */
 static const struct {
 	u16 reg;
@@ -205,30 +251,21 @@ static const struct {
 	u32 value;
 } nr_defaults[] = {
 	/* The filters for the pixels have got other bypass bits */
-	{ 2, 1, BIT(0) | BIT(1) | BIT(3) },
+	{ 2, 1, BIT(0) | BIT(3) },
 	{ 4, 1, 1 << 5 | 1 << 8 },
 	{ 5, 2, 1 << 12 | 3 << 13 | 5 << 15 },
 	{ 7, 1, 1 << 4 | 1 << 7 },
 	{ 8, 2, 1 << 7 | 3 << 8 },
 	/* Low pass for chroma */
-	{ 22, 1, 0x00000020 },
-	{ 24, 1, 0x00000005 },
 	{ 25, 1, 0x00000006 },
-	{ 26, 1, 0x2a254a8a },
-	{ 27, 1, 0x0001512a },
-	{ 28, 1, 0x2a29512a },
 	{ 29, 1, 0x2aa54aaa },
 	{ 30, 1, 0x0001552a },
 	{ 31, 1, 0x0029552a },
 	{ 32, 1, 0x0001552a },
-	{ 42, 1, 1 << 2 },
-	{ 43, 1, 4 << 6 | 4 << 14 | 4 << 17 },
 	{ 51, 1, 1 << 3 | 2 << 5 },
 	{ 69, 1, 1 << 18 | 1 << 19 },
 	{ 71, 1, 2 << 1 },
 	{ 72, 1, 1 },
-	{ 118, 8, 0x80808080 },
-	{ 126, 1, 0x80 },
 	{ 197, 1, 0xffff0000 },
 	{ 198, 1, 0xff00 },
 	{ 217, 1, 1 << 8 | 1 << 15 },
@@ -252,14 +289,13 @@ static const struct {
 	u32 on;
 	u32 off;
 } nr_switches[] = {
-	{ IPE170_NR_INDICATIONS_LUMA, 1, 0, BIT(0) },
 	{ IPE170_NR_INDICATIONS_LUMA, 2, 0, BIT(2) },
 	{ IPE170_NR_INDICATIONS_CHROMA, 2, 0, BIT(5) },
 	{ IPE170_NR_CHROMA_LOWPASS, 2, 0, BIT(4) },
+	{ IPE170_NR_LUMA_LOWPASS, 2, 0, BIT(1) },
 	{ IPE170_NR_FILTER2, 34, 0, BIT(0) },
-	{ IPE170_NR_FILTER2_GREY, 36, 0, BIT(2) },
-	{ IPE170_NR_FILTER2_REFERENCE, 36, 0, BIT(3) },
-	{ IPE170_NR_FILTER2_EDGE, 36, 0, BIT(4) },
+	{ IPE170_NR_FILTER2, 42, 1 << 2, 0 },
+	{ IPE170_NR_FILTER2_EDGE, 43, 4 << 6 | 4 << 14 | 4 << 17, 0 },
 	{ IPE170_NR_BLEND_LUMA, 46, 0, BIT(0) },
 	{ IPE170_NR_BLEND_CHROMA, 47, 0, BIT(0) },
 	{ IPE170_NR_NO_BLEND_CURVE, 50, BIT(4), 0 },
@@ -279,7 +315,7 @@ static const struct {
 	{ IPE170_NR_GREY_LUMA, 217, BIT(18), 0 },
 };
 
-#define NR_ALL_FLAGS		GENMASK(23, 0)
+#define NR_ALL_FLAGS		GENMASK(24, 0)
 
 static int check_noise_reduction(const void *block)
 {
@@ -291,13 +327,15 @@ static int check_noise_reduction(const void *block)
 	    nr->radial.x_step != sign_extend32(nr->radial.x_step, 16) ||
 	    nr->radial.y_step != sign_extend32(nr->radial.y_step, 16))
 		return -EINVAL;
-	return ipe_check_fields(nr_fields, ARRAY_SIZE(nr_fields), nr);
+	return ipe_check_fields(nr_fields, ARRAY_SIZE(nr_fields), nr) ?:
+	       ipe_check_fields(nr_lowpass_fields, ARRAY_SIZE(nr_lowpass_fields), nr);
 }
 
 static void apply_noise_reduction(struct writer *w,
 				  const struct ipe170_params_noise_reduction *nr,
 				  enum ipe_stage stage, bool last, u32 request)
 {
+	const struct ipe170_params_noise_reduction *lowpass;
 	struct ipe_fw_anr *s = &w->p->settings.anr[stage];
 	unsigned int start = w->program.num_commands, index = 0, i;
 	u32 regs[NR_NUM_REGS] = {};
@@ -323,9 +361,31 @@ static void apply_noise_reduction(struct writer *w,
 			nr_switches[i].on : nr_switches[i].off;
 	ipe_set_fields(nr_fields, ARRAY_SIZE(nr_fields), nr, regs);
 
+	lowpass = flags & IPE170_NR_LUMA_LOWPASS ? nr : &nr_no_lowpass;
+	ipe_set_fields(nr_lowpass_fields, ARRAY_SIZE(nr_lowpass_fields), lowpass,
+		       regs);
+	/* The kernel for the other direction */
+	if (lowpass->luma_lowpass.kernel != NR_NO_KERNEL)
+		regs[24] |= lowpass->luma_lowpass.kernel << 3;
+
+	if (flags & IPE170_NR_RADIAL) {
+		memset32(&regs[118], 0x80808080, 8);
+		regs[126] = 0x80;
+	}
+
 	/* Input from the next smaller stage */
 	regs[0] |= last;
 	regs[33] |= last;
+	if (flags & IPE170_NR_FILTER2) {
+		if (!(flags & IPE170_NR_FILTER2_GREY))
+			regs[36] |= BIT(2);
+		if (!(flags & IPE170_NR_FILTER2_REFERENCE))
+			regs[36] |= BIT(3);
+		if (!(flags & IPE170_NR_FILTER2_EDGE))
+			regs[36] |= BIT(4);
+	}
+	if (!(flags & (IPE170_NR_INDICATIONS_LUMA | IPE170_NR_LUMA_LOWPASS)))
+		regs[1] |= BIT(0);
 	if (!(flags & (IPE170_NR_INDICATIONS_CHROMA | IPE170_NR_CHROMA_LOWPASS)))
 		regs[1] |= BIT(1);
 	if (!(flags & (IPE170_NR_LUMA_REFERENCE | IPE170_NR_CHROMA_REFERENCE)))
