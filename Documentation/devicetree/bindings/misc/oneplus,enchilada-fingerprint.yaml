@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/oneplus,enchilada-fingerprint.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Fingerprint sensor of the OnePlus 6
+
+maintainers:
+  - masterxq <masterxq@users.noreply.github.com>
+
+description:
+  The OnePlus 6 has a Goodix GF5288 fingerprint sensor on an SPI controller
+  that belongs to the secure world. This node describes the lines of the sensor
+  that the normal world drives.
+
+properties:
+  compatible:
+    const: oneplus,enchilada-fingerprint
+
+  interrupts:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  wakeup-source: true
+
+required:
+  - compatible
+  - interrupts
+  - enable-gpios
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    fingerprint-sensor {
+        compatible = "oneplus,enchilada-fingerprint";
+        interrupts-extended = <&tlmm 121 IRQ_TYPE_EDGE_RISING>;
+        enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
+        reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+        wakeup-source;
+    };
