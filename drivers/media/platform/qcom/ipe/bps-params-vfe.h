@@ -5,8 +5,10 @@
 #ifndef __BPS_PARAMS_VFE_H__
 #define __BPS_PARAMS_VFE_H__
 
-#include <linux/media/qcom/vfe170-config.h>
+#include <linux/media/qcom/bps170-config.h>
 #include <linux/types.h>
+
+#include "bps-fw.h"
 
 /* First register of each block and its number of registers */
 #define BPS_LINEARIZATION		0x1868
@@ -84,11 +86,11 @@ struct bps_demosaic_setup {
 void bps_linearization(const struct vfe170_params_linearization *cfg,
 		       u32 *regs, u32 *lut);
 void bps_channel_gain(const struct vfe170_params_channel_gain *cfg,
-		      u32 mbus_code, u32 *regs);
+		      enum bps_bayer_order order, u32 *regs);
 bool bps_lens_shading(const struct vfe170_params_lens_shading *cfg,
 		      u32 width, u32 height, u32 *regs, u32 *lut_gr_r,
 		      u32 *lut_gb_b, struct bps_lens_shading_setup *setup);
-void bps_white_balance(const struct vfe170_params_white_balance *cfg, u32 *regs);
+void bps_white_balance(const struct bps170_params_white_balance *cfg, u32 *regs);
 void bps_demosaic(u32 *regs, struct bps_demosaic_setup *setup);
 void bps_color_correction(const struct vfe170_params_color_correction *cfg,
 			  u32 *regs);

@@ -10,7 +10,6 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/kernel.h>
-#include <linux/media-bus-format.h>
 #include <linux/minmax.h>
 #include <linux/string.h>
 
@@ -63,40 +62,24 @@ void bps_linearization(const struct vfe170_params_linearization *cfg,
 #define DEMUX_CFG_PERIOD		GENMASK(2, 0)
 
 void bps_channel_gain(const struct vfe170_params_channel_gain *cfg,
-		      u32 mbus_code, u32 *regs)
+		      enum bps_bayer_order order, u32 *regs)
 {
+	/* Channel of each pixel of a line, 9: R, a: B, c: G */
+	static const struct {
+		u8 even;
+		u8 odd;
+	} patterns[] = {
+		[BPS_BAYER_RGGB] = { 0xc9, 0xac },
+		[BPS_BAYER_GRBG] = { 0x9c, 0xca },
+		[BPS_BAYER_GBRG] = { 0xac, 0xc9 },
+		[BPS_BAYER_BGGR] = { 0xca, 0x9c },
+	};
 	const __u16 *gain = cfg->gain;
 	u32 green_even = gain[VFE170_CH_GR];
 	u32 green_odd = gain[VFE170_CH_GB];
-	u32 even, odd;
 
-	/* Channel of each pixel of a line, 9: R, a: B, c: G */
-	switch (mbus_code) {
-	case MEDIA_BUS_FMT_SRGGB8_1X8:
-	case MEDIA_BUS_FMT_SRGGB10_1X10:
-	case MEDIA_BUS_FMT_SRGGB12_1X12:
-		even = 0xc9;
-		odd = 0xac;
-		break;
-	case MEDIA_BUS_FMT_SGRBG8_1X8:
-	case MEDIA_BUS_FMT_SGRBG10_1X10:
-	case MEDIA_BUS_FMT_SGRBG12_1X12:
-		even = 0x9c;
-		odd = 0xca;
-		break;
-	case MEDIA_BUS_FMT_SGBRG8_1X8:
-	case MEDIA_BUS_FMT_SGBRG10_1X10:
-	case MEDIA_BUS_FMT_SGBRG12_1X12:
-		even = 0xac;
-		odd = 0xc9;
+	if (order == BPS_BAYER_GBRG || order == BPS_BAYER_BGGR)
 		swap(green_even, green_odd);
-		break;
-	default:
-		even = 0xca;
-		odd = 0x9c;
-		swap(green_even, green_odd);
-		break;
-	}
 
 	regs[0] = FIELD_PREP(DEMUX_CFG_PERIOD, 1);
 	regs[1] = bps_pair(green_even, green_odd);
@@ -104,8 +87,8 @@ void bps_channel_gain(const struct vfe170_params_channel_gain *cfg,
 	/* Right half of the image */
 	regs[3] = regs[1];
 	regs[4] = regs[2];
-	regs[5] = even;
-	regs[6] = odd;
+	regs[5] = patterns[order].even;
+	regs[6] = patterns[order].odd;
 }
 
 #define LSC_CFG_LAST_COLUMN		GENMASK(3, 0)
@@ -167,12 +150,11 @@ bool bps_lens_shading(const struct vfe170_params_lens_shading *cfg,
 	return true;
 }
 
-/* The gains of the BPS have three more fractional bits */
-void bps_white_balance(const struct vfe170_params_white_balance *cfg, u32 *regs)
+void bps_white_balance(const struct bps170_params_white_balance *cfg, u32 *regs)
 {
-	regs[0] = bps_pair(cfg->gain[bps_color_order[0]] << 3,
-			   cfg->gain[bps_color_order[1]] << 3);
-	regs[1] = cfg->gain[bps_color_order[2]] << 3;
+	regs[0] = bps_pair(cfg->gain[bps_color_order[0]],
+			   cfg->gain[bps_color_order[1]]);
+	regs[1] = cfg->gain[bps_color_order[2]];
 	/* Offsets */
 	regs[2] = 0;
 	regs[3] = 0;

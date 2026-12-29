@@ -128,12 +128,13 @@ struct bps170_params_defect_pixels {
 /**
  * struct bps170_radial - Factor by the distance from the centre of the image
  *
- * A piecewise linear function of the squared distance, which the driver scales
- * so that the corners are at 1023. Segment n starts at radius[n] with value[n]
- * and changes by slope[n] / 2^shift[n].
+ * A piecewise linear function of the squared distance, which the driver scales by
+ * the size of the image. Segment n starts at radius[n] with value[n] and changes
+ * by slope[n] / 2^shift[n].
  *
  * @radius: Start of the segments, 10 bit, rising
- * @value: Value at the start of each segment, unsigned Q9, 10 bit
+ * @value: Value at the start of each segment, 10 bit, unsigned Q8 for the green
+ *	imbalance and unsigned Q9 for the noise reduction
  * @slope: Slope of each segment, signed, 11 bit
  * @shift: Number of fractional bits of the slope, 4 bit
  */
