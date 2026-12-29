@@ -32,6 +32,17 @@
 		io-channel-names = "sensor-channel";
 	};
 
+	fingerprint-sensor {
+		compatible = "oneplus,enchilada-fingerprint";
+		interrupts-extended = <&tlmm 121 IRQ_TYPE_EDGE_RISING>;
+		enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+		wakeup-source;
+
+		pinctrl-0 = <&fingerprint_default>;
+		pinctrl-names = "default";
+	};
+
 	main_cam_ois: main-cam-ois-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "main_cam_ois";
@@ -200,6 +211,22 @@
 			pins = "gpio43", "gpio44", "gpio102";
 			function = "gpio";
 			drive-strength = <16>;
+			bias-pull-up;
+		};
+	};
+
+	fingerprint_default: fingerprint-default-state {
+		int-pins {
+			pins = "gpio121";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		enable-reset-pins {
+			pins = "gpio35", "gpio80";
+			function = "gpio";
+			drive-strength = <8>;
 			bias-pull-up;
 		};
 	};
