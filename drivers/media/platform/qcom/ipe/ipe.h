@@ -16,6 +16,7 @@
 #include <media/v4l2-subdev.h>
 #include <media/videobuf2-v4l2.h>
 
+#include "bps-params.h"
 #include "ipe-hfi.h"
 #include "ipe-packet.h"
 #include "ipe-params.h"
@@ -53,6 +54,12 @@ struct ipe_node {
 /* Jobs of a context */
 #define IPE_NUM_JOBS		3
 
+/* What an engine moves and calculates */
+struct ipe_load {
+	u64 bytes;
+	u64 cycles;
+};
+
 struct ipe_job {
 	bool busy;
 	/* Differs for each use of the job, to find late answers */
@@ -61,27 +68,61 @@ struct ipe_job {
 	struct ipe_buffer *buffers[IPE_NUM_NODES];
 
 	/* Packet and register programs, readable by the processor */
-	struct ipe_packet *packet;
+	void *packet;
 	u32 packet_dma;
 	/* Images between the stages, for the cores only */
 	void *scratch;
 	dma_addr_t scratch_dma;
-	/* What the cores move and calculate */
-	u64 bytes;
-	u64 cycles;
+	struct ipe_load load;
+	/* It needs the result of the job before */
+	bool ordered;
 };
 
 /*
- * A context has got nodes, formats, parameters and references of its own. They
- * share the engine in turns, the live one first. The offline one only gets to
- * have a single frame in the engine, so that a live frame never waits for more
- * than that.
+ * A context has got nodes, formats, parameters and references of its own. Those of
+ * the IPE share the engine in turns, the live one first. The offline one only gets
+ * to have a single frame in the engine, so that a live frame never waits for more
+ * than that. The one of the BPS runs beside them.
  */
 enum ipe_context_id {
 	IPE_CONTEXT_LIVE,
 	IPE_CONTEXT_OFFLINE,
+	IPE_CONTEXT_BPS,
 	IPE_NUM_CONTEXTS
 };
+
+union ipe_config_io {
+	struct ipe_fw_config_io ipe;
+	struct bps_fw_config_io bps;
+};
+
+/* What is different for the frames of the IPE and the BPS */
+struct ipe_engine {
+	const char *card;
+	u32 params_format;
+	/* Bytes of all blocks */
+	size_t max_params;
+	const struct v4l2_isp_params_block_type_info *params;
+	unsigned int num_params;
+
+	/* Switch all blocks off */
+	void (*reset_params)(struct ipe_context *ctx);
+	void (*store_params)(struct ipe_context *ctx, unsigned int type,
+			     const void *block);
+	/* Describe the images of a job for the firmware */
+	void (*get_io)(struct ipe_context *ctx, struct ipe_job *job,
+		       union ipe_config_io *io);
+	void (*get_sizes)(const union ipe_config_io *io, size_t *packet,
+			  size_t *programs);
+	/* Allocate memory for new images, the firmware needs @scratch bytes */
+	int (*alloc)(struct ipe_context *ctx, unsigned int num_jobs,
+		     u32 scratch);
+	/* Fill in the packet and the load */
+	int (*build)(struct ipe_context *ctx, struct ipe_job *job);
+};
+
+extern const struct ipe_engine ipe_engine;
+extern const struct ipe_engine bps_engine;
 
 struct ipe_context {
 	struct ipe *ipe;
@@ -104,10 +145,14 @@ struct ipe_context {
 	/* All below is only used by the worker and while it can't run */
 	bool configured;
 	u32 handle;
-	struct ipe_fw_config_io io;
+	union ipe_config_io io;
 	size_t scratch_size;
 	size_t packet_size;
-	struct ipe_params params;
+	size_t programs_size;
+	union {
+		struct ipe_params ipe;
+		struct bps_params bps;
+	} params;
 
 	/*
 	 * Results for the temporal filter of the next frame. The last frame has
@@ -137,6 +182,8 @@ struct ipe {
 	struct ipe_hfi hfi;
 
 	struct ipe_context contexts[IPE_NUM_CONTEXTS];
+	/* Jobs with memory for a packet */
+	unsigned int num_packets;
 
 	/* Protects the lists of buffers, the state of the nodes and jobs */
 	spinlock_t lock;
@@ -153,7 +200,7 @@ struct ipe {
 	struct workqueue_struct *wq;
 	struct work_struct work;
 	struct delayed_work watchdog;
-	struct ipe_fw_config_io *io_shared;
+	union ipe_config_io *io_shared;
 	u32 io_dma;
 	struct ipe_stripe_work *stripe_work;
 	/* The firmware has failed when it was told about these formats */
@@ -172,6 +219,9 @@ void ipe_video_resume(struct ipe *ipe, bool failed);
 int ipe_power_on(struct ipe *ipe);
 int ipe_power_off(struct ipe *ipe);
 int ipe_restart(struct ipe *ipe);
-int ipe_set_load(struct ipe *ipe, u64 bytes, u64 cycles);
+int ipe_set_load(struct ipe *ipe, const struct ipe_load *ipe_load,
+		 const struct ipe_load *bps_load);
+
+void ipe_frame_free(struct ipe_context *ctx);
 
 #endif

@@ -12,6 +12,13 @@
 struct device;
 struct iommu_domain;
 
+/* Kind of a stream */
+enum ipe_hfi_stream {
+	IPE_HFI_BPS = 1,
+	IPE_HFI_IPE_REALTIME,
+	IPE_HFI_IPE_OFFLINE,
+};
+
 struct ipe_hfi_ops {
 	/* A frame is done or has failed. Called from the interrupt thread. */
 	void (*frame_done)(void *priv, u32 cookie, int error);
@@ -66,10 +73,11 @@ void ipe_hfi_cleanup(struct ipe_hfi *hfi);
 int ipe_hfi_start(struct ipe_hfi *hfi);
 void ipe_hfi_stop(struct ipe_hfi *hfi);
 
-int ipe_hfi_open(struct ipe_hfi *hfi, bool realtime, u32 *handle);
-void ipe_hfi_close(struct ipe_hfi *hfi, u32 handle);
-int ipe_hfi_config_io(struct ipe_hfi *hfi, u32 handle, u32 io,
-		      u32 *scratch_size);
-int ipe_hfi_frame(struct ipe_hfi *hfi, u32 handle, u32 frame, u32 cookie);
+int ipe_hfi_open(struct ipe_hfi *hfi, enum ipe_hfi_stream stream, u32 *handle);
+void ipe_hfi_close(struct ipe_hfi *hfi, enum ipe_hfi_stream stream, u32 handle);
+int ipe_hfi_config_io(struct ipe_hfi *hfi, enum ipe_hfi_stream stream,
+		      u32 handle, u32 io, u32 *scratch_size);
+int ipe_hfi_frame(struct ipe_hfi *hfi, enum ipe_hfi_stream stream, u32 handle,
+		  u32 frame, u32 cookie);
 
 #endif

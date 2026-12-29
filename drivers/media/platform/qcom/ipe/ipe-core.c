@@ -5,7 +5,8 @@
  * The IPE works from memory to memory. It takes the images of the VFE and
  * smaller copies of them, reduces the noise, maps the tones, sharpens and
  * scales. Two cores share the work on each frame. They are controlled by a
- * processor with its own firmware, see ipe-hfi.c.
+ * processor with its own firmware, see ipe-hfi.c. The same processor controls the
+ * BPS, which turns the raw images of the sensor into images for the IPE.
  */
 
 #include <linux/bitfield.h>
@@ -48,6 +49,8 @@
 /* A frame should not take longer than this */
 #define FRAME_TIME_US			16000
 
+#define BPS_CLOCK_RATE			404000000
+
 static const char * const gdsc_names[] = { "top", "ipe0", "ipe1", "bps" };
 static const char * const opp_domain_names[] = { "cx" };
 static const char * const opp_clks[] = { "ipe0", "ipe1", NULL };
@@ -60,7 +63,7 @@ static const struct {
 	{ "fast_ahb", 200000000 },
 	{ "slow_ahb", 80000000 },
 	{ "icp", 400000000 },
-	{ "bps", 404000000 },
+	{ "bps", BPS_CLOCK_RATE },
 };
 
 static void keep_core_on(struct ipe *ipe, u32 status, u32 control)
@@ -107,7 +110,7 @@ int ipe_power_on(struct ipe *ipe)
 			goto err_domains;
 	}
 	/* The slowest rate of the cores until there is a frame */
-	ret = ipe_set_load(ipe, 0, 0);
+	ret = ipe_set_load(ipe, &(struct ipe_load) {}, &(struct ipe_load) {});
 	if (ret)
 		goto err_domains;
 	ret = clk_bulk_prepare_enable(ipe->num_clks, ipe->clks);
@@ -210,10 +213,18 @@ int ipe_power_off(struct ipe *ipe)
 	return 0;
 }
 
-/* Select the clock rate and bandwidth for frames of the given size */
-int ipe_set_load(struct ipe *ipe, u64 bytes, u64 cycles)
+/* What an engine moves while it works on a frame, in kB/s */
+static u32 bandwidth(const struct ipe_load *load, unsigned long rate)
 {
-	unsigned long rate = div_u64(cycles, FRAME_TIME_US) * USEC_PER_SEC;
+	return load->cycles ? div64_u64(load->bytes * (rate / 1000), load->cycles) : 0;
+}
+
+/* Select the clock rate and bandwidth for the frames in both engines */
+int ipe_set_load(struct ipe *ipe, const struct ipe_load *ipe_load,
+		 const struct ipe_load *bps_load)
+{
+	unsigned long rate = div_u64(ipe_load->cycles, FRAME_TIME_US) *
+			     USEC_PER_SEC;
 	struct dev_pm_opp *opp;
 	u32 bw;
 	int ret;
@@ -227,12 +238,11 @@ int ipe_set_load(struct ipe *ipe, u64 bytes, u64 cycles)
 		return PTR_ERR(opp);
 	ret = dev_pm_opp_set_opp(ipe->dev, opp);
 	dev_pm_opp_put(opp);
-	if (ret || !cycles)
+	if (ret)
 		return ret;
 
-	/* What the cores move while they work on a frame */
-	bw = div64_u64(bytes * (rate / 1000), cycles);
-	return icc_set_bw(ipe->icc_mem, bw, bw);
+	bw = bandwidth(ipe_load, rate) + bandwidth(bps_load, BPS_CLOCK_RATE);
+	return !bw ? 0 : icc_set_bw(ipe->icc_mem, bw, bw);
 }
 
 static void hfi_frame_done(void *priv, u32 cookie, int error)

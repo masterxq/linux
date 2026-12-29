@@ -120,21 +120,25 @@ enum {
 #define   CORE_POWER_HOST		0
 #define   CORE_POWER_FLAGS		0x30000
 
-/* Kind of a stream */
-#define OPEN_IPE_REALTIME		2
-#define OPEN_IPE_OFFLINE		3
-
-/* Operations of a stream */
-#define OP_CONFIG_IO			5
-#define OP_FRAME			6
-#define OP_ABORT			7
-#define OP_CLOSE			8
+/* Operations of a stream, those of the IPE follow the ones of the BPS */
+enum {
+	OP_CONFIG_IO = 1,
+	OP_FRAME,
+	OP_ABORT,
+	OP_CLOSE,
+	NUM_OPS = OP_CLOSE
+};
 
 #define TIMEOUT_MS			1000
 
 static bool debug_firmware;
 module_param(debug_firmware, bool, 0644);
 MODULE_PARM_DESC(debug_firmware, "Print the whole log of the firmware");
+
+static u32 operation(enum ipe_hfi_stream stream, u32 op)
+{
+	return stream == IPE_HFI_BPS ? op : NUM_OPS + op;
+}
 
 static __le32 *shared_ptr(struct ipe_hfi *hfi, size_t offset)
 {
@@ -278,7 +282,7 @@ static void handle_message(struct ipe_hfi *hfi, const u32 *msg)
 {
 	switch (msg[1]) {
 	case MSG_INDIRECT_DONE:
-		if (msg[2] == OP_FRAME) {
+		if (msg[2] == OP_FRAME || msg[2] == NUM_OPS + OP_FRAME) {
 			hfi->ops->frame_done(hfi->priv, msg[5],
 					     msg[7] || msg[8] ? -EIO : 0);
 			return;
@@ -356,11 +360,9 @@ static int call(struct ipe_hfi *hfi, const u32 *words, unsigned int num,
  */
 
 /* The firmware begins with waiting frames of the real time streams */
-int ipe_hfi_open(struct ipe_hfi *hfi, bool realtime, u32 *handle)
+int ipe_hfi_open(struct ipe_hfi *hfi, enum ipe_hfi_stream stream, u32 *handle)
 {
-	const u32 cmd[] = { 28, CMD_OPEN,
-			    realtime ? OPEN_IPE_REALTIME : OPEN_IPE_OFFLINE,
-			    0, 0, 0, 0 };
+	const u32 cmd[] = { 28, CMD_OPEN, stream, 0, 0, 0, 0 };
 	int ret;
 
 	guard(mutex)(&hfi->call_lock);
@@ -377,21 +379,21 @@ int ipe_hfi_open(struct ipe_hfi *hfi, bool realtime, u32 *handle)
 	return 0;
 }
 
-void ipe_hfi_close(struct ipe_hfi *hfi, u32 handle)
+void ipe_hfi_close(struct ipe_hfi *hfi, enum ipe_hfi_stream stream, u32 handle)
 {
-	const u32 cmd[] = { 44, CMD_DIRECT, OP_CLOSE, 0, 0, 0, 0, 1, handle, 0,
-			    0 };
+	const u32 cmd[] = { 44, CMD_DIRECT, operation(stream, OP_CLOSE), 0, 0, 0,
+			    0, 1, handle, 0, 0 };
 
 	guard(mutex)(&hfi->call_lock);
 
 	call(hfi, cmd, ARRAY_SIZE(cmd), MSG_DIRECT_DONE);
 }
 
-int ipe_hfi_config_io(struct ipe_hfi *hfi, u32 handle, u32 io,
-		      u32 *scratch_size)
+int ipe_hfi_config_io(struct ipe_hfi *hfi, enum ipe_hfi_stream stream,
+		      u32 handle, u32 io, u32 *scratch_size)
 {
-	const u32 cmd[] = { 40, CMD_INDIRECT, OP_CONFIG_IO, 0, 0, 0, 0, 1,
-			    handle, io };
+	const u32 cmd[] = { 40, CMD_INDIRECT, operation(stream, OP_CONFIG_IO), 0,
+			    0, 0, 0, 1, handle, io };
 	int ret;
 
 	guard(mutex)(&hfi->call_lock);
@@ -409,10 +411,11 @@ int ipe_hfi_config_io(struct ipe_hfi *hfi, u32 handle, u32 io,
 }
 
 /* Queue a frame. frame_done() is called with the same cookie. */
-int ipe_hfi_frame(struct ipe_hfi *hfi, u32 handle, u32 frame, u32 cookie)
+int ipe_hfi_frame(struct ipe_hfi *hfi, enum ipe_hfi_stream stream, u32 handle,
+		  u32 frame, u32 cookie)
 {
-	const u32 cmd[] = { 40, CMD_INDIRECT, OP_FRAME, 0, 0, cookie, 0, 1,
-			    handle, frame };
+	const u32 cmd[] = { 40, CMD_INDIRECT, operation(stream, OP_FRAME), 0, 0,
+			    cookie, 0, 1, handle, frame };
 
 	return send(hfi, cmd, ARRAY_SIZE(cmd));
 }
