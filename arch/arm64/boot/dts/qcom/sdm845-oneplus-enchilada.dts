@@ -170,6 +170,10 @@
 	};
 };
 
+&jpeg_enc {
+	status = "okay";
+};
+
 &lrme {
 	status = "okay";
 };

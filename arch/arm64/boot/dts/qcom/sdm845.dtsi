@@ -4764,6 +4764,43 @@
 			};
 		};
 
+		jpeg_enc: jpeg-encoder@ac4e000 {
+			compatible = "qcom,sdm845-jpeg-enc";
+			reg = <0 0x0ac4e000 0 0x4000>;
+
+			interrupts = <GIC_SPI 474 IRQ_TYPE_EDGE_RISING>;
+
+			clocks = <&gcc GCC_CAMERA_AHB_CLK>,
+				 <&gcc GCC_CAMERA_AXI_CLK>,
+				 <&clock_camcc CAM_CC_SOC_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&clock_camcc CAM_CC_JPEG_CLK>;
+			clock-names = "gcc_ahb",
+				      "gcc_axi",
+				      "soc_ahb",
+				      "cpas_ahb",
+				      "camnoc_axi",
+				      "jpeg";
+
+			interconnects = <&gladiator_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+					 &mem_noc SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "config",
+					     "memory";
+
+			iommus = <&apps_smmu 0x1060 0x8>;
+
+			power-domains = <&rpmhpd SDM845_CX>,
+					<&clock_camcc TITAN_TOP_GDSC>;
+			power-domain-names = "cx",
+					     "top";
+			required-opps = <&rpmhpd_opp_nom>;
+
+			status = "disabled";
+		};
+
 		lrme: motion-estimation@ac6b000 {
 			compatible = "qcom,sdm845-lrme";
 			reg = <0 0x0ac6b000 0 0xa00>;
