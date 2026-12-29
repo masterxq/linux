@@ -1491,6 +1491,7 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 	case V4L2_META_FMT_QCOM_VFE170_PARAMS:	descr = "Qualcomm VFE 170 ISP Parameters"; break;
 	case V4L2_META_FMT_QCOM_VFE170_STATS:	descr = "Qualcomm VFE 170 ISP Statistics"; break;
 	case V4L2_META_FMT_QCOM_IPE170_PARAMS:	descr = "Qualcomm IPE 170 Parameters"; break;
+	case V4L2_META_FMT_QCOM_LRME_VECTORS:	descr = "Qualcomm LRME Motion Vectors"; break;
 	case V4L2_PIX_FMT_NV12_8L128:	descr = "NV12 (8x128 Linear)"; break;
 	case V4L2_PIX_FMT_NV12M_8L128:	descr = "NV12M (8x128 Linear)"; break;
 	case V4L2_PIX_FMT_NV12_10BE_8L128:	descr = "10-bit NV12 (8x128 Linear, BE)"; break;

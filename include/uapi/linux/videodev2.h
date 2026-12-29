@@ -905,6 +905,7 @@ struct v4l2_pix_format {
 #define V4L2_META_FMT_QCOM_VFE170_PARAMS	v4l2_fourcc('Q', 'V', '7', 'P') /* Qualcomm VFE 170 Parameters */
 #define V4L2_META_FMT_QCOM_VFE170_STATS	v4l2_fourcc('Q', 'V', '7', 'S') /* Qualcomm VFE 170 Statistics */
 #define V4L2_META_FMT_QCOM_IPE170_PARAMS	v4l2_fourcc('Q', 'I', '7', 'P') /* Qualcomm IPE 170 Parameters */
+#define V4L2_META_FMT_QCOM_LRME_VECTORS	v4l2_fourcc('Q', 'L', 'M', 'V') /* Qualcomm LRME Motion Vectors */
 
 #ifdef __KERNEL__
 /*
