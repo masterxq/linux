@@ -22,6 +22,7 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-mediabus.h>
+#include <media/v4l2-rect.h>
 
 /* Chip ID */
 #define IMX519_REG_CHIP_ID		CCI_REG16(0x0016)
@@ -33,6 +34,9 @@
 #define IMX519_MODE_STREAMING		0x01
 
 #define IMX519_REG_ORIENTATION		CCI_REG8(0x0101)
+
+/* Changes that are made while it is set take effect together */
+#define IMX519_REG_GROUP_HOLD		CCI_REG8(0x0104)
 #define IMX519_REG_FAST_STANDBY_CTRL	CCI_REG8(0x0106)
 #define IMX519_REG_CSI_SIGNALING_MODE	CCI_REG8(0x0111)
 #define IMX519_CSI_SIGNALING_DPHY	0x02
@@ -1182,6 +1186,7 @@ struct imx519 {
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *phase_area;
 
 	/* PHY configurations the board supports, the menu of V4L2_CID_LINK_FREQ */
 	const struct imx519_phy_config *phy_cfgs[ARRAY_SIZE(imx519_phy_configs)];
@@ -1306,6 +1311,27 @@ unsigned int imx519_get_frame_length(const struct imx519 *imx519,
 	return max_t(unsigned int, frame_length, mode->height);
 }
 
+/*
+ * Place of the area in the image of @mode, whole pixels of the image that cover
+ * it even when binned
+ */
+static struct v4l2_rect imx519_default_phase_area(const struct imx519_mode *mode)
+{
+	const struct v4l2_rect *area = &imx519_phase_area;
+	const unsigned int binning = mode->crop.width / mode->width;
+	const unsigned int x = area->left + IMX519_PIXEL_ARRAY_LEFT - mode->crop.left;
+	const unsigned int y = area->top + IMX519_PIXEL_ARRAY_TOP - mode->crop.top;
+	struct v4l2_rect r = {
+		.left = x / binning,
+		.top = y / binning,
+	};
+
+	r.width = DIV_ROUND_UP(x + area->width, binning) - r.left;
+	r.height = DIV_ROUND_UP(y + area->height, binning) - r.top;
+
+	return r;
+}
+
 static void imx519_set_framing_limits(struct imx519 *imx519)
 {
 	unsigned int frm_length_min, frm_length_default, hblank;
@@ -1336,6 +1362,14 @@ static void imx519_set_framing_limits(struct imx519 *imx519)
 	 */
 	hblank = mode->line_length_pix - mode->width;
 	__v4l2_ctrl_modify_range(imx519->hblank, hblank, hblank, 1, hblank);
+
+	/* The same area would be another part of the scene in a new mode */
+	if (mode->phase_detection) {
+		const struct v4l2_rect area = imx519_default_phase_area(mode);
+
+		__v4l2_ctrl_s_ctrl_compound(imx519->phase_area,
+					    V4L2_CTRL_TYPE_RECT, &area);
+	}
 }
 
 /* Every link frequency has its own pixel rate and its own modes */
@@ -1355,6 +1389,42 @@ static void imx519_set_link_freq(struct imx519 *imx519,
 	__v4l2_ctrl_modify_range(imx519->pixel_rate, phy_cfg->pixel_rate,
 				 phy_cfg->pixel_rate, 1, phy_cfg->pixel_rate);
 	imx519_set_framing_limits(imx519);
+}
+
+static int imx519_set_phase_area(struct imx519 *imx519,
+				 const struct v4l2_rect *area)
+{
+	const u64 right = area->left + area->width - 1;
+	const u64 bottom = area->top + area->height - 1;
+	int ret = 0, err;
+
+	if (!imx519->mode->phase_detection)
+		return 0;
+
+	/* Do not let a frame start with only some sides of the area changed */
+	cci_write(imx519->regmap, IMX519_REG_GROUP_HOLD, 1, &ret);
+	cci_write(imx519->regmap, IMX519_REG_PD_AREA,
+		  (u64)area->left << 48 | (u64)area->top << 32 |
+		  right << 16 | bottom, &ret);
+	err = cci_write(imx519->regmap, IMX519_REG_GROUP_HOLD, 0, NULL);
+
+	return ret ?: err;
+}
+
+static int imx519_try_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct imx519 *imx519 =
+		container_of(ctrl->handler, struct imx519, ctrl_handler);
+	const struct v4l2_rect image = {
+		.width = imx519->mode->width,
+		.height = imx519->mode->height,
+	};
+
+	/* Move the area into the image, and make it smaller if necessary */
+	if (ctrl->id == V4L2_CID_IMX519_PHASE_AREA)
+		v4l2_rect_map_inside(ctrl->p_new.p_rect, &image);
+
+	return 0;
 }
 
 static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -1423,6 +1493,9 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = imx519_set_frame_length(imx519,
 					      imx519->mode->height + ctrl->val);
 		break;
+	case V4L2_CID_IMX519_PHASE_AREA:
+		ret = imx519_set_phase_area(imx519, ctrl->p_new.p_rect);
+		break;
 	case V4L2_CID_HBLANK:
 	case V4L2_CID_LINK_FREQ:
 	case V4L2_CID_PIXEL_RATE:
@@ -1442,6 +1515,7 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
 }
 
 static const struct v4l2_ctrl_ops imx519_ctrl_ops = {
+	.try_ctrl = imx519_try_ctrl,
 	.s_ctrl = imx519_set_ctrl,
 };
 
@@ -1673,42 +1747,9 @@ static void imx519_release_reset(struct imx519 *imx519)
 		     IMX519_XCLR_MIN_DELAY_US + IMX519_XCLR_DELAY_RANGE_US);
 }
 
-/*
- * Place of the area in the image of @mode, whole pixels of the image that cover
- * it even when binned
- */
-static struct v4l2_rect imx519_default_phase_area(const struct imx519_mode *mode)
-{
-	const struct v4l2_rect *area = &imx519_phase_area;
-	const unsigned int binning = mode->crop.width / mode->width;
-	const unsigned int x = area->left + IMX519_PIXEL_ARRAY_LEFT - mode->crop.left;
-	const unsigned int y = area->top + IMX519_PIXEL_ARRAY_TOP - mode->crop.top;
-	struct v4l2_rect r = {
-		.left = x / binning,
-		.top = y / binning,
-	};
-
-	r.width = DIV_ROUND_UP(x + area->width, binning) - r.left;
-	r.height = DIV_ROUND_UP(y + area->height, binning) - r.top;
-
-	return r;
-}
-
-static int imx519_set_phase_area(struct imx519 *imx519,
-				 const struct v4l2_rect *area)
-{
-	const u64 right = area->left + area->width - 1;
-	const u64 bottom = area->top + area->height - 1;
-
-	return cci_write(imx519->regmap, IMX519_REG_PD_AREA,
-			 (u64)area->left << 48 | (u64)area->top << 32 |
-			 right << 16 | bottom, NULL);
-}
-
 static int imx519_setup_phase_detection(struct imx519 *imx519)
 {
 	const struct imx519_mode *mode = imx519->mode;
-	struct v4l2_rect area;
 	int ret = 0;
 
 	/* The sensor may still have the setup of another mode */
@@ -1720,12 +1761,9 @@ static int imx519_setup_phase_detection(struct imx519 *imx519)
 	if (mode->crop.width > mode->width)
 		cci_multi_reg_write(imx519->regmap, imx519_phase_binning_regs,
 				    ARRAY_SIZE(imx519_phase_binning_regs), &ret);
-	if (ret)
-		return ret;
 
-	area = imx519_default_phase_area(mode);
-
-	return imx519_set_phase_area(imx519, &area);
+	/* The control sets the area */
+	return ret;
 }
 
 /* Start streaming */
@@ -2002,6 +2040,14 @@ static const struct v4l2_subdev_internal_ops imx519_internal_ops = {
 	.open = imx519_open,
 };
 
+static const struct v4l2_ctrl_config imx519_phase_area_ctrl = {
+	.ops = &imx519_ctrl_ops,
+	.id = V4L2_CID_IMX519_PHASE_AREA,
+	.name = "Phase Detection Area",
+	.type = V4L2_CTRL_TYPE_RECT,
+	.p_def.p_const = &imx519_phase_area,
+};
+
 /* Initialize control handlers */
 static int imx519_init_controls(struct imx519 *imx519)
 {
@@ -2012,7 +2058,7 @@ static int imx519_init_controls(struct imx519 *imx519)
 	int ret;
 
 	ctrl_hdlr = &imx519->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 16);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 17);
 	if (ret)
 		return ret;
 
@@ -2093,6 +2139,9 @@ static int imx519_init_controls(struct imx519 *imx519)
 				  IMX519_TEST_PATTERN_COLOUR_MAX);
 		/* The "Solid color" pattern is white by default */
 	}
+
+	imx519->phase_area = v4l2_ctrl_new_custom(ctrl_hdlr,
+						  &imx519_phase_area_ctrl, NULL);
 
 	if (ctrl_hdlr->error) {
 		ret = ctrl_hdlr->error;
