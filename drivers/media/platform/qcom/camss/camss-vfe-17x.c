@@ -332,6 +332,27 @@ static void vfe_violation_read(struct vfe_device *vfe)
 	pr_err_ratelimited("VFE%u: violation = 0x%08x\n", vfe->id, violation);
 }
 
+static void vfe_bus_error(struct vfe_device *vfe, u32 status)
+{
+	const struct vfe_output *pix = &vfe->line[VFE_LINE_PIX].output;
+	const struct vfe_output *view = &vfe->line[VFE_LINE_VIEW].output;
+
+	dev_err_ratelimited(vfe->camss->dev,
+			    "VFE%u: bus error status0=0x%08x, write masters error=%#x overwrite=%#x\n",
+			    vfe->id, status,
+			    readl_relaxed(vfe->base + VFE_BUS_COMP_ERROR_STATUS),
+			    readl_relaxed(vfe->base + VFE_BUS_COMP_OVERWRITE_STATUS));
+
+	if (vfe_has_isp(vfe))
+		dev_err_ratelimited(vfe->camss->dev,
+				    "VFE%u: frame %u, pix state %d with %d buffers%s, view state %d with %d buffers%s\n",
+				    vfe->id, vfe170_isp_sequence(vfe),
+				    pix->state, pix->gen2.active_num,
+				    pix->gen2.idle ? ", idle" : "",
+				    view->state, view->gen2.active_num,
+				    view->gen2.idle ? ", idle" : "");
+}
+
 /*
  * vfe_isr_return_buffers - Give the complete buffers back
  * @vfe: VFE device
@@ -398,11 +419,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 	if (vfe_bus_status[0] & (STATUS0_COMP_ERROR | STATUS0_COMP_OVERWRITE |
 				 STATUS0_OVERFLOW | STATUS0_VIOLATION))
-		dev_err_ratelimited(vfe->camss->dev,
-				    "VFE%u: bus error status0=0x%08x, write masters error=%#x overwrite=%#x\n",
-				    vfe->id, vfe_bus_status[0],
-				    readl_relaxed(vfe->base + VFE_BUS_COMP_ERROR_STATUS),
-				    readl_relaxed(vfe->base + VFE_BUS_COMP_OVERWRITE_STATUS));
+		vfe_bus_error(vfe, vfe_bus_status[0]);
 
 	if (vfe_has_isp(vfe)) {
 		num_rdi = VFE_LINE_PIX;
