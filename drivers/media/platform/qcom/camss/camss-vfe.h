@@ -194,6 +194,7 @@ struct vfe_device {
 	struct mutex stream_lock;
 	int stream_count;
 	bool failed; /* no start before a reset without active streams */
+	bool blanking; /* between two frames of the PIX interface, set by the ISR */
 	spinlock_t output_lock;
 	enum vfe_line_id wm_output_map[VFE_WM_NUM];
 	struct vfe_line line[VFE_LINE_NUM_MAX];

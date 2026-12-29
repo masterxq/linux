@@ -349,6 +349,10 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
 	status1 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_1);
 
+	/* With both of them the interrupt is late and the order is unknown */
+	if (status0 & (STATUS_0_CAMIF_SOF | STATUS_0_CAMIF_EOF))
+		vfe->blanking = !(status0 & STATUS_0_CAMIF_SOF);
+
 	if (vfe_has_isp(vfe) && status0 & STATUS_0_CAMIF_EOF)
 		vfe170_isp_isr_eof(vfe, status0 & STATUS_0_CAMIF_EPOCH0);
 
@@ -589,10 +593,11 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
  * @buf: Buffer that has been filled
  *
  * There is no other buffer, the write masters have to be turned off. That
- * applies from the next frame on. If the interrupt is late, a frame may have
- * started with them on, so do not give the buffer back before.
+ * applies from the next frame on. If this frame may have started already, the
+ * write masters are still on, so keep the buffer until the one after it.
  *
- * Return a buffer that has been held before and is not in use any more
+ * Return a buffer that is not in use any more: this one, or one that has been
+ * held before
  */
 static struct camss_buffer *vfe_hold_last_buffer(struct vfe_line *line,
 						 struct camss_buffer *buf)
@@ -613,6 +618,11 @@ static struct camss_buffer *vfe_hold_last_buffer(struct vfe_line *line,
 		vfe_reg_update(vfe, line->id);
 		output->gen2.hold_updates = vfe170_updates_to_wait(vfe, line->id);
 	}
+
+	/* Turned off before the start of the next frame, nobody writes any more */
+	if (!old && vfe->blanking &&
+	    !(readl_relaxed(vfe->base + VFE_IRQ_STATUS_0) & STATUS_0_CAMIF_SOF))
+		return buf;
 
 	output->last_buffer = buf;
 
