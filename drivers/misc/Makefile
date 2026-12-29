@@ -69,6 +69,7 @@ lan966x-pci-objs		+= lan966x_pci.dtbo.o
 obj-$(CONFIG_MCHP_LAN966X_PCI)	+= lan966x-pci.o
 obj-$(CONFIG_LISBON_CAMERA_PROBE)	+= lisbon-camera-probe.o
 obj-$(CONFIG_LISBON_FPC)		+= lisbon-fpc.o
+obj-$(CONFIG_ONEPLUS_FINGERPRINT)	+= oneplus-fingerprint.o
 obj-y				+= keba/
 obj-y				+= amd-sbi/
 obj-$(CONFIG_MISC_RP1)		+= rp1/

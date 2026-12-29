@@ -583,6 +583,17 @@ config LISBON_CAMERA_PROBE
 
 	  If unsure, say N.
 
+config ONEPLUS_FINGERPRINT
+	tristate "OnePlus 6 fingerprint sensor lines"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on GPIOLIB
+	help
+	  Supply, reset and interrupt of the fingerprint sensor of the
+	  OnePlus 6 for the client of the trusted application that talks to
+	  the sensor (see TEE_QSEECOM). A touch wakes the phone.
+
+	  If unsure, say N.
+
 config LISBON_FPC
 	tristate "Motorola Moto G60s (lisbon) fingerprint sensor controls"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
