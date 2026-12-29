@@ -1065,6 +1065,13 @@ static void apply_sharpening(struct writer *w,
 
 #define TF_SEED			GENMASK(29, 0)
 
+/* Expected noise: 17 levels, slopes, upper and lower limit */
+#define TF_NOISE_VALUE		19
+#define TF_NOISE_SLOPE		36
+#define TF_NOISE_CHROMA		48
+#define TF_NOISE_MAX		49
+#define TF_NOISE_MIN		50
+
 #define TF_BLOCKS_ENABLE	BIT(0)
 #define TF_BLOCKS_THRESHOLD	GENMASK(7, 2)
 #define TF_BLOCKS_DEAD_ZONE	GENMASK(12, 11)
@@ -1245,6 +1252,25 @@ static void set_refinement(struct writer *w,
 	s->size_y = cpu_to_le32(b.height);
 }
 
+/*
+ * Without any search for motion the image comes out four pixels too far to the
+ * right in all stripes but the first one, again with each frame. Leave the
+ * search on in that case, but expect so much noise that it never finds any.
+ * Nothing else uses the noise.
+ */
+static void disable_ghosts(u32 *regs)
+{
+	unsigned int i;
+
+	regs[0] &= ~(TF_NO_GHOST_LUMA | TF_NO_GHOST_CHROMA);
+	for (i = TF_NOISE_VALUE; i < TF_NOISE_SLOPE; i++)
+		regs[i] = GENMASK(31, 0);
+	for (i = TF_NOISE_SLOPE; i < TF_NOISE_CHROMA; i++)
+		regs[i] = 0;
+	regs[TF_NOISE_MAX] = GENMASK(31, 0);
+	regs[TF_NOISE_MIN] = GENMASK(31, 0);
+}
+
 /* The firmware wants to know most of the registers, too */
 static void set_tf_settings(struct ipe_fw_tf *s, const u32 *regs,
 			    const struct ipe170_params_temporal_filter *tf)
@@ -1384,9 +1410,7 @@ static void apply_temporal_filter(struct writer *w,
 		   FIELD_PREP(TF_CONFIDENCE, tf->confidence);
 	regs[1] |= FIELD_PREP(TF_CONFIDENCE_LOSS, tf->confidence_loss) |
 		   FIELD_PREP(TF_BLEND_MODE, tf->blend_mode) |
-		   FIELD_PREP(TF_GHOST_MODE,
-			      flags & (IPE170_TF_GHOST_LUMA |
-				       IPE170_TF_GHOST_CHROMA) ? 2 : 1);
+		   FIELD_PREP(TF_GHOST_MODE, 2);
 	regs[2] = tf_mask(tf->erode);
 	regs[3] = tf_mask(tf->dilate);
 	regs[6] = tf->radial.x_start & GENMASK(20, 0);
@@ -1395,6 +1419,8 @@ static void apply_temporal_filter(struct writer *w,
 	regs[82] = tf_reduced(tf, &tf->luma_weights, reference) |
 		   tf_reduced(tf, &tf->chroma_weights, reference) << 16;
 	set_fields(tf_fields, ARRAY_SIZE(tf_fields), tf, regs);
+	if (!(flags & (IPE170_TF_GHOST_LUMA | IPE170_TF_GHOST_CHROMA)))
+		disable_ghosts(regs);
 	finish_temporal_filter(w, tf, stage, request, regs);
 }
 
