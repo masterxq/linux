@@ -950,8 +950,8 @@ void vfe_stop_output(struct vfe_line *line)
 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
 
 	output->state = VFE_OUTPUT_RESERVED;
-	output->wait_reg_update = 1;
 	vfe->res->hw_ops->reg_update(vfe, line->id);
+	output->wait_reg_update = vfe170_updates_to_wait(vfe, line->id);
 }
 
 /*

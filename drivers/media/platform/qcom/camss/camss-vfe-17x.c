@@ -173,9 +173,10 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
 		writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
 
-		/* Enable WM in plain linear mode */
-		val = (1 << WM_CFG_EN) | (MODE_QCOM_PLAIN << WM_CFG_MODE);
-		writel_relaxed(val, vfe->base + VFE_BUS_WM_CFG(wm));
+		/* The first buffer turns it on */
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
+		line->output.gen2.idle = true;
+		line->output.gen2.starting = false;
 		return;
 	}
 
@@ -228,10 +229,20 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 	u32 frame_inc = pix->plane_fmt[0].bytesperline * pix->height;
 
 	if (vfe_line_has_isp(line)) {
+		struct vfe_output *output = &line->output;
 		struct vfe_wm_image image;
 
 		vfe_pix_wm_image(line, wm, &image);
 		frame_inc = image.stride * image.lines;
+
+		if (output->gen2.idle) {
+			output->gen2.idle = false;
+			output->gen2.starting = true;
+		}
+
+		/* Enable WM in plain linear mode */
+		writel_relaxed((1 << WM_CFG_EN) | (MODE_QCOM_PLAIN << WM_CFG_MODE),
+			       vfe->base + VFE_BUS_WM_CFG(wm));
 	}
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
@@ -255,6 +266,17 @@ static inline void vfe_reg_update_clear(struct vfe_device *vfe,
 					enum vfe_line_id line_id)
 {
 	vfe->reg_update &= ~vfe_reg_update_bit(vfe, line_id);
+}
+
+int vfe170_updates_to_wait(struct vfe_device *vfe, enum vfe_line_id line_id)
+{
+	u32 status = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
+	u32 updated = STATUS_0_RDI_REG_UPDATE(line_id);
+
+	if (vfe_line_has_isp(&vfe->line[line_id]))
+		updated = STATUS_0_CAMIF_REG_UPDATE;
+
+	return status & updated ? 2 : 1;
 }
 
 static void vfe_enable_irq_common(struct vfe_device *vfe)
@@ -495,6 +517,7 @@ static void vfe_isr_sof(struct vfe_device *vfe, enum vfe_line_id line_id)
  */
 static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
+	struct camss_buffer *ready_buf = NULL;
 	struct vfe_output *output;
 	unsigned long flags;
 
@@ -502,13 +525,59 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 	vfe->res->hw_ops->reg_update_clear(vfe, line_id);
 
 	output = &vfe->line[line_id].output;
+	output->gen2.starting = false;
 
-	if (output->wait_reg_update) {
-		output->wait_reg_update = 0;
-		complete(&output->reg_update);
+	if (output->last_buffer && !--output->gen2.hold_updates) {
+		ready_buf = output->last_buffer;
+		output->last_buffer = NULL;
 	}
 
+	if (output->wait_reg_update && !--output->wait_reg_update)
+		complete(&output->reg_update);
+
+	if (output->last_buffer || output->wait_reg_update)
+		vfe->res->hw_ops->reg_update(vfe, line_id);
+
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (ready_buf)
+		vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+}
+
+/*
+ * vfe_hold_last_buffer - Keep the last buffer of a line until it is safe
+ * @line: VFE line
+ * @buf: Buffer that has been filled
+ *
+ * There is no other buffer, the write masters have to be turned off. That
+ * applies from the next frame on. If the interrupt is late, a frame may have
+ * started with them on, so do not give the buffer back before.
+ *
+ * Return a buffer that has been held before and is not in use any more
+ */
+static struct camss_buffer *vfe_hold_last_buffer(struct vfe_line *line,
+						 struct camss_buffer *buf)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_output *output = &line->output;
+	struct camss_buffer *old = output->last_buffer;
+	unsigned int i;
+
+	if (output->state == VFE_OUTPUT_STOPPING) {
+		vfe_stop_output(line);
+		output->gen2.hold_updates = output->wait_reg_update;
+	} else {
+		for (i = 0; i < output->wm_num; i++)
+			writel_relaxed(0, vfe->base +
+				       VFE_BUS_WM_CFG(output->wm_idx[i]));
+		output->gen2.idle = true;
+		vfe_reg_update(vfe, line->id);
+		output->gen2.hold_updates = vfe170_updates_to_wait(vfe, line->id);
+	}
+
+	output->last_buffer = buf;
+
+	return old;
 }
 
 /*
@@ -537,7 +606,7 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 	output = &line->output;
 
 	ready_buf = output->buf[0];
-	if (!ready_buf) {
+	if (!ready_buf || output->gen2.starting) {
 		dev_err_ratelimited(vfe->camss->dev,
 				    "Missing ready buf %d!\n", output->state);
 		goto out_unlock;
@@ -570,13 +639,19 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 		if (output->gen2.active_num)
 			output->gen2.active_num--;
 		if (output->state == VFE_OUTPUT_STOPPING &&
-		    !output->gen2.active_num)
+		    !output->gen2.active_num && !vfe_line_has_isp(line))
 			vfe_stop_output(line);
 	}
 
+	if (vfe_line_has_isp(line) && !output->gen2.active_num &&
+	    (output->state == VFE_OUTPUT_ON ||
+	     output->state == VFE_OUTPUT_STOPPING))
+		ready_buf = vfe_hold_last_buffer(line, ready_buf);
+
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	if (ready_buf)
+		vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 
 	return;
 

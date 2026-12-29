@@ -92,6 +92,12 @@ struct vfe_output {
 		} gen1;
 		struct {
 			int active_num;
+			/* Without buffers the write masters are off */
+			bool idle;
+			/* On again, but not taken over yet */
+			bool starting;
+			/* Register updates until last_buffer is given back */
+			int hold_updates;
 		} gen2;
 	};
 	enum vfe_output_state state;
@@ -273,6 +279,17 @@ void vfe_abort(struct vfe_device *vfe);
 int vfe_disable(struct vfe_line *line);
 
 void vfe_stop_output(struct vfe_line *line);
+
+/*
+ * vfe170_updates_to_wait - Register updates until one is known to be over
+ * @vfe: VFE device
+ * @line_id: VFE line of a register update that has just been requested
+ *
+ * An interrupt that has not been handled yet may belong to an earlier one.
+ *
+ * Return the number of register update interrupts to wait for
+ */
+int vfe170_updates_to_wait(struct vfe_device *vfe, enum vfe_line_id line_id);
 
 /*
  * vfe_pm_domain_off - Disable power domains specific to this VFE.
