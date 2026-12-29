@@ -334,6 +334,7 @@ static void ipe_blend_get_io(struct ipe_context *ctx, struct ipe_job *job,
 
 	input_layout(ctx, reduced);
 	job->num_passes = position == IPE170_SEQUENCE_LAST ? 1 : 2;
+	job->ordered = position != IPE170_SEQUENCE_FIRST;
 
 	if (job->pass) {
 		images[IPE_IN_FULL] = reduced_format(&reduced[0]);

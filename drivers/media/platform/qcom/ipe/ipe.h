@@ -86,8 +86,6 @@ struct ipe_job {
 	struct ipe_load load;
 	/* It needs the result of the job before */
 	bool ordered;
-	/* More frames of the context are in the engine or wait */
-	bool late;
 };
 
 /* Address of an image for the hardware */

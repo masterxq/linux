@@ -338,7 +338,6 @@ static struct ipe_job *take_job(struct ipe_context *ctx)
 			list_del(&buffers[i]->list);
 	memcpy(job->buffers, buffers, sizeof(buffers));
 	job->buffers[IPE_NODE_INPUT]->vb.sequence = ctx->sequence++;
-	job->late = num_busy(ctx) || find_buffers(ctx, buffers);
 	job->busy = true;
 	job->waiting = false;
 	job->num_passes = 1;
@@ -368,7 +367,6 @@ static struct ipe_job *next_pass(struct ipe_context *ctx)
 		if (!job->busy || !job->waiting)
 			continue;
 		job->waiting = false;
-		job->late = false;
 		job->pass++;
 		job->start = ktime_get();
 		job->load = (struct ipe_load) {};
@@ -458,6 +456,24 @@ static void update_params(struct ipe_context *ctx,
 }
 
 /*
+ * The engine falls behind if it still has got another frame of the context, or
+ * if one waits because the context may only have one there. A frame that needs
+ * the result of the one before waits for it anyway, that tells nothing.
+ */
+static bool is_late(struct ipe_context *ctx, const struct ipe_job *job)
+{
+	struct ipe_buffer *buffers[IPE_NUM_NODES];
+
+	if (job->ordered || job->pass)
+		return false;
+
+	guard(spinlock_irqsave)(&ctx->ipe->lock);
+
+	return num_busy(ctx) > 1 || (context_info[ctx->id].max_jobs == 1 &&
+				     find_buffers(ctx, buffers));
+}
+
+/*
  * Select the clock for a frame, together with the other contexts of the engine.
  * The other engine slows down if it has not got a frame for a while.
  */
@@ -479,7 +495,7 @@ static int set_rates(struct ipe_context *ctx, const struct ipe_job *job)
 				ipe->contexts[i].rate;
 
 	ret = rates[other] ? 0 : ipe_set_idle(ipe, other);
-	return ret ?: ipe_set_rate(ipe, id, rates[id], job->late);
+	return ret ?: ipe_set_rate(ipe, id, rates[id], is_late(ctx, job));
 }
 
 /* The frames that an engine has got share its time */
