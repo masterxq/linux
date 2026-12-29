@@ -231,15 +231,40 @@ struct ipe_record_header {
 
 struct ipe_record;
 
+enum ipe_clock_id {
+	/* Both cores of the IPE */
+	IPE_CLOCK_IPE,
+	IPE_CLOCK_BPS,
+	IPE_NUM_CLOCKS,
+};
+
+#define IPE_MAX_STEPS		4
+/* Frames a second to select the clock and the bandwidth of the BPS for */
+#define BPS_FRAME_RATE		30
+
+struct ipe_clock {
+	struct clk *clks[2];
+	unsigned int num_clks;
+	/* Rates from the slowest on, with the performance state of CX they need */
+	struct {
+		unsigned long rate;
+		unsigned int level;
+	} steps[IPE_MAX_STEPS];
+	unsigned int num_steps;
+	unsigned int step;
+	/* Since the last late one */
+	unsigned int frames_in_time;
+};
+
 struct ipe {
 	struct device *dev;
 	void __iomem *cpas;
 	void __iomem *camnoc;
 	struct clk_bulk_data *clks;
-	/* Of the cores, and the frames in time since the last late one */
-	unsigned long rate;
-	unsigned int frames_in_time;
 	int num_clks;
+	struct ipe_clock clocks[IPE_NUM_CLOCKS];
+	/* Performance state of CX for them */
+	unsigned int level;
 	struct dev_pm_domain_list *gdscs;
 	struct dev_pm_domain_list *opp_domains;
 	struct icc_path *icc_mem;
@@ -290,7 +315,9 @@ void ipe_video_resume(struct ipe *ipe, bool failed);
 int ipe_power_on(struct ipe *ipe);
 int ipe_power_off(struct ipe *ipe);
 int ipe_restart(struct ipe *ipe);
-int ipe_set_rate(struct ipe *ipe, unsigned long needed, bool late);
+int ipe_set_idle(struct ipe *ipe, enum ipe_clock_id id);
+int ipe_set_rate(struct ipe *ipe, enum ipe_clock_id id, unsigned long needed,
+		 bool late);
 int ipe_set_bandwidth(struct ipe *ipe, const struct ipe_load *ipe_load,
 		      const struct ipe_load *bps_load);
 

@@ -125,8 +125,8 @@ static int bps_frame_build(struct ipe_context *ctx, struct ipe_job *job)
 	if (ret)
 		return ret;
 
-	/* Assume the same share of the time for pixels as for the IPE */
-	job->load.cycles = div_u64((u64)le32_to_cpu(p->stripes.pixels) * 180, 146);
+	/* 1.2 cycles for a pixel in 76 % of the time */
+	job->load.cycles = div_u64((u64)le32_to_cpu(p->stripes.pixels) * 120, 76);
 	return 0;
 }
 

@@ -123,7 +123,7 @@ static const struct {
 	enum ipe_hfi_stream stream;
 	/* Jobs that may be in the engine at the same time */
 	unsigned int max_jobs;
-	/* Frames a second to select the clock for, only for the IPE */
+	/* Frames a second to select the clock for */
 	unsigned int frame_rate;
 	/* The parameters tell the position in a sequence of frames, only the last
 	 * one has got an output
@@ -144,10 +144,11 @@ static const struct {
 	},
 	[IPE_CONTEXT_BPS] = {
 		"qcom-bps", bps_nodes, &bps_engine, IPE_HFI_BPS, 1,
+		BPS_FRAME_RATE,
 	},
 	[IPE_CONTEXT_DENOISE] = {
 		"qcom-bps-denoise", denoise_nodes, &bps_denoise_engine,
-		IPE_HFI_BPS, 1,
+		IPE_HFI_BPS, 1, BPS_FRAME_RATE,
 	},
 };
 
@@ -453,21 +454,29 @@ static void update_params(struct ipe_context *ctx,
 	}
 }
 
-/* Select the clock for a frame in the IPE, together with the other contexts */
-static int set_rate(struct ipe_context *ctx, const struct ipe_job *job)
+/*
+ * Select the clock for a frame, together with the other contexts of the engine.
+ * The other engine slows down if it has not got a frame for a while.
+ */
+static int set_rates(struct ipe_context *ctx, const struct ipe_job *job)
 {
+	enum ipe_clock_id id = uses_bps(ctx->id) ? IPE_CLOCK_BPS : IPE_CLOCK_IPE;
+	enum ipe_clock_id other = uses_bps(ctx->id) ? IPE_CLOCK_IPE : IPE_CLOCK_BPS;
+	unsigned long rates[IPE_NUM_CLOCKS] = {};
 	struct ipe *ipe = ctx->ipe;
 	ktime_t now = ktime_get();
-	unsigned long rate = 0;
-	int i;
+	int i, ret;
 
 	ctx->rate = job->load.cycles * context_info[ctx->id].frame_rate;
 	ctx->last_frame = now;
 	for (i = 0; i < IPE_NUM_CONTEXTS; i++)
-		if (!uses_bps(i) && ipe->contexts[i].rate &&
+		if (ipe->contexts[i].rate &&
 		    ktime_ms_delta(now, ipe->contexts[i].last_frame) < IDLE_MS)
-			rate += ipe->contexts[i].rate;
-	return ipe_set_rate(ipe, rate, job->late);
+			rates[uses_bps(i) ? IPE_CLOCK_BPS : IPE_CLOCK_IPE] +=
+				ipe->contexts[i].rate;
+
+	ret = rates[other] ? 0 : ipe_set_idle(ipe, other);
+	return ret ?: ipe_set_rate(ipe, id, rates[id], job->late);
 }
 
 /* The frames that an engine has got share its time */
@@ -508,7 +517,7 @@ static int run_job(struct ipe_context *ctx, struct ipe_job *job)
 		if (job->buffers[i])
 			job->load.bytes +=
 				vb2_plane_size(&job->buffers[i]->vb.vb2_buf, 0);
-	ret = uses_bps(ctx->id) ? 0 : set_rate(ctx, job);
+	ret = set_rates(ctx, job);
 	if (!ret)
 		ret = set_bandwidth(ipe);
 	if (ret)
