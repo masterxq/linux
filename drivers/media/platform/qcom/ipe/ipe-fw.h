@@ -398,7 +398,10 @@ struct ipe_fw_settings {
 	struct ipe_fw_clamp video_clamp;
 	struct ipe_fw_clamp display_clamp;
 	struct ipe_fw_refinement refinement[3];
-	__le32 num_warps;
+	/* The unit that moves the blocks of a stage: 0 for the input image, 1 for
+	 * the reference
+	 */
+	__le32 refined_warp;
 };
 static_assert(sizeof(struct ipe_fw_settings) == 2564);
 static_assert(offsetof(struct ipe_fw_settings, ltm) == 0x81c);

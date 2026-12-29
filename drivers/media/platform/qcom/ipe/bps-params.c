@@ -923,6 +923,8 @@ void bps_params_store(struct bps_params *params, unsigned int type,
  * @packet: Address of the packet for the hardware
  * @io: Images of the frame
  *
+ * An input image that is not a raw one only goes through the noise reduction.
+ *
  * Return: 0, or -EINVAL if the lens shading correction is for another size
  */
 int bps_params_apply(struct bps_params *params, struct bps_packet *p, u32 packet,
@@ -944,17 +946,21 @@ int bps_params_apply(struct bps_params *params, struct bps_packet *p, u32 packet
 		.height = le32_to_cpu(in->height),
 		.order = le32_to_cpu(in->bayer_order),
 	};
+	unsigned long enabled = params->enabled;
 	unsigned int type, start;
 
-	p->settings.defects.bayer_order = in->bayer_order;
-
-	put_demosaic(&w);
-	for_each_set_bit(type, &params->enabled, BPS_NUM_BLOCKS)
+	if (in->format == cpu_to_le32(BPS_FMT_BAYER_10P)) {
+		p->settings.defects.bayer_order = in->bayer_order;
+		put_demosaic(&w);
+	} else {
+		enabled &= BIT(BPS170_PARAMS_NOISE_REDUCTION);
+	}
+	for_each_set_bit(type, &enabled, BPS_NUM_BLOCKS)
 		blocks[type].put(&w);
 	ipe_program_end(&w.program, &p->list.head, ARRAY_SIZE(p->list.programs),
 			IPE_PROG_REGISTERS, 0);
 
-	for_each_set_bit(type, &params->enabled, BPS_NUM_BLOCKS) {
+	for_each_set_bit(type, &enabled, BPS_NUM_BLOCKS) {
 		if (!blocks[type].load)
 			continue;
 		start = w.program.num_commands;
@@ -964,7 +970,7 @@ int bps_params_apply(struct bps_params *params, struct bps_packet *p, u32 packet
 				blocks[type].program, start);
 	}
 
-	if (test_bit(BPS170_PARAMS_LENS_SHADING, &params->enabled) &&
+	if (test_bit(BPS170_PARAMS_LENS_SHADING, &enabled) &&
 	    !p->settings.shading.enable)
 		return -EINVAL;
 	return 0;

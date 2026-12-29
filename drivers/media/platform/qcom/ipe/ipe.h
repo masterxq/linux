@@ -14,6 +14,7 @@
 #include <media/v4l2-dev.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
+#include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
 
 #include "bps-params.h"
@@ -25,6 +26,7 @@
 enum ipe_node_id {
 	IPE_NODE_INPUT,
 	IPE_NODE_OUTPUT0,
+	/* The second size of the IPE, the image for the registration of the BPS */
 	IPE_NODE_OUTPUT1,
 	IPE_NODE_PARAMS,
 	IPE_NUM_NODES
@@ -35,6 +37,8 @@ struct ipe_buffer {
 	struct list_head list;
 	/* Copy of the parameters that user space can not change */
 	struct v4l2_isp_params_buffer *params;
+	/* Position in a sequence, for parameters of a context that blends */
+	enum ipe170_sequence_position position;
 };
 
 struct ipe_node {
@@ -62,7 +66,12 @@ struct ipe_load {
 
 struct ipe_job {
 	bool busy;
-	/* Differs for each use of the job, to find late answers */
+	/* The engine has done the pass before, the next one can start */
+	bool waiting;
+	/* Runs of the engine for the frame, and the current one */
+	unsigned int num_passes;
+	unsigned int pass;
+	/* Differs for each pass, to find late answers */
 	u32 cookie;
 	ktime_t start;
 	struct ipe_buffer *buffers[IPE_NUM_NODES];
@@ -78,16 +87,28 @@ struct ipe_job {
 	bool ordered;
 };
 
+/* Address of an image for the hardware */
+static inline u32 job_address(const struct ipe_job *job, enum ipe_node_id id)
+{
+	return vb2_dma_contig_plane_dma_addr(&job->buffers[id]->vb.vb2_buf, 0);
+}
+
 /*
  * A context has got nodes, formats, parameters and references of its own. Those of
- * the IPE share the engine in turns, the live one first. The offline one only gets
- * to have a single frame in the engine, so that a live frame never waits for more
- * than that. The one of the BPS runs beside them.
+ * the IPE share the engine in turns, the live one first. The others only get to
+ * have a single frame in the engine, so that a live frame never waits for more than
+ * that. Those of the BPS share it as well, and run beside the ones of the IPE.
+ *
+ * A photo of several exposures goes through all but the live one: the BPS turns
+ * each exposure into an image, they are blended, the result goes through the noise
+ * reduction of the BPS, and the offline context does the rest.
  */
 enum ipe_context_id {
 	IPE_CONTEXT_LIVE,
 	IPE_CONTEXT_OFFLINE,
+	IPE_CONTEXT_BLEND,
 	IPE_CONTEXT_BPS,
+	IPE_CONTEXT_DENOISE,
 	IPE_NUM_CONTEXTS
 };
 
@@ -107,9 +128,11 @@ struct ipe_engine {
 
 	/* Switch all blocks off */
 	void (*reset_params)(struct ipe_context *ctx);
+	/* Forget the parameters that only apply to one frame, optional */
+	void (*new_frame)(struct ipe_context *ctx);
 	void (*store_params)(struct ipe_context *ctx, unsigned int type,
 			     const void *block);
-	/* Describe the images of a job for the firmware */
+	/* Describe the images of a pass for the firmware */
 	void (*get_io)(struct ipe_context *ctx, struct ipe_job *job,
 		       union ipe_config_io *io);
 	void (*get_sizes)(const union ipe_config_io *io, size_t *packet,
@@ -122,7 +145,9 @@ struct ipe_engine {
 };
 
 extern const struct ipe_engine ipe_engine;
+extern const struct ipe_engine ipe_blend_engine;
 extern const struct ipe_engine bps_engine;
+extern const struct ipe_engine bps_denoise_engine;
 
 struct ipe_context {
 	struct ipe *ipe;
@@ -155,8 +180,9 @@ struct ipe_context {
 	} params;
 
 	/*
-	 * Results for the temporal filter of the next frame. The last frame has
-	 * written, or still writes, the one at last_reference.
+	 * Results for the temporal filter of the next frame, or of the exposures
+	 * that are blended so far. The last frame has written, or still writes, the
+	 * one at last_reference.
 	 */
 	void *references[2];
 	dma_addr_t references_dma[2];

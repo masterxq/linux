@@ -283,6 +283,14 @@ please make a proposal on the linux-media mailing list.
         :ref:`V4L2_PIX_FMT_QCOM_P010_DS <V4L2-PIX-FMT-QCOM-P010-DS>` with a third
         reduced image behind the others, which results from the second one in
         the same way.
+    * .. _V4L2-PIX-FMT-QCOM-PD10:
+
+      - ``V4L2_PIX_FMT_QCOM_PD10``
+      - 'QPD1'
+      - Image that the IPE writes for the BPS when it blends several exposures.
+        8 bytes hold 2x2 pixels like in the reduced images of
+        :ref:`V4L2_PIX_FMT_QCOM_P010_DS <V4L2-PIX-FMT-QCOM-P010-DS>`, so that
+        the bytes per line are for two lines of the image.
     * .. _V4L2-PIX-FMT-AJPG:
 
       - ``V4L2_PIX_FMT_AJPG``

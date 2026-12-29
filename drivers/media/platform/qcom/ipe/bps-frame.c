@@ -44,13 +44,16 @@ static void bps_frame_get_io(struct ipe_context *ctx, struct ipe_job *job,
 		&ctx->nodes[IPE_NODE_INPUT].format.fmt.pix_mp;
 	const struct v4l2_pix_format_mplane *out =
 		&ctx->nodes[IPE_NODE_OUTPUT0].format.fmt.pix_mp;
+	const struct v4l2_pix_format_mplane *reg =
+		&ctx->nodes[IPE_NODE_OUTPUT1].format.fmt.pix_mp;
+	bool yuv = in->pixelformat == V4L2_PIX_FMT_QCOM_PD10;
 	struct ipe_image_format images[BPS_NUM_IMAGES] = {
 		[BPS_IN] = {
-			.format = BPS_FMT_BAYER_10P,
+			.format = yuv ? IPE_FMT_PD10 : BPS_FMT_BAYER_10P,
 			.width = in->width,
 			.height = in->height,
 			.stride = in->plane_fmt[0].bytesperline,
-			.lines = in->height,
+			.lines = yuv ? in->height / 2 : in->height,
 		},
 		[BPS_OUT_FULL] = {
 			.format = IPE_FMT_P010,
@@ -72,6 +75,14 @@ static void bps_frame_get_io(struct ipe_context *ctx, struct ipe_job *job,
 			.stride = reduced[i].stride,
 			.lines = reduced[i].height / 2,
 		};
+	if (job->buffers[IPE_NODE_OUTPUT1])
+		images[BPS_OUT_REG1] = (struct ipe_image_format) {
+			.format = IPE_FMT_NV12,
+			.width = reg->width,
+			.height = reg->height,
+			.stride = reg->plane_fmt[0].bytesperline,
+			.lines = reg->height,
+		};
 	bps_packet_config_io(&io->bps, images, bayer_order_of(in->pixelformat));
 }
 
@@ -80,11 +91,6 @@ static void bps_frame_get_sizes(const union ipe_config_io *io, size_t *packet,
 {
 	*packet = bps_packet_size(&io->bps);
 	*programs = bps_stripe_programs_size(&io->bps);
-}
-
-static u32 buffer_addr(struct ipe_job *job, enum ipe_node_id id)
-{
-	return vb2_dma_contig_plane_dma_addr(&job->buffers[id]->vb.vb2_buf, 0);
 }
 
 static int bps_frame_build(struct ipe_context *ctx, struct ipe_job *job)
@@ -96,8 +102,8 @@ static int bps_frame_build(struct ipe_context *ctx, struct ipe_job *job)
 		.programs = job->packet_dma + ctx->packet_size,
 		.programs_size = ctx->programs_size,
 		.images = {
-			[BPS_IN] = buffer_addr(job, IPE_NODE_INPUT),
-			[BPS_OUT_FULL] = buffer_addr(job, IPE_NODE_OUTPUT0),
+			[BPS_IN] = job_address(job, IPE_NODE_INPUT),
+			[BPS_OUT_FULL] = job_address(job, IPE_NODE_OUTPUT0),
 		},
 	};
 	struct bps_packet *p = job->packet;
@@ -108,6 +114,8 @@ static int bps_frame_build(struct ipe_context *ctx, struct ipe_job *job)
 	for (i = 0; i < ARRAY_SIZE(reduced); i++)
 		mem.images[BPS_OUT_DS4 + i] =
 			mem.images[BPS_OUT_FULL] + reduced[i].offset;
+	if (job->buffers[IPE_NODE_OUTPUT1])
+		mem.images[BPS_OUT_REG1] = job_address(job, IPE_NODE_OUTPUT1);
 
 	bps_packet_init(p);
 	ret = bps_params_apply(&ctx->params.bps, p, job->packet_dma, io);
@@ -163,7 +171,22 @@ static const struct v4l2_isp_params_block_type_info params_info[] = {
 	PARAMS_INFO(NOISE_REDUCTION, bps170_params_noise_reduction),
 };
 
+/* Turns raw images into YCbCr ones */
 const struct ipe_engine bps_engine = {
+	.card = "Qualcomm BPS",
+	.params_format = V4L2_META_FMT_QCOM_BPS170_PARAMS,
+	.max_params = BPS170_PARAMS_MAX_SIZE,
+	.params = params_info,
+	.num_params = ARRAY_SIZE(params_info),
+	.reset_params = bps_frame_reset_params,
+	.store_params = bps_frame_store_params,
+	.get_io = bps_frame_get_io,
+	.get_sizes = bps_frame_get_sizes,
+	.build = bps_frame_build,
+};
+
+/* Only the noise reduction, for YCbCr images */
+const struct ipe_engine bps_denoise_engine = {
 	.card = "Qualcomm BPS",
 	.params_format = V4L2_META_FMT_QCOM_BPS170_PARAMS,
 	.max_params = BPS170_PARAMS_MAX_SIZE,

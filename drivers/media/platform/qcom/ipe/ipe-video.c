@@ -35,9 +35,11 @@
 /* With a second failure in this time a context is not used any more */
 #define RESTART_INTERVAL_MS	10000
 
-/* Room for the packet and the register programs of a job, five in all contexts */
+/* Several in the live context, one in each other */
+#define MAX_PACKETS		(IPE_NUM_JOBS + IPE_NUM_CONTEXTS - 1)
+/* Room for the packet and the register programs of a job */
 #define JOB_MEMORY		((IPE_HFI_SHARED_SIZE - IPE_HFI_PACKETS) / \
-				 (IPE_NUM_JOBS + 2) & ~0xfff)
+				 MAX_PACKETS & ~0xfff)
 
 struct ipe_format_info {
 	u32 fourcc;
@@ -51,6 +53,8 @@ struct ipe_format_info {
 	unsigned int align;
 	/* Number of reduced images behind the image */
 	unsigned int num_reduced;
+	/* It has room for the hardware to read ahead even as an output */
+	bool read_ahead;
 };
 
 #define FMT_RAW10(_fourcc)						\
@@ -67,6 +71,8 @@ static const struct ipe_format_info formats[] = {
 	FMT_RAW10(V4L2_PIX_FMT_SGRBG10P),
 	FMT_RAW10(V4L2_PIX_FMT_SBGGR10P),
 	FMT_RAW10(V4L2_PIX_FMT_SGBRG10P),
+	/* From one context to another one */
+	{ V4L2_PIX_FMT_QCOM_PD10, 4, 1, 1, 2, 128, 0, true },
 };
 
 /* Nodes of a context, not there without a name */
@@ -76,6 +82,8 @@ struct ipe_node_info {
 	/* Range of the formats */
 	unsigned int first_format;
 	unsigned int num_formats;
+	/* A frame does without it if no buffer is queued */
+	bool optional;
 };
 
 static const struct ipe_node_info ipe_nodes[IPE_NUM_NODES] = {
@@ -85,8 +93,21 @@ static const struct ipe_node_info ipe_nodes[IPE_NUM_NODES] = {
 	[IPE_NODE_PARAMS] = { "params", true },
 };
 
+static const struct ipe_node_info blend_nodes[IPE_NUM_NODES] = {
+	[IPE_NODE_INPUT] = { "input", true, 3, 1 },
+	[IPE_NODE_OUTPUT0] = { "output", false, 8, 1 },
+	[IPE_NODE_PARAMS] = { "params", true },
+};
+
 static const struct ipe_node_info bps_nodes[IPE_NUM_NODES] = {
 	[IPE_NODE_INPUT] = { "input", true, 4, 4 },
+	[IPE_NODE_OUTPUT0] = { "output", false, 3, 1 },
+	[IPE_NODE_OUTPUT1] = { "registration", false, 0, 1, true },
+	[IPE_NODE_PARAMS] = { "params", true },
+};
+
+static const struct ipe_node_info denoise_nodes[IPE_NUM_NODES] = {
+	[IPE_NODE_INPUT] = { "input", true, 8, 1 },
 	[IPE_NODE_OUTPUT0] = { "output", false, 3, 1 },
 	[IPE_NODE_PARAMS] = { "params", true },
 };
@@ -99,6 +120,10 @@ static const struct {
 	enum ipe_hfi_stream stream;
 	/* Jobs that may be in the engine at the same time */
 	unsigned int max_jobs;
+	/* The parameters tell the position in a sequence of frames, only the last
+	 * one has got an output
+	 */
+	bool sequences;
 } context_info[IPE_NUM_CONTEXTS] = {
 	[IPE_CONTEXT_LIVE] = {
 		IPE_NAME, ipe_nodes, &ipe_engine, IPE_HFI_IPE_REALTIME,
@@ -108,8 +133,16 @@ static const struct {
 		IPE_NAME "-offline", ipe_nodes, &ipe_engine,
 		IPE_HFI_IPE_OFFLINE, 1,
 	},
+	[IPE_CONTEXT_BLEND] = {
+		IPE_NAME "-blend", blend_nodes, &ipe_blend_engine,
+		IPE_HFI_IPE_OFFLINE, 1, true,
+	},
 	[IPE_CONTEXT_BPS] = {
 		"qcom-bps", bps_nodes, &bps_engine, IPE_HFI_BPS, 1,
+	},
+	[IPE_CONTEXT_DENOISE] = {
+		"qcom-bps-denoise", denoise_nodes, &bps_denoise_engine,
+		IPE_HFI_BPS, 1,
 	},
 };
 
@@ -121,6 +154,11 @@ static const struct ipe_node_info *node_info(const struct ipe_node *node)
 static const struct ipe_engine *engine(const struct ipe_context *ctx)
 {
 	return context_info[ctx->id].engine;
+}
+
+static bool uses_bps(enum ipe_context_id id)
+{
+	return context_info[id].stream == IPE_HFI_BPS;
 }
 
 static struct ipe_buffer *to_ipe_buffer(struct vb2_buffer *vb)
@@ -219,15 +257,30 @@ static unsigned int max_busy(struct ipe_context *ctx)
 	int i;
 
 	for (i = 0; i < IPE_NUM_CONTEXTS; i++)
-		if (i != ctx->id && context_info[i].engine == engine(ctx) &&
+		if (i != ctx->id && uses_bps(i) == uses_bps(ctx->id) &&
 		    num_busy(&ctx->ipe->contexts[i]))
 			return 1;
 	return context_info[ctx->id].max_jobs;
 }
 
+/* The next frame needs a buffer from the node */
+static bool needs_buffer(struct ipe_node *node)
+{
+	struct list_head *params = &node->ctx->nodes[IPE_NODE_PARAMS].buffers;
+
+	if (!node->streaming || node_info(node)->optional)
+		return false;
+	if (node->id != IPE_NODE_OUTPUT0 ||
+	    !context_info[node->ctx->id].sequences || list_empty(params))
+		return true;
+	return list_first_entry(params, struct ipe_buffer, list)->position ==
+	       IPE170_SEQUENCE_LAST;
+}
+
 /* Collect the buffers for a job. Returns NULL if there is nothing to do. */
 static struct ipe_job *take_job(struct ipe_context *ctx)
 {
+	struct ipe_buffer *buffers[IPE_NUM_NODES] = {};
 	struct ipe *ipe = ctx->ipe;
 	struct ipe_job *job;
 	int i;
@@ -242,27 +295,74 @@ static struct ipe_job *take_job(struct ipe_context *ctx)
 	    (!ctx->nodes[IPE_NODE_OUTPUT0].streaming &&
 	     !ctx->nodes[IPE_NODE_OUTPUT1].streaming))
 		return NULL;
-	for (i = 0; i < IPE_NUM_NODES; i++)
-		if (ctx->nodes[i].streaming &&
-		    list_empty(&ctx->nodes[i].buffers))
-			return NULL;
-
+	if (context_info[ctx->id].sequences &&
+	    !ctx->nodes[IPE_NODE_PARAMS].streaming)
+		return NULL;
 	for (i = 0; i < IPE_NUM_NODES; i++) {
-		job->buffers[i] = NULL;
-		if (!ctx->nodes[i].streaming)
+		struct ipe_node *node = &ctx->nodes[i];
+		bool needed = needs_buffer(node);
+
+		if (!needed && !(node->streaming && node_info(node)->optional))
 			continue;
-		job->buffers[i] = list_first_entry(&ctx->nodes[i].buffers,
-						   struct ipe_buffer, list);
-		list_del(&job->buffers[i]->list);
+		if (!list_empty(&node->buffers))
+			buffers[i] = list_first_entry(&node->buffers,
+						      struct ipe_buffer, list);
+		else if (needed)
+			return NULL;
 	}
+
+	for (i = 0; i < IPE_NUM_NODES; i++)
+		if (buffers[i])
+			list_del(&buffers[i]->list);
+	memcpy(job->buffers, buffers, sizeof(buffers));
 	job->buffers[IPE_NODE_INPUT]->vb.sequence = ctx->sequence++;
 	job->busy = true;
+	job->waiting = false;
+	job->num_passes = 1;
+	job->pass = 0;
 	job->start = ktime_get();
 	job->load = (struct ipe_load) {};
 	job->ordered = false;
 	job->cookie = ++ipe->next_cookie;
 	ctx->next_job = (ctx->next_job + 1) % context_info[ctx->id].max_jobs;
 	return job;
+}
+
+/* Prepare the next pass of a job. Returns NULL if none is due. */
+static struct ipe_job *next_pass(struct ipe_context *ctx)
+{
+	struct ipe *ipe = ctx->ipe;
+	int i;
+
+	guard(spinlock_irqsave)(&ipe->lock);
+
+	/* The restart ends the job */
+	if (ipe->failed || ipe->broken)
+		return NULL;
+	for (i = 0; i < IPE_NUM_JOBS; i++) {
+		struct ipe_job *job = &ctx->jobs[i];
+
+		if (!job->busy || !job->waiting)
+			continue;
+		job->waiting = false;
+		job->pass++;
+		job->start = ktime_get();
+		job->load = (struct ipe_load) {};
+		job->cookie = ++ipe->next_cookie;
+		return job;
+	}
+	return NULL;
+}
+
+/* Returns false if the job has got no further pass */
+static bool request_next_pass(struct ipe *ipe, struct ipe_job *job, u32 cookie)
+{
+	guard(spinlock_irqsave)(&ipe->lock);
+
+	if (!job->busy || job->cookie != cookie || job->pass + 1 >= job->num_passes)
+		return false;
+	job->waiting = true;
+	return true;
 }
 
 static int wait_for_other_jobs(struct ipe_context *ctx, struct ipe_job *job)
@@ -286,7 +386,6 @@ static int configure(struct ipe_context *ctx, const union ipe_config_io *io)
 	u32 scratch_size;
 	int ret;
 
-	ctx->reference_valid = false;
 	if (ctx->configured) {
 		ipe_hfi_close(&ipe->hfi, context_info[ctx->id].stream,
 			      ctx->handle);
@@ -344,7 +443,7 @@ static int set_load(struct ipe *ipe)
 		for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
 			struct ipe_job *jobs = ipe->contexts[i].jobs;
 			struct ipe_load *load =
-				i == IPE_CONTEXT_BPS ? &bps_load : &ipe_load;
+				uses_bps(i) ? &bps_load : &ipe_load;
 
 			/* Those of a context follow each other */
 			for (j = 0; j < IPE_NUM_JOBS; j++) {
@@ -387,11 +486,12 @@ static void finish_all_jobs(struct ipe *ipe)
 	int i, j;
 
 	for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
-		struct ipe_job *jobs = ipe->contexts[i].jobs;
+		struct ipe_context *ctx = &ipe->contexts[i];
 
 		for (j = 0; j < IPE_NUM_JOBS; j++)
-			finish_job(ipe, &jobs[j], jobs[j].cookie,
-				   VB2_BUF_STATE_ERROR);
+			if (finish_job(ipe, &ctx->jobs[j], ctx->jobs[j].cookie,
+				       VB2_BUF_STATE_ERROR))
+				ctx->reference_valid = false;
 	}
 }
 
@@ -498,20 +598,24 @@ static void fail_buffers(struct ipe_context *ctx)
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 }
 
-/* Give the next frame of a context to the engine */
+/* Give the next pass or the next frame of a context to the engine */
 static bool run_next_job(struct ipe_context *ctx)
 {
-	struct ipe_job *job = take_job(ctx);
+	struct ipe_job *job = next_pass(ctx);
 	struct ipe *ipe = ctx->ipe;
 	union ipe_config_io io;
 	bool changed;
 	int ret = 0;
 
-	if (!job)
-		return false;
-
-	if (job->buffers[IPE_NODE_PARAMS])
-		update_params(ctx, job->buffers[IPE_NODE_PARAMS]->params);
+	if (!job) {
+		job = take_job(ctx);
+		if (!job)
+			return false;
+		if (engine(ctx)->new_frame)
+			engine(ctx)->new_frame(ctx);
+		if (job->buffers[IPE_NODE_PARAMS])
+			update_params(ctx, job->buffers[IPE_NODE_PARAMS]->params);
+	}
 	memset(&io, 0, sizeof(io));
 	engine(ctx)->get_io(ctx, job, &io);
 	changed = !ctx->configured || memcmp(&io, &ctx->io, sizeof(io));
@@ -594,6 +698,8 @@ void ipe_video_frame_done(struct ipe *ipe, u32 cookie, int error)
 			ktime_us_delta(ktime_get(), job->start), error);
 		if (error)
 			WRITE_ONCE(ctx->reference_valid, false);
+		else if (request_next_pass(ipe, job, cookie))
+			continue;
 		finish_job(ipe, job, cookie, error ? VB2_BUF_STATE_ERROR :
 			   VB2_BUF_STATE_DONE);
 	}
@@ -618,6 +724,7 @@ void ipe_video_powered_off(struct ipe *ipe)
 		ipe->failed = false;
 	for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
 		ipe->contexts[i].configured = false;
+		ipe->contexts[i].reference_valid = false;
 		ipe_frame_free(&ipe->contexts[i]);
 	}
 }
@@ -708,6 +815,25 @@ static void ipe_params_buf_cleanup(struct vb2_buffer *vb)
 	kvfree(to_ipe_buffer(vb)->params);
 }
 
+/* Each frame has to tell its position */
+static int find_position(struct ipe_buffer *buf)
+{
+	const struct v4l2_isp_params_buffer *params = buf->params;
+	const struct v4l2_isp_block_header *block;
+	size_t offset;
+
+	for (offset = 0; offset < params->data_size; offset += block->size) {
+		block = (const void *)&params->data[offset];
+		if (block->type != IPE170_PARAMS_SEQUENCE ||
+		    block->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
+			continue;
+		buf->position = container_of(block, struct ipe170_params_sequence,
+					     header)->position;
+		return 0;
+	}
+	return -EINVAL;
+}
+
 static int ipe_params_buf_prepare(struct vb2_buffer *vb)
 {
 	struct ipe_node *node = vb2_get_drv_priv(vb->vb2_queue);
@@ -719,9 +845,12 @@ static int ipe_params_buf_prepare(struct vb2_buffer *vb)
 	if (ret)
 		return ret;
 	memcpy(buf->params, vb2_plane_vaddr(vb, 0), vb2_get_plane_payload(vb, 0));
-	return v4l2_isp_params_validate_buffer(dev, vb, buf->params,
-					       engine(node->ctx)->params,
-					       engine(node->ctx)->num_params);
+	ret = v4l2_isp_params_validate_buffer(dev, vb, buf->params,
+					      engine(node->ctx)->params,
+					      engine(node->ctx)->num_params);
+	if (ret || !context_info[node->ctx->id].sequences)
+		return ret;
+	return find_position(buf);
 }
 
 static int ipe_buf_out_validate(struct vb2_buffer *vb)
@@ -887,7 +1016,7 @@ static void adjust_format(const struct ipe_node *node, struct v4l2_format *f)
 			titan_pyramid_layout_num(pix->width, pix->height,
 						 plane->bytesperline,
 						 info->num_reduced, reduced);
-	} else if (node_info(node)->output) {
+	} else if (node_info(node)->output || info->read_ahead) {
 		plane->sizeimage += TITAN_READ_AHEAD_LINES *
 			plane->bytesperline;
 	}

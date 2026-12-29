@@ -9,12 +9,18 @@
  *
  * The noise reduction works on several sizes of the image: the full one, and with
  * V4L2_PIX_FMT_QCOM_P010_DS as the input the ones with a quarter and with a
- * sixteenth of its width and height, called DS4 and DS16. A smaller stage hands
- * its result to the next larger one.
+ * sixteenth of its width and height, called DS4 and DS16.
+ * V4L2_PIX_FMT_QCOM_P010_DS64 adds one more, DS64. A smaller stage hands its
+ * result to the next larger one.
  *
  * The temporal filter blends each stage with the result of the frame before. The
  * driver keeps these results. The first frame, and one that follows another size
  * or an error, starts without them.
+ *
+ * The device that blends several exposures into one image uses the same filter.
+ * It keeps the result for the next exposure and only writes the last one. Only
+ * the noise reduction, the temporal filter, the motion and the position in the
+ * sequence have an effect there.
  *
  * Colours are listed as R, G, B, and values as Y, Cb, Cr.
  */
@@ -32,6 +38,7 @@
  *	of the full size
  * @IPE170_PARAMS_NOISE_REDUCTION_DS4: the same, stage DS4
  * @IPE170_PARAMS_NOISE_REDUCTION_DS16: the same, stage DS16
+ * @IPE170_PARAMS_NOISE_REDUCTION_DS64: the same, stage DS64
  * @IPE170_PARAMS_CHROMATIC_ABERRATION: struct ipe170_params_chromatic_aberration
  * @IPE170_PARAMS_YUV_TO_RGB: struct ipe170_params_yuv_to_rgb
  * @IPE170_PARAMS_LOCAL_TONE_MAPPING: struct ipe170_params_local_tone_mapping
@@ -44,9 +51,15 @@
  *	the full size
  * @IPE170_PARAMS_TEMPORAL_FILTER_DS4: the same, stage DS4
  * @IPE170_PARAMS_TEMPORAL_FILTER_DS16: the same, stage DS16
+ * @IPE170_PARAMS_TEMPORAL_FILTER_DS64: the same, stage DS64
+ * @IPE170_PARAMS_MOTION: struct ipe170_params_motion
+ * @IPE170_PARAMS_SEQUENCE: struct ipe170_params_sequence, only for the device
+ *	that blends several exposures, which needs it for each of them
  *
  * A block stays in effect until another one of its type is queued. A block
- * with the V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag is switched off again.
+ * with the V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag is switched off again. The
+ * motion and the position in a sequence only apply to the frame that they are
+ * queued for.
  *
  * The local tone mapping, the colour correction, the gamma and the colour table
  * need both conversions, otherwise they stay off. The local tone mapping needs
@@ -63,6 +76,7 @@ enum ipe170_params_block_type {
 	IPE170_PARAMS_NOISE_REDUCTION,
 	IPE170_PARAMS_NOISE_REDUCTION_DS4,
 	IPE170_PARAMS_NOISE_REDUCTION_DS16,
+	IPE170_PARAMS_NOISE_REDUCTION_DS64,
 	IPE170_PARAMS_CHROMATIC_ABERRATION,
 	IPE170_PARAMS_YUV_TO_RGB,
 	IPE170_PARAMS_LOCAL_TONE_MAPPING,
@@ -74,6 +88,9 @@ enum ipe170_params_block_type {
 	IPE170_PARAMS_TEMPORAL_FILTER,
 	IPE170_PARAMS_TEMPORAL_FILTER_DS4,
 	IPE170_PARAMS_TEMPORAL_FILTER_DS16,
+	IPE170_PARAMS_TEMPORAL_FILTER_DS64,
+	IPE170_PARAMS_MOTION,
+	IPE170_PARAMS_SEQUENCE,
 };
 
 /* -----------------------------------------------------------------------------
@@ -304,8 +321,8 @@ struct ipe170_nr_indications {
 /**
  * struct ipe170_params_noise_reduction - One stage of the noise reduction
  *
- * @header: Block header, type IPE170_PARAMS_NOISE_REDUCTION,
- *	IPE170_PARAMS_NOISE_REDUCTION_DS4 or IPE170_PARAMS_NOISE_REDUCTION_DS16
+ * @header: Block header, type IPE170_PARAMS_NOISE_REDUCTION or the same with
+ *	_DS4, _DS16 or _DS64
  * @flags: Combination of enum ipe170_nr_flags
  * @radial: Strength by the distance from the centre
  * @luma: Thresholds of the luma filter for luma, Cb and Cr by luma. The first
@@ -912,7 +929,7 @@ struct ipe170_tf_edge {
  *
  * The stage is divided into blocks. The driver changes their number if the
  * blocks would get too small or too large for the hardware, and switches the
- * check off if they can't be processed. Not for the full size.
+ * check off if they can't be processed. Only for DS4 and DS16.
  *
  * @num_x: Number of blocks in a line, 1 to 10. 0 switches the check off
  * @num_y: Number of blocks in a column, 1 to 8
@@ -929,8 +946,8 @@ struct ipe170_tf_blocks {
 /**
  * struct ipe170_params_temporal_filter - One stage of the temporal filter
  *
- * @header: Block header, type IPE170_PARAMS_TEMPORAL_FILTER,
- *	IPE170_PARAMS_TEMPORAL_FILTER_DS4 or IPE170_PARAMS_TEMPORAL_FILTER_DS16
+ * @header: Block header, type IPE170_PARAMS_TEMPORAL_FILTER or the same with
+ *	_DS4, _DS16 or _DS64
  * @flags: Combination of enum ipe170_tf_flags
  * @radial: Thresholds by the distance from the centre
  * @noise: Expected noise
@@ -972,9 +989,73 @@ struct ipe170_params_temporal_filter {
 	__u8 reserved;
 } __attribute__((aligned(8)));
 
+/* -----------------------------------------------------------------------------
+ * Several frames
+ */
+
+/* The positions in struct ipe170_params_motion are parts of this size */
+#define IPE170_MOTION_WIDTH		8192
+#define IPE170_MOTION_HEIGHT		6144
+
+#define IPE170_MOTION_COEFFS		8
+#define IPE170_MOTION_CONFIDENCE	256
+
+/**
+ * struct ipe170_params_motion - Movement of the camera between two frames
+ *
+ * A matrix with the lines (m0 m1 m2), (m3 m4 m5) and (m6 m7 1) maps the position
+ * (x, y, 1) of a pixel to (u, v, w), and (u / w, v / w) is where to find the same
+ * object: in the frame before for the temporal filter, and in the frame that is
+ * added when several exposures are blended. The positions count from the centre
+ * of the image. The image has the width IPE170_MOTION_WIDTH and the height
+ * IPE170_MOTION_HEIGHT, whatever its size in pixels is.
+ *
+ * Each element is mantissa * 2^(exponent - 15), so that 1 is 0x4000 * 2^(1 - 15).
+ *
+ * @header: Block header, type IPE170_PARAMS_MOTION
+ * @mantissa: Mantissas of the elements
+ * @exponent: Exponents of the elements, -32 to 31
+ * @confidence: How far to trust the frame before, 0 to IPE170_MOTION_CONFIDENCE.
+ *	With 0 the temporal filter does not use it
+ */
+struct ipe170_params_motion {
+	struct v4l2_isp_block_header header;
+	__s16 mantissa[IPE170_MOTION_COEFFS];
+	__s8 exponent[IPE170_MOTION_COEFFS];
+	__u16 confidence;
+	__u16 reserved[3];
+} __attribute__((aligned(8)));
+
+/**
+ * enum ipe170_sequence_position - Position of a frame in a sequence
+ *
+ * @IPE170_SEQUENCE_FIRST: Start a new sequence. What is left of the one before
+ *	is dropped
+ * @IPE170_SEQUENCE_MIDDLE: Blend the frame with the result of the ones before
+ * @IPE170_SEQUENCE_LAST: The same, and write the result. Only this frame needs
+ *	an output buffer
+ */
+enum ipe170_sequence_position {
+	IPE170_SEQUENCE_FIRST,
+	IPE170_SEQUENCE_MIDDLE,
+	IPE170_SEQUENCE_LAST,
+};
+
+/**
+ * struct ipe170_params_sequence - Sequence of frames that are blended into one
+ *
+ * @header: Block header, type IPE170_PARAMS_SEQUENCE
+ * @position: Position of the frame, enum ipe170_sequence_position
+ */
+struct ipe170_params_sequence {
+	struct v4l2_isp_block_header header;
+	__u32 position;
+	__u32 reserved;
+} __attribute__((aligned(8)));
+
 /* Size of a buffer with all blocks */
 #define IPE170_PARAMS_MAX_SIZE						\
-	(3 * sizeof(struct ipe170_params_noise_reduction) +		\
+	(4 * sizeof(struct ipe170_params_noise_reduction) +		\
 	 sizeof(struct ipe170_params_chromatic_aberration) +		\
 	 sizeof(struct ipe170_params_yuv_to_rgb) +			\
 	 sizeof(struct ipe170_params_local_tone_mapping) +		\
@@ -983,6 +1064,8 @@ struct ipe170_params_temporal_filter {
 	 sizeof(struct ipe170_params_color_table) +			\
 	 sizeof(struct ipe170_params_rgb_to_yuv) +			\
 	 sizeof(struct ipe170_params_sharpening) +			\
-	 3 * sizeof(struct ipe170_params_temporal_filter))
+	 4 * sizeof(struct ipe170_params_temporal_filter) +		\
+	 sizeof(struct ipe170_params_motion) +				\
+	 sizeof(struct ipe170_params_sequence))
 
 #endif /* _UAPI_IPE170_CONFIG_H_ */

@@ -822,6 +822,7 @@ struct v4l2_pix_format {
 #define V4L2_PIX_FMT_QC10C    v4l2_fourcc('Q', '1', '0', 'C') /* Qualcomm 10-bit compressed */
 #define V4L2_PIX_FMT_QCOM_P010_DS v4l2_fourcc('Q', 'P', 'D', 'S') /* Qualcomm P010 and two reduced images */
 #define V4L2_PIX_FMT_QCOM_P010_DS64 v4l2_fourcc('Q', 'P', 'D', '6') /* Qualcomm P010 and three reduced images */
+#define V4L2_PIX_FMT_QCOM_PD10 v4l2_fourcc('Q', 'P', 'D', '1') /* Qualcomm YUV 4:2:0, 2x2 pixels with 10 bits in 8 bytes */
 #define V4L2_PIX_FMT_AJPG     v4l2_fourcc('A', 'J', 'P', 'G') /* Aspeed JPEG */
 #define V4L2_PIX_FMT_HEXTILE  v4l2_fourcc('H', 'X', 'T', 'L') /* Hextile compressed */
 

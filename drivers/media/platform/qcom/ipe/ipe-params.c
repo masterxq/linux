@@ -1054,16 +1054,17 @@ static void set_refinement(struct writer *w,
 			   const struct ipe_fw_config_io *io,
 			   enum ipe_stage stage, bool reference, u32 *regs)
 {
-	static const u8 max_blocks[IPE_NUM_NR_STAGES][2] = {
+	static const u8 max_blocks[IPE_NUM_STAGES][2] = {
 		[IPE_STAGE_DS4] = { 10, 8 },
 		[IPE_STAGE_DS16] = { 4, 4 },
+		[IPE_STAGE_DS64] = { 4, 4 },
 	};
 	const struct ipe170_tf_blocks *blocks = &tf->blocks;
 	struct ipe_fw_refinement *s;
 	struct ipe_blocks b;
 
 	regs[10] = FIELD_PREP(TF_BLOCKS_THRESHOLD, blocks->threshold);
-	if (stage == IPE_STAGE_FULL || !reference || !blocks->num_x ||
+	if (!max_blocks[stage][0] || !reference || !blocks->num_x ||
 	    tf->flags & IPE170_TF_NO_REFERENCE ||
 	    !ipe_stripe_blocks(io, stage,
 			       min(blocks->num_x, max_blocks[stage][0]),
@@ -1189,36 +1190,37 @@ static void finish_temporal_filter(struct writer *w,
 	ipe_program_registers(&w->program, TF_REGISTERS, regs, TF_NUM_REGS);
 	end_program(w, &w->p->lists.tf[stage], IPE_PROG_TF, start);
 	set_tf_settings(&w->p->settings.tf[stage], regs, tf);
-	/* The firmware counts a reference that does not move, too */
-	w->p->settings.num_warps = cpu_to_le32(1);
 }
 
 /* All weights are 0 */
 static void apply_temporal_copy(struct writer *w, enum ipe_stage stage,
-				u32 request, bool reference)
+				const struct ipe_params_frame *frame)
 {
 	static const struct ipe170_params_temporal_filter none = {};
 	u32 regs[TF_NUM_REGS] = {
 		TF_NO_INDICATIONS_OUT | TF_SAME_WEIGHTS |
-			(reference ? 0 : TF_NO_REFERENCE | TF_FIXED_CONFIDENCE),
+			(frame->reference ? 0 : TF_NO_REFERENCE) |
+			(frame->reference && !frame->blend ? 0 :
+			 TF_FIXED_CONFIDENCE),
 		FIELD_PREP_CONST(TF_GHOST_MODE, 2),
 	};
 
-	finish_temporal_filter(w, &none, stage, request, regs);
+	finish_temporal_filter(w, &none, stage, frame->request, regs);
 }
 
 static void apply_temporal_filter(struct writer *w,
 		const struct ipe170_params_temporal_filter *tf,
 		const struct ipe_fw_config_io *io, enum ipe_stage stage,
-		bool last, u32 request, bool reference, bool single)
+		bool last, const struct ipe_params_frame *frame, bool single)
 {
+	bool reference = frame->reference && !single;
 	bool starting = !reference && !single;
 	u32 regs[TF_NUM_REGS] = {};
 	u32 flags = tf->flags;
 	unsigned int i;
 
 	if (flags & IPE170_TF_COPY) {
-		apply_temporal_copy(w, stage, request, reference);
+		apply_temporal_copy(w, stage, frame);
 		return;
 	}
 
@@ -1226,6 +1228,8 @@ static void apply_temporal_filter(struct writer *w,
 		regs[0] = TF_NO_REFERENCE | TF_FIXED_CONFIDENCE;
 		flags &= ~IPE170_TF_INDICATIONS;
 	}
+	if (frame->blend)
+		regs[0] |= TF_FIXED_CONFIDENCE;
 	if (last)
 		flags &= ~IPE170_TF_INDICATIONS;
 	if (!(flags & IPE170_TF_INDICATIONS))
@@ -1250,7 +1254,7 @@ static void apply_temporal_filter(struct writer *w,
 		   FIELD_PREP(TF_CONFIDENCE, tf->confidence);
 	regs[1] |= FIELD_PREP(TF_CONFIDENCE_LOSS, tf->confidence_loss) |
 		   FIELD_PREP(TF_BLEND_MODE, tf->blend_mode) |
-		   FIELD_PREP(TF_GHOST_MODE, 2);
+		   FIELD_PREP_CONST(TF_GHOST_MODE, 2);
 	regs[2] = tf_mask(tf->erode);
 	regs[3] = tf_mask(tf->dilate);
 	regs[6] = tf->radial.x_start & GENMASK(20, 0);
@@ -1261,7 +1265,63 @@ static void apply_temporal_filter(struct writer *w,
 	ipe_set_fields(tf_fields, ARRAY_SIZE(tf_fields), tf, regs);
 	if (!(flags & (IPE170_TF_GHOST_LUMA | IPE170_TF_GHOST_CHROMA)))
 		disable_ghosts(regs);
-	finish_temporal_filter(w, tf, stage, request, regs);
+	finish_temporal_filter(w, tf, stage, frame->request, regs);
+}
+
+/* -----------------------------------------------------------------------------
+ * Several frames
+ */
+
+#define WARP_MATRIX_SELECT	1
+/* The table has got room for a grid of 3x3 matrices */
+#define WARP_MATRIX_WORDS	(9 * IPE170_MOTION_COEFFS)
+#define WARP_MANTISSA		GENMASK(15, 0)
+#define WARP_EXPONENT		GENMASK(21, 16)
+
+static int check_motion(const void *block)
+{
+	const struct ipe170_params_motion *motion = block;
+	int i;
+
+	for (i = 0; i < IPE170_MOTION_COEFFS; i++)
+		if (motion->exponent[i] < -32 || motion->exponent[i] > 31)
+			return -EINVAL;
+	return motion->confidence > IPE170_MOTION_CONFIDENCE ? -EINVAL : 0;
+}
+
+/* The first unit warps the input image, the second one the reference */
+static void apply_motion(struct writer *w,
+			 const struct ipe170_params_motion *motion, bool blend)
+{
+	unsigned int unit = blend ? 0 : 1, start = w->program.num_commands, i;
+	struct ipe_fw_settings *s = &w->p->settings;
+	__le32 *table;
+
+	table = ipe_program_table(&w->program, unit ? 0x1608 : 0x1208,
+				  WARP_MATRIX_SELECT, WARP_MATRIX_WORDS);
+	for (i = 0; i < IPE170_MOTION_COEFFS; i++)
+		table[i] = cpu_to_le32(FIELD_PREP(WARP_MANTISSA,
+						  (u16)motion->mantissa[i]) |
+				       FIELD_PREP(WARP_EXPONENT,
+						  motion->exponent[i] & 0x3f));
+	end_program(w, &w->p->lists.warp[unit], IPE_PROG_WARP1 + unit, start);
+	s->warp[unit].perspective_enable = cpu_to_le32(1);
+	s->warp[unit].perspective_m = cpu_to_le32(1);
+	s->warp[unit].perspective_n = cpu_to_le32(1);
+
+	/* The firmware lowers the weights of the reference by this share */
+	for (i = 0; i < IPE_NUM_STAGES; i++) {
+		s->tf[i].confidence_enable =
+			cpu_to_le32(motion->confidence < IPE170_MOTION_CONFIDENCE);
+		s->tf[i].confidence = cpu_to_le32(motion->confidence);
+	}
+}
+
+static int check_sequence(const void *block)
+{
+	const struct ipe170_params_sequence *sequence = block;
+
+	return sequence->position > IPE170_SEQUENCE_LAST ? -EINVAL : 0;
 }
 
 /* -----------------------------------------------------------------------------
@@ -1283,6 +1343,7 @@ static const struct {
 	BLOCK(NOISE_REDUCTION, noise_reduction[0], noise_reduction),
 	BLOCK(NOISE_REDUCTION_DS4, noise_reduction[1], noise_reduction),
 	BLOCK(NOISE_REDUCTION_DS16, noise_reduction[2], noise_reduction),
+	BLOCK(NOISE_REDUCTION_DS64, noise_reduction[3], noise_reduction),
 	BLOCK(CHROMATIC_ABERRATION, chromatic_aberration, chromatic_aberration),
 	BLOCK(YUV_TO_RGB, yuv_to_rgb, yuv_to_rgb),
 	BLOCK(LOCAL_TONE_MAPPING, local_tone_mapping, local_tone_mapping),
@@ -1294,6 +1355,9 @@ static const struct {
 	BLOCK(TEMPORAL_FILTER, temporal_filter[0], temporal_filter),
 	BLOCK(TEMPORAL_FILTER_DS4, temporal_filter[1], temporal_filter),
 	BLOCK(TEMPORAL_FILTER_DS16, temporal_filter[2], temporal_filter),
+	BLOCK(TEMPORAL_FILTER_DS64, temporal_filter[3], temporal_filter),
+	BLOCK(MOTION, motion, motion),
+	BLOCK(SEQUENCE, sequence, sequence),
 };
 
 size_t ipe_params_block_size(unsigned int type)
@@ -1317,13 +1381,20 @@ void ipe_params_store(struct ipe_params *params, unsigned int type,
 		       blocks[type].size);
 }
 
+/* Forget what only applies to one frame */
+void ipe_params_new_frame(struct ipe_params *params)
+{
+	__clear_bit(IPE170_PARAMS_MOTION, &params->enabled);
+	__clear_bit(IPE170_PARAMS_SEQUENCE, &params->enabled);
+}
+
 /* A stage of the noise reduction needs the ones above it */
 static unsigned int noise_reduction_stages(const struct ipe_params *params,
 					   unsigned int num_images)
 {
 	unsigned int stages = 0;
 
-	while (stages < min(num_images, IPE_NUM_NR_STAGES) &&
+	while (stages < min_t(unsigned int, num_images, IPE_NUM_STAGES) &&
 	       test_bit(IPE170_PARAMS_NOISE_REDUCTION + stages,
 			&params->enabled))
 		stages++;
@@ -1353,9 +1424,8 @@ unsigned int ipe_params_temporal_stages(const struct ipe_params *params,
 /* Only the full size is on: nothing to compare with the frame before */
 static bool is_single_frame_filter(const struct ipe_params *params)
 {
-	return test_bit(IPE170_PARAMS_TEMPORAL_FILTER, &params->enabled) &&
-	       !test_bit(IPE170_PARAMS_TEMPORAL_FILTER_DS4, &params->enabled) &&
-	       !test_bit(IPE170_PARAMS_TEMPORAL_FILTER_DS16, &params->enabled);
+	return (params->enabled >> IPE170_PARAMS_TEMPORAL_FILTER &
+		GENMASK(IPE_NUM_STAGES - 1, 0)) == 1;
 }
 
 /**
@@ -1364,14 +1434,13 @@ static bool is_single_frame_filter(const struct ipe_params *params)
  * @p: Packet that has been initialized
  * @packet: Address of the packet for the hardware
  * @io: Images of the frame
- * @request: Number of the frame
- * @reference: The images of the frame before are valid
+ * @frame: What the blocks have to know about the frame
  *
  * Blocks that need another one or an image that is missing are left out.
  */
 void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
-		      u32 packet, const struct ipe_fw_config_io *io, u32 request,
-		      bool reference)
+		      u32 packet, const struct ipe_fw_config_io *io,
+		      const struct ipe_params_frame *frame)
 {
 	struct writer w = {
 		.p = p,
@@ -1387,25 +1456,30 @@ void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
 	unsigned long enabled = params->enabled;
 	unsigned int start, stages = 0, i;
 
-	while (stages < IPE_NUM_NR_STAGES &&
+	while (stages < IPE_NUM_STAGES &&
 	       io->images[IPE_IN_FULL + stages].format)
 		stages++;
 	stages = noise_reduction_stages(params, stages);
 	for (i = 0; i < stages; i++)
 		apply_noise_reduction(&w, &params->noise_reduction[i], i,
-				      i == stages - 1, request);
+				      i == stages - 1, frame->request);
 
 	if (io->images[IPE_IN_REF_FULL].format) {
 		stages = ipe_params_temporal_stages(params, stages);
 		for (i = 0; i < stages; i++)
 			apply_temporal_filter(&w, &params->temporal_filter[i],
-					      io, i, i == stages - 1, request,
-					      reference, false);
+					      io, i, i == stages - 1, frame,
+					      false);
+		if (stages && frame->reference &&
+		    test_bit(IPE170_PARAMS_MOTION, &enabled))
+			apply_motion(&w, &params->motion, frame->blend);
 	} else if (stages && is_single_frame_filter(params)) {
 		apply_temporal_filter(&w, &params->temporal_filter[0], io,
-				      IPE_STAGE_FULL, true, request, false,
-				      true);
+				      IPE_STAGE_FULL, true, frame, true);
 	}
+	p->settings.refined_warp = cpu_to_le32(!frame->blend);
+	if (frame->blend)
+		return;
 
 	if (!test_bit(IPE170_PARAMS_YUV_TO_RGB, &enabled) ||
 	    !test_bit(IPE170_PARAMS_RGB_TO_YUV, &enabled))
