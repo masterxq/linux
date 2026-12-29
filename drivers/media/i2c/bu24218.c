@@ -80,7 +80,7 @@ struct bu24218 {
 	struct device *dev;
 	struct regmap *regmap;
 	struct regulator_bulk_data supplies[2];
-	struct device_link *link;
+	struct device *sensor;
 	struct delayed_work start;
 
 	const struct firmware *fw;
@@ -435,11 +435,14 @@ static int bu24218_link_sensor(struct bu24218 *ois)
 	if (!sensor)
 		return -EPROBE_DEFER;
 
-	ois->link = device_link_add(&sensor->dev, ois->dev,
-				    DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
-	put_device(&sensor->dev);
+	if (!device_link_add(&sensor->dev, ois->dev,
+			     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME)) {
+		put_device(&sensor->dev);
+		return -EINVAL;
+	}
+	ois->sensor = &sensor->dev;
 
-	return ois->link ? 0 : -EINVAL;
+	return 0;
 }
 
 static int bu24218_probe(struct i2c_client *client)
@@ -481,7 +484,9 @@ static void bu24218_remove(struct i2c_client *client)
 {
 	struct bu24218 *ois = i2c_get_clientdata(client);
 
-	device_link_del(ois->link);
+	/* The link is gone already if the sensor was removed first */
+	device_link_remove(ois->sensor, ois->dev);
+	put_device(ois->sensor);
 	pm_runtime_disable(ois->dev);
 	if (!pm_runtime_status_suspended(ois->dev))
 		bu24218_runtime_suspend(ois->dev);
