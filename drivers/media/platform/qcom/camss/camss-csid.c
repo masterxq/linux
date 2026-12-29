@@ -853,6 +853,23 @@ static int csid_find_meta_stream(struct csid_device *csid, u8 port)
 }
 
 /*
+ * msm_csid_check_meta - Check that the sensor sends metadata for an output pad
+ * @pad: Output pad with a metadata format
+ *
+ * Once the write master of the VFE is started, it can not be stopped without
+ * data. Find out before that.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int msm_csid_check_meta(struct media_pad *pad)
+{
+	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(pad->entity);
+
+	return csid_find_meta_stream(v4l2_get_subdevdata(sd),
+				     pad->index - MSM_CSID_PAD_FIRST_SRC);
+}
+
+/*
  * csid_set_port - Start or stop one output port of the CSID
  * @sd: CSID V4L2 subdevice
  * @port: Output port

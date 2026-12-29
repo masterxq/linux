@@ -1576,6 +1576,16 @@ static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (enable) {
+		/* Only the CSID has pads with this format */
+		if (line->fmt[MSM_VFE_PAD_SINK].code == MEDIA_BUS_FMT_META_10) {
+			struct media_pad *source =
+				media_pad_remote_pad_first(&line->pads[MSM_VFE_PAD_SINK]);
+
+			ret = source ? msm_csid_check_meta(source) : -ENOLINK;
+			if (ret < 0)
+				return ret;
+		}
+
 		line->output.state = VFE_OUTPUT_RESERVED;
 		ret = vfe->res->hw_ops->vfe_enable(line);
 		if (ret < 0)

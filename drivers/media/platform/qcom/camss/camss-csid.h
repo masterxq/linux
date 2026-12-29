@@ -229,6 +229,8 @@ void msm_csid_get_csid_id(struct media_entity *entity, u8 *id);
 
 bool msm_csid_has_ports(struct v4l2_subdev *sd);
 
+int msm_csid_check_meta(struct media_pad *pad);
+
 int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable);
 
 extern const char * const csid_testgen_modes[];
