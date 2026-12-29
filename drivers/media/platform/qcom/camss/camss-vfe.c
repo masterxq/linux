@@ -648,6 +648,33 @@ int vfe_enable_output_v2(struct vfe_line *line)
 }
 
 /*
+ * vfe_fill_output - Give pending buffers to the hardware
+ * @line: VFE line
+ *
+ * Called with the output lock held.
+ */
+void vfe_fill_output(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_output *output = &line->output;
+	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
+	struct camss_buffer *buf;
+	unsigned int w;
+
+	while (output->state == VFE_OUTPUT_ON && output->gen2.active_num < 2) {
+		buf = vfe_buf_get_pending(output);
+		if (!buf)
+			break;
+
+		output->buf[output->gen2.active_num++] = buf;
+		for (w = 0; w < output->wm_num; w++)
+			ops->vfe_wm_update(vfe, output->wm_idx[w],
+					   buf->addr[w], line);
+		ops->reg_update(vfe, line->id);
+	}
+}
+
+/*
  * vfe_queue_buffer_v2 - Add empty buffer
  * @vid: Video device structure
  * @buf: Buffer to be enqueued
@@ -662,26 +689,14 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 {
 	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
 	struct vfe_device *vfe = to_vfe(line);
-	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
-	struct vfe_output *output;
 	unsigned long flags;
-
-	output = &line->output;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
-	if (output->state == VFE_OUTPUT_ON &&
-	    output->gen2.active_num < 2) {
-		unsigned int w;
-
-		output->buf[output->gen2.active_num++] = buf;
-		for (w = 0; w < output->wm_num; w++)
-			ops->vfe_wm_update(vfe, output->wm_idx[w],
-					   buf->addr[w], line);
-		ops->reg_update(vfe, line->id);
-	} else {
-		vfe_buf_add_pending(output, buf);
-	}
+	vfe_buf_add_pending(&line->output, buf);
+	/* Otherwise the next frame takes it, see vfe170_isp_isr_epoch() */
+	if (!vfe_line_has_isp(line) || vfe170_isp_can_update(vfe))
+		vfe_fill_output(line);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 

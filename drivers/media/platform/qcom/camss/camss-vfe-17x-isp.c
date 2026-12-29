@@ -1754,6 +1754,20 @@ static bool isp_frame_is_over(struct vfe170_isp *isp)
 }
 
 /*
+ * vfe170_isp_can_update - Whether the outputs can be given new buffers
+ * @vfe: VFE device
+ *
+ * An image and the statistics take several write masters. When the next frame
+ * starts while they are written, only some of them have the new address and
+ * they get out of step. The blanking is longer than it takes to write them, so
+ * that it is safe while a frame lasts. Called with the output lock held.
+ */
+bool vfe170_isp_can_update(struct vfe_device *vfe)
+{
+	return !isp_frame_is_over(vfe->isp);
+}
+
+/*
  * isp_params_work - Write the next parameters
  *
  * The LUTs go to the banks that are not in use. That can take any time, a
@@ -2068,6 +2082,12 @@ void vfe170_isp_isr_epoch(struct vfe_device *vfe)
 		WRITE_ONCE(isp->frame_over, false);
 	isp->frame_ended = false;
 	isp->bank_free = true;
+	if (!isp_frame_is_over(isp)) {
+		vfe_fill_output(&vfe->line[VFE_LINE_PIX]);
+		vfe_fill_output(&vfe->line[VFE_LINE_VIEW]);
+		if (isp->streaming)
+			isp_stats_fill(isp);
+	}
 	if (isp->streaming && (isp->params_ready || isp_first_params(isp)))
 		kthread_queue_work(isp->worker, &isp->params_work);
 	spin_unlock(&vfe->output_lock);
@@ -2476,6 +2496,7 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 	unsigned int timeout = wait ? vfe_drain_timeout(isp_running_line(isp)) : 0;
 	unsigned long flags;
 	u32 done = 0;
+	u32 frames;
 	bool busy;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
@@ -2483,6 +2504,7 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 	busy = isp->active[0];
 	if (busy)
 		done = isp->active[0]->done;
+	frames = isp->sequence;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	/* Without streaming it is not queued again */
@@ -2491,10 +2513,16 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 	if (wait && busy &&
 	    !wait_for_completion_timeout(&isp->drained,
 					 msecs_to_jiffies(timeout))) {
-		/* A block that never completes was missing before as well */
+		u32 now;
+
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		now = isp->active[0] ? isp->active[0]->done : ISP_STATS_ALL;
+		frames = isp->sequence - frames;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+
 		dev_warn(vfe->camss->dev,
-			 "VFE%u: statistics did not complete, got %#x of %#lx\n",
-			 vfe->id, done, ISP_STATS_ALL);
+			 "VFE%u: statistics did not complete, got %#x and then %#x of %#lx in %u frames\n",
+			 vfe->id, done, now, ISP_STATS_ALL, frames);
 		vfe_abort(vfe);
 	}
 }
@@ -2692,7 +2720,8 @@ static void isp_stats_buf_queue(struct vb2_buffer *vb)
 
 	spin_lock_irqsave(&isp->vfe->output_lock, flags);
 	list_add_tail(&to_stats_buffer(vb)->queue, &node->pending);
-	if (isp->streaming)
+	/* Otherwise the next frame takes it, see vfe170_isp_isr_epoch() */
+	if (isp->streaming && !isp_frame_is_over(isp))
 		isp_stats_fill(isp);
 	spin_unlock_irqrestore(&isp->vfe->output_lock, flags);
 }

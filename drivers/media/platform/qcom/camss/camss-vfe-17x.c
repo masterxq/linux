@@ -379,8 +379,10 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	if (vfe_bus_status[0] & (STATUS0_COMP_ERROR | STATUS0_COMP_OVERWRITE |
 				 STATUS0_OVERFLOW | STATUS0_VIOLATION))
 		dev_err_ratelimited(vfe->camss->dev,
-				    "VFE%u: bus error status0=0x%08x\n",
-				    vfe->id, vfe_bus_status[0]);
+				    "VFE%u: bus error status0=0x%08x, write masters error=%#x overwrite=%#x\n",
+				    vfe->id, vfe_bus_status[0],
+				    readl_relaxed(vfe->base + VFE_BUS_COMP_ERROR_STATUS),
+				    readl_relaxed(vfe->base + VFE_BUS_COMP_OVERWRITE_STATUS));
 
 	if (vfe_has_isp(vfe)) {
 		num_rdi = VFE_LINE_PIX;

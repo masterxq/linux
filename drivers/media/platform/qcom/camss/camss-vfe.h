@@ -303,6 +303,14 @@ int vfe_disable(struct vfe_line *line);
 void vfe_stop_output(struct vfe_line *line);
 
 /*
+ * vfe_fill_output - Give pending buffers to the hardware
+ * @line: VFE line
+ *
+ * Called with the output lock held.
+ */
+void vfe_fill_output(struct vfe_line *line);
+
+/*
  * vfe170_updates_to_wait - Register updates until one is known to be over
  * @vfe: VFE device
  * @line_id: VFE line of a register update that has just been requested

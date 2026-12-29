@@ -61,8 +61,14 @@
 /* Scalers of luma and chroma */
 #define		ZOOM_EN_SCALE_VIEW		(BIT(1) | BIT(2))
 #define		ZOOM_EN_SCALE_FULL		(BIT(3) | BIT(4))
-/* Crop in front of the reduced images */
+/*
+ * The reduced images branch off in front of the crop of the full image and have
+ * a crop of their own there. The ones in front of 1/16 and behind both serve
+ * two VFEs that share an image.
+ */
 #define		ZOOM_EN_DS_IN_CROP		BIT(8)
+#define		ZOOM_EN_DS16_IN_CROP		BIT(6)
+#define		ZOOM_EN_DS_OUT_CROP(n)		BIT(7 - 2 * (n))
 /* Scaler and packer of the reduced images, 0 = 1/4, 1 = 1/16 */
 #define		ZOOM_EN_DS(n)			((BIT(10) | BIT(12) | BIT(14)) << (n))
 
@@ -487,6 +493,9 @@
 #define		STATUS2_DUAL_COMP_OVERWRITE		BIT(7)
 
 #define VFE_BUS_IRQ_CLEAR_GLOBAL		(0x2068)
+/* Write masters of composite groups with STATUS0_COMP_ERROR and _OVERWRITE */
+#define VFE_BUS_COMP_ERROR_STATUS		(0x206c)
+#define VFE_BUS_COMP_OVERWRITE_STATUS		(0x2070)
 
 #define VFE_BUS_WM_DEBUG_STATUS_CFG		(0x226c)
 #define		DEBUG_STATUS_CFG_STATUS0(n)	BIT(n)
