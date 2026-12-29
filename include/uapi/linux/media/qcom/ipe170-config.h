@@ -507,7 +507,13 @@ struct ipe170_params_rgb_to_yuv {
  * struct ipe170_params_local_tone_mapping - Local tone mapping
  *
  * The hardware takes the average of 12x9 parts of the image in the small stage.
- * From these it gets a gain for each pixel of the full stage.
+ * From these it gets a gain for each pixel of the full stage. The brightness of
+ * a pixel, l, comes from @luma. The brightness around it, a, is the average of
+ * the 3x3 parts of the image next to it, weighted by @weight. The result is,
+ * with values of 12 bit::
+ *
+ *	l + contrast(average(a)) / 1024 * average_scale(l)
+ *	  + contrast_scale(l) / 1024 * clamp(l - average(a), threshold)
  *
  * @header: Block header, type IPE170_PARAMS_LOCAL_TONE_MAPPING
  * @luma: Weights of R, G, B, 6 bit, and of their maximum, 7 bit
@@ -518,13 +524,15 @@ struct ipe170_params_rgb_to_yuv {
  * @local_contrast: Use the curves for the local contrast
  * @contrast_threshold: Threshold of the local contrast, 10 bit
  * @max_ratio: Largest gain, 10 bit
- * @weight: Weights of two neighbours of the averages by the position, 8 bit
+ * @weight: Weights of the parts of the image, 8 bit, in groups of four: the parts
+ *	at the sides, at the corners, in the centre and at the sides. The groups
+ *	apply to differences from l of 0, 512, 1024, 1536, 2048 and 2560
  * @level: Input level at equidistant inputs, 12 bit
- * @contrast: Curve of the local contrast, signed, 12 bit
+ * @contrast: Gain by the brightness around the pixel, signed, 12 bit
  * @contrast_scale: Scales of the local contrast for positive and negative
  *	differences, signed, 12 bit
  * @average: Curve of the averages, 12 bit
- * @average_scale: Gain by the average, 12 bit
+ * @average_scale: Size of this gain by the brightness of the pixel, 12 bit
  * @inverse_gamma: Curve that takes back the gamma of the image, 14 bit
  */
 struct ipe170_params_local_tone_mapping {
