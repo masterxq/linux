@@ -186,11 +186,12 @@ static void lrme_set_output(struct lrme *lrme, struct lrme_buffer *buf)
 	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(&buf->vb.vb2_buf, 0);
 	u32 base = LRME_WR_CLIENT(LRME_WR_VECTORS);
 
-	/* The length follows from the number of blocks */
+	/* The vectors of all blocks are one line */
 	lrme_write(lrme, base + LRME_WR_CFG, LRME_WR_CFG_EN);
 	lrme_write(lrme, base + LRME_WR_ADDR_IMAGE, lower_32_bits(addr));
-	lrme_write(lrme, base + LRME_WR_BUFFER_WIDTH, 0);
-	lrme_write(lrme, base + LRME_WR_BUFFER_HEIGHT, 0);
+	lrme_write(lrme, base + LRME_WR_BUFFER_WIDTH,
+		   lrme->meta.bytesperline * lrme->meta.height);
+	lrme_write(lrme, base + LRME_WR_BUFFER_HEIGHT, 1);
 	lrme_write(lrme, base + LRME_WR_PACKER_CFG, LRME_WR_PACKER_CFG_PLAIN16);
 	lrme_write(lrme, base + LRME_WR_STRIDE, 0);
 
