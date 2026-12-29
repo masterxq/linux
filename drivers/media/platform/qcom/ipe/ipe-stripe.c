@@ -1795,6 +1795,24 @@ static int image_width(const struct ipe_fw_config_io *io, enum ipe_image i)
 	return image_format(io, i) ? le32_to_cpu(io->images[i].width) : 0;
 }
 
+/*
+ * With a reduced image as the input and only the next two sizes as the output,
+ * the second pass reduces the result of the first one.
+ */
+static bool is_reduction(const struct ipe_fw_config_io *io)
+{
+	int i;
+
+	for (i = 0; i < IPE_NUM_IMAGES; i++) {
+		bool used = i == IPE_IN_FULL || i == IPE_OUT_REF_DS4 ||
+			    i == IPE_OUT_REF_DS16;
+
+		if (image_format(io, i) != (used ? IPE_FMT_PD10 : 0))
+			return false;
+	}
+	return true;
+}
+
 /* Largest part of the input with the aspect ratio of each output */
 static int crop_outputs(int w, int h, const int size[2][2], int crop[2][4],
 			int zoom[4])
@@ -1897,6 +1915,8 @@ struct frame {
 	int zoom[4];
 	bool zoomed;
 	bool large;
+	/* Reduce the image twice, and nothing else */
+	bool reduce;
 };
 
 /* The first block unpacks these formats, all others read them as they are */
@@ -2098,6 +2118,10 @@ static void setup_axis(const struct frame *f, struct axis *d, int i, int dir)
 		}
 	}
 	d->ds4_scale = d->fmt[OUT_DS4];
+	/* The full stage can write its result without a reduction as well */
+	if (i == IPE_STAGE_FULL &&
+	    io->images[IPE_OUT_REF_DS4].height == io->images[IPE_IN_FULL].height)
+		d->ds4_scale = false;
 	d->out_size[OUT_DS4] = d->ds4_scale ? next_stage(d->size) : d->size;
 	d->out_size[OUT_FULL] = d->size;
 	d->out_size[OUT_PDI] = d->size;
@@ -2114,6 +2138,7 @@ static int setup_size(struct frame *f, const struct ipe_fw_config_io *io)
 	memset(f, 0, sizeof(*f));
 	f->io = io;
 	f->large = w >= LTM_DS16_W && h >= LTM_DS16_H;
+	f->reduce = is_reduction(io);
 	w -= le32_to_cpu(io->margin_width);
 	h -= le32_to_cpu(io->margin_height);
 	if (w < MIN_STAGE_W || h < MIN_STAGE_H || w > MAX_HEIGHT ||
@@ -2215,19 +2240,19 @@ bool ipe_stripe_blocks(const struct ipe_fw_config_io *io, enum ipe_stage stage,
 /* Number of stripes that the buffers must have room for */
 unsigned int ipe_stripe_max(const struct ipe_fw_config_io *io)
 {
+	int w = image_width(io, IPE_IN_FULL);
 	unsigned int n = 8;
 	int i;
 
-	for (i = 0; i < IPE_NUM_STAGES; i++) {
-		int w = max3(image_width(io, IPE_IN_FULL + i),
-			     image_width(io, IPE_IN_REF_FULL + i),
-			     image_width(io, IPE_OUT_REF_FULL + i));
+	if (is_reduction(io))
+		return n + DIV_ROUND_UP(w, MAX_WIDTH) +
+		       DIV_ROUND_UP(next_stage(w), MAX_WIDTH);
 
-		if (!i)
-			w = max3(w, image_width(io, IPE_OUT_DISPLAY),
-				 image_width(io, IPE_OUT_VIDEO));
-		n += (w + 199) / 200;
-	}
+	w = max3(w, image_width(io, IPE_OUT_DISPLAY),
+		 image_width(io, IPE_OUT_VIDEO));
+	n += DIV_ROUND_UP(w, 200);
+	for (i = 1; i < IPE_NUM_STAGES; i++)
+		n += DIV_ROUND_UP(image_width(io, IPE_IN_FULL + i), 200);
 	return n;
 }
 
@@ -2245,6 +2270,49 @@ size_t ipe_stripe_programs_size(const struct ipe_fw_config_io *io)
 		num += !!image_format(io, IPE_IN_FULL + i);
 	return ALIGN(ipe_stripe_max(io) * programs * 6000 +
 		     num * (programs * 5000 + 200), 32);
+}
+
+static int add_pass(struct ipe_stripe_work *w, const struct frame *f, int i,
+		    unsigned int num_cores, struct ipe_fw_stripes *out,
+		    unsigned int max_stripes)
+{
+	unsigned int num = le32_to_cpu(out->num_passes);
+	unsigned int total = le16_to_cpu(out->num_stripes);
+	struct axis *x = &w->passes[i].x, *y = &w->passes[i].y;
+	struct pass_info *info = &w->passes[i].info;
+	struct ipe_fw_pass *pass = &out->passes[num];
+	struct result v;
+	u32 pixels = 0;
+	int j, ret;
+
+	setup_axis(f, x, i, 0);
+	setup_axis(f, y, i, 1);
+	setup_info(info, f->iq, i);
+	if (i)
+		put_refinement(out, i, &f->iq->refinement[i - 1], x, y);
+
+	ret = layout_pass(w, x, y, num_cores);
+	if (ret < 0)
+		return ret;
+	if (total + ret > max_stripes)
+		return -E2BIG;
+
+	put_pass(pass, x, y, info, &w->sy, &w->sv, &v, ret);
+	pass->formats = cpu_to_le32((u8 *)pass - (u8 *)out->formats);
+	pass->stripes = cpu_to_le32((u8 *)&out->stripes[total] - (u8 *)pass);
+	for (j = 0; j < ret; j++) {
+		u32 px = put_stripe(&out->stripes[total + j], x, y, info,
+				    &w->sx, &w->sh[j], &w->sv, pass, &v,
+				    j == ret - 1);
+
+		/* Both cores work at once, but not while LTM collects */
+		if (x->fmt[OUT_LTM] || j % num_cores == 0)
+			pixels += px;
+	}
+	out->num_passes = cpu_to_le32(num + 1);
+	out->num_stripes = cpu_to_le16(total + ret);
+	out->pixels = cpu_to_le32(le32_to_cpu(out->pixels) + pixels);
+	return 0;
 }
 
 /**
@@ -2268,10 +2336,8 @@ int ipe_stripe_frame(struct ipe_stripe_work *w,
 		IPE_OUT_REF_DS4, IPE_OUT_REF_DS16, IPE_OUT_REF_DS64,
 		IPE_IN_REF_FULL
 	};
-	unsigned int total = 0, num = 0;
 	struct frame frame;
-	u32 pixels = 0;
-	int i, j, ret;
+	int i, ret;
 
 	ret = setup_frame(&frame, io, iq);
 	if (ret)
@@ -2280,47 +2346,19 @@ int ipe_stripe_frame(struct ipe_stripe_work *w,
 	memset(out, 0, sizeof(*out));
 	for (i = 0; i < IPE_FW_NUM_FORMATS; i++)
 		out->formats[i] = cpu_to_le16(image_format(io, formats[i]));
+	out->max_stripes = cpu_to_le16(max_stripes);
 
 	for (i = IPE_NUM_STAGES - 1; i >= 0; i--) {
-		struct ipe_fw_pass *pass = &out->passes[num];
-		struct axis *x = &w->passes[i].x, *y = &w->passes[i].y;
-		struct pass_info *info = &w->passes[i].info;
-		struct result v;
-
 		if (!frame.active[i])
 			continue;
-		setup_axis(&frame, x, i, 0);
-		setup_axis(&frame, y, i, 1);
-		setup_info(info, iq, i);
-		if (i)
-			put_refinement(out, i, &iq->refinement[i - 1], x, y);
-
-		ret = layout_pass(w, x, y, num_cores);
-		if (ret < 0)
+		ret = add_pass(w, &frame, i, num_cores, out, max_stripes);
+		if (ret)
 			return ret;
-		if (total + ret > max_stripes)
-			return -E2BIG;
-
-		put_pass(pass, x, y, info, &w->sy, &w->sv, &v, ret);
-		pass->formats = cpu_to_le32((u8 *)pass - (u8 *)out->formats);
-		pass->stripes = cpu_to_le32((u8 *)&out->stripes[total] -
-					    (u8 *)pass);
-		for (j = 0; j < ret; j++) {
-			u32 px = put_stripe(&out->stripes[total + j], x, y, info,
-					    &w->sx, &w->sh[j], &w->sv, pass, &v,
-					    j == ret - 1);
-
-			/* Both cores work at once, but not while LTM collects */
-			if (x->fmt[OUT_LTM] || j % num_cores == 0)
-				pixels += px;
-		}
-		total += ret;
-		num++;
 	}
+	if (!frame.reduce)
+		return 0;
 
-	out->num_passes = cpu_to_le32(num);
-	out->num_stripes = cpu_to_le16(total);
-	out->max_stripes = cpu_to_le16(max_stripes);
-	out->pixels = cpu_to_le32(pixels);
-	return 0;
+	for (i = 0; i < 2; i++)
+		frame.size[i][IPE_STAGE_FULL] = frame.size[i][IPE_STAGE_DS4];
+	return add_pass(w, &frame, IPE_STAGE_FULL, num_cores, out, max_stripes);
 }
