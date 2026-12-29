@@ -853,7 +853,7 @@ static int csid_find_meta_stream(struct csid_device *csid, u8 port)
 }
 
 /*
- * msm_csid_set_stream_port - Start or stop one output port of the CSID
+ * csid_set_port - Start or stop one output port of the CSID
  * @sd: CSID V4L2 subdevice
  * @port: Output port
  * @enable: Start or stop
@@ -862,7 +862,7 @@ static int csid_find_meta_stream(struct csid_device *csid, u8 port)
  *
  * Return 0 on success or a negative error code otherwise
  */
-int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable)
+static int csid_set_port(struct v4l2_subdev *sd, u8 port, int enable)
 {
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
 	bool only = !(csid->active_ports & ~BIT(port));
@@ -903,6 +903,40 @@ int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable)
 	csid->res->hw_ops->configure_port(csid, port, enable, only);
 
 	return 0;
+}
+
+/*
+ * msm_csid_set_stream_port - Start or stop a stream of an output port
+ * @sd: CSID V4L2 subdevice
+ * @port: Output port
+ * @enable: Start or stop
+ *
+ * The two image outputs of a VFE share a port, which runs until both stop.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable)
+{
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	int ret;
+
+	if (enable) {
+		if (csid->port_users[port]) {
+			csid->port_users[port]++;
+			return 0;
+		}
+
+		ret = csid_set_port(sd, port, 1);
+		if (!ret)
+			csid->port_users[port] = 1;
+
+		return ret;
+	}
+
+	if (WARN_ON(!csid->port_users[port]) || --csid->port_users[port])
+		return 0;
+
+	return csid_set_port(sd, port, 0);
 }
 
 /*
@@ -1526,9 +1560,12 @@ static int csid_link_setup(struct media_entity *entity,
 			   const struct media_pad *local,
 			   const struct media_pad *remote, u32 flags)
 {
-	if (flags & MEDIA_LNK_FL_ENABLED)
-		if (media_pad_remote_pad_first(local))
+	if (flags & MEDIA_LNK_FL_ENABLED) {
+		const struct media_pad *linked = media_pad_remote_pad_first(local);
+
+		if (linked && !msm_vfe_same_input(linked->entity, remote->entity))
 			return -EBUSY;
+	}
 
 	if ((local->flags & MEDIA_PAD_FL_SINK) &&
 	    (flags & MEDIA_LNK_FL_ENABLED)) {

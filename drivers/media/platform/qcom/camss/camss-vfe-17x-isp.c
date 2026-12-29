@@ -159,6 +159,10 @@ struct vfe170_isp {
 	struct isp_stats_setup new_setup;
 
 	/* All below is protected by the output lock of the VFE */
+	/* Lines that are running, the first one sets up the input */
+	unsigned long outputs;
+	struct v4l2_mbus_framefmt input;
+	u32 zoom_en;
 	bool streaming;
 	u32 sequence;
 	/* Parameters being written, and whether only the registers are missing */
@@ -250,7 +254,15 @@ static u8 isp_next_bank(struct vfe170_isp *isp, enum isp_lut lut)
 
 static const struct v4l2_mbus_framefmt *isp_input(struct vfe170_isp *isp)
 {
-	return &isp->line->fmt[MSM_VFE_PAD_SINK];
+	return isp->outputs ? &isp->input : &isp->line->fmt[MSM_VFE_PAD_SINK];
+}
+
+/* One of the running lines, to find the sensor */
+static struct vfe_line *isp_running_line(struct vfe170_isp *isp)
+{
+	unsigned long outputs = READ_ONCE(isp->outputs);
+
+	return outputs ? &isp->vfe->line[__ffs(outputs)] : isp->line;
 }
 
 /* -----------------------------------------------------------------------------
@@ -2017,12 +2029,31 @@ static void isp_crop(struct vfe170_isp *isp, u32 base, const struct v4l2_rect *c
 	}
 }
 
-static void isp_configure_output(struct vfe170_isp *isp)
+static u32 isp_output_enable_bits(struct vfe170_isp *isp, struct vfe_line *line)
 {
-	const struct v4l2_rect *crop = &isp->line->crop;
+	if (line->id == VFE_LINE_VIEW)
+		return ZOOM_EN_SCALE_VIEW;
+
+	if (isp_format(isp) == V4L2_PIX_FMT_QCOM_P010_DS)
+		return ZOOM_EN_SCALE_FULL | ZOOM_EN_DS(0) | ZOOM_EN_DS(1);
+
+	return ZOOM_EN_SCALE_FULL;
+}
+
+static void isp_configure_output(struct vfe170_isp *isp, struct vfe_line *line)
+{
+	const struct v4l2_rect *crop = &line->crop;
 	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
 	u32 height = crop->height;
 	unsigned int i;
+
+	if (line->id == VFE_LINE_VIEW) {
+		isp_scale(isp, VFE_VIEW_SCALE, isp_input(isp), &line->compose);
+		isp_crop(isp, VFE_VIEW_OUT, crop, 8);
+		return;
+	}
+
+	isp_scale(isp, VFE_FULL_SCALE, isp_input(isp), &line->compose);
 
 	if (isp_format(isp) == V4L2_PIX_FMT_NV12 ||
 	    isp_format(isp) == V4L2_PIX_FMT_NV21) {
@@ -2053,7 +2084,7 @@ static void isp_configure_output(struct vfe170_isp *isp)
 	}
 }
 
-static void isp_configure(struct vfe170_isp *isp)
+static void isp_configure(struct vfe170_isp *isp, struct vfe_line *line)
 {
 	const struct v4l2_mbus_framefmt *sink = isp_input(isp);
 	u32 pattern, demux_even, demux_odd;
@@ -2078,10 +2109,8 @@ static void isp_configure(struct vfe170_isp *isp)
 	isp_write(isp, VFE_MODULE_STATS_EN, STATS_EN_AWB_BG | STATS_EN_HDR_BE |
 		  STATS_EN_BHIST | STATS_EN_BF);
 	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
-	isp_write(isp, VFE_MODULE_ZOOM_EN,
-		  ZOOM_EN_CST | ZOOM_EN_SCALE_FULL |
-		  (isp_format(isp) == V4L2_PIX_FMT_QCOM_P010_DS ?
-		   ZOOM_EN_DS(0) | ZOOM_EN_DS(1) : 0));
+	isp->zoom_en = ZOOM_EN_CST | isp_output_enable_bits(isp, line);
+	isp_write(isp, VFE_MODULE_ZOOM_EN, isp->zoom_en);
 	isp_write(isp, VFE_CORE_CFG, pattern);
 	isp_write(isp, VFE_DSP_TO_SEL, 0);
 
@@ -2111,18 +2140,41 @@ static void isp_configure(struct vfe170_isp *isp)
 	for (i = 0; i < 6; i++)
 		isp_write(isp, VFE_STATS_BF_SCALE(i), 0);
 
-	isp_scale(isp, VFE_FULL_SCALE, sink, &isp->line->compose);
-	isp_configure_output(isp);
+	isp_configure_output(isp, line);
+}
+
+/* Turn on another output of the running pipeline from the next frame on */
+static int isp_add_output(struct vfe170_isp *isp, struct vfe_line *line)
+{
+	const struct v4l2_mbus_framefmt *sink = &line->fmt[MSM_VFE_PAD_SINK];
+	unsigned long flags;
+
+	if (sink->width != isp->input.width ||
+	    sink->height != isp->input.height || sink->code != isp->input.code)
+		return -EPIPE;
+
+	isp_configure_output(isp, line);
+
+	spin_lock_irqsave(&isp->vfe->output_lock, flags);
+	isp->outputs |= BIT(line->id);
+	isp->zoom_en |= isp_output_enable_bits(isp, line);
+	isp_write(isp, VFE_MODULE_ZOOM_EN, isp->zoom_en);
+	isp->vfe->res->hw_ops->reg_update(isp->vfe, line->id);
+	spin_unlock_irqrestore(&isp->vfe->output_lock, flags);
+
+	return 0;
 }
 
 /*
  * vfe170_isp_start - Set up the pipeline for a new stream
- * @line: PIX line
+ * @line: Line of one of the outputs
  *
- * Starts with neutral settings, or the last ones after a system sleep, and the
- * first parameters queued so far.
+ * The first output starts the pipeline with neutral settings, or the last ones
+ * after a system sleep, and the first parameters queued so far.
+ *
+ * Return 0 on success or a negative error code otherwise
  */
-void vfe170_isp_start(struct vfe_line *line)
+int vfe170_isp_start(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe170_isp *isp = vfe->isp;
@@ -2132,7 +2184,15 @@ void vfe170_isp_start(struct vfe_line *line)
 	unsigned long flags;
 	unsigned int i;
 
+	if (isp->outputs)
+		return isp_add_output(isp, line);
+
 	mutex_lock(&isp->apply_lock);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	isp->input = line->fmt[MSM_VFE_PAD_SINK];
+	isp->outputs = BIT(line->id);
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	memcpy(last, isp->block_state, sizeof(last));
 
@@ -2141,7 +2201,7 @@ void vfe170_isp_start(struct vfe_line *line)
 	bitmap_zero(isp->reg_dirty, ISP_NUM_REGS);
 	memset(isp->block_state, 0, sizeof(isp->block_state));
 
-	isp_configure(isp);
+	isp_configure(isp, line);
 	for (i = 0; i < ARRAY_SIZE(isp_blocks); i++) {
 		if (line->video_out.suspended && last[i] == ISP_BLOCK_PARAMS) {
 			isp_blocks[i].apply(isp, isp->block_params[i]);
@@ -2176,18 +2236,36 @@ void vfe170_isp_start(struct vfe_line *line)
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 	mutex_unlock(&isp->apply_lock);
+
+	return 0;
 }
 
 /*
- * vfe170_isp_disable - Turn off the pipeline from the next frame on
- * @vfe: VFE device
- *
- * Called with the output lock held.
+ * vfe170_isp_is_last - Check for the only output that is running
+ * @line: Line of the output
  */
-void vfe170_isp_disable(struct vfe_device *vfe)
+bool vfe170_isp_is_last(struct vfe_line *line)
 {
-	struct vfe170_isp *isp = vfe->isp;
+	return READ_ONCE(to_vfe(line)->isp->outputs) == BIT(line->id);
+}
+
+/*
+ * vfe170_isp_disable - Turn off an output from the next frame on
+ * @line: Line of the output
+ *
+ * The last one turns off the pipeline. Called with the output lock held.
+ */
+void vfe170_isp_disable(struct vfe_line *line)
+{
+	struct vfe170_isp *isp = to_vfe(line)->isp;
 	unsigned int i;
+
+	isp->outputs &= ~BIT(line->id);
+	if (isp->outputs) {
+		isp->zoom_en &= ~isp_output_enable_bits(isp, line);
+		isp_write(isp, VFE_MODULE_ZOOM_EN, isp->zoom_en);
+		return;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(isp_stats_outputs); i++)
 		isp_write(isp, VFE_BUS_WM_CFG(isp_stats_outputs[i].wm), 0);
@@ -2207,7 +2285,7 @@ void vfe170_isp_disable(struct vfe_device *vfe)
 void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 {
 	struct vfe170_isp *isp = vfe->isp;
-	unsigned int timeout = wait ? vfe_drain_timeout(isp->line) : 0;
+	unsigned int timeout = wait ? vfe_drain_timeout(isp_running_line(isp)) : 0;
 	unsigned long flags;
 	bool busy;
 
@@ -2250,7 +2328,6 @@ void vfe170_isp_stopped(struct vfe_device *vfe)
 		list_add(&isp->params_buf->queue, &isp->params.pending);
 	isp->params_buf = NULL;
 	isp->params_ready = false;
-	isp->line->output.sequence = isp->sequence + 1;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
 
@@ -2467,7 +2544,7 @@ static void isp_stats_stop_streaming(struct vb2_queue *q)
 	/* The image can go on, its next frames fill the buffers in use */
 	if (!isp_stats_idle(isp) &&
 	    read_poll_timeout(isp_stats_idle, idle, idle, 5000,
-			      vfe_drain_timeout(isp->line) * USEC_PER_MSEC,
+			      vfe_drain_timeout(isp_running_line(isp)) * USEC_PER_MSEC,
 			      false, isp)) {
 		dev_warn(isp->vfe->camss->dev,
 			 "VFE%u: statistics did not complete\n", isp->vfe->id);

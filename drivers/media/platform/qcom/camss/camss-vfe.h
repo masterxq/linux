@@ -35,6 +35,11 @@
 /* The same reduced to 1/4 and 1/16 */
 #define VFE_WM_DS4 5
 #define VFE_WM_DS16 6
+/* Second output of the image with a scaler of its own */
+#define VFE_WM_VIEW_Y 7
+#define VFE_WM_VIEW_C 8
+/* Write masters that belong to a line */
+#define VFE_WM_NUM 9
 #define VFE_WM_STATS_HDR_BE 11
 #define VFE_WM_STATS_BF 14
 #define VFE_WM_STATS_AWB_BG 15
@@ -72,7 +77,8 @@ enum vfe_line_id {
 	VFE_LINE_RDI1 = 1,
 	VFE_LINE_RDI2 = 2,
 	VFE_LINE_PIX = 3,
-	VFE_LINE_NUM_MAX = 4
+	VFE_LINE_VIEW = 4, /* second output of the PIX interface */
+	VFE_LINE_NUM_MAX = 5
 };
 
 struct vfe_output {
@@ -167,6 +173,7 @@ struct vfe_subdev_resources {
 	const struct vfe_hw_ops *hw_ops;
 	const struct camss_formats *formats_rdi;
 	const struct camss_formats *formats_pix;
+	const struct camss_formats *formats_view;
 };
 
 struct vfe_device {
@@ -186,7 +193,7 @@ struct vfe_device {
 	int stream_count;
 	bool failed; /* no start before a reset without active streams */
 	spinlock_t output_lock;
-	enum vfe_line_id wm_output_map[MSM_VFE_IMAGE_MASTERS_NUM];
+	enum vfe_line_id wm_output_map[VFE_WM_NUM];
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
 	u8 was_streaming;
@@ -310,6 +317,7 @@ extern const struct camss_formats vfe_formats_pix_8x96;
 extern const struct camss_formats vfe_formats_rdi_845;
 extern const struct camss_formats vfe_formats_pix_845;
 extern const struct camss_formats vfe_formats_pix_170;
+extern const struct camss_formats vfe_formats_view_170;
 
 extern const struct vfe_hw_ops vfe_ops_4_1;
 extern const struct vfe_hw_ops vfe_ops_4_7;
@@ -337,7 +345,7 @@ static inline bool vfe_line_is_pix(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 
-	return line->id == VFE_LINE_PIX && !vfe->res->is_lite;
+	return line->id >= VFE_LINE_PIX && !vfe->res->is_lite;
 }
 
 /*
@@ -348,8 +356,15 @@ bool vfe_has_isp(struct vfe_device *vfe);
 
 static inline bool vfe_line_has_isp(struct vfe_line *line)
 {
-	return line->id == VFE_LINE_PIX && vfe_has_isp(to_vfe(line));
+	return line->id >= VFE_LINE_PIX && vfe_has_isp(to_vfe(line));
 }
+
+/*
+ * msm_vfe_same_input - Check for two outputs of the same image
+ * @a: Media entity
+ * @b: Media entity
+ */
+bool msm_vfe_same_input(struct media_entity *a, struct media_entity *b);
 
 /*
  * vfe_hw_version - Process write master done interrupt

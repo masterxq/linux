@@ -1463,12 +1463,13 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 		.reg = { "vfe0" },
 		.interrupt = { "vfe0" },
 		.vfe = {
-			.line_num = 4,
+			.line_num = 5,
 			.pd_name = "ife0",
 			.has_pd = true,
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_170
+			.formats_pix = &vfe_formats_pix_170,
+			.formats_view = &vfe_formats_view_170
 		}
 	},
 
@@ -1491,12 +1492,13 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 		.reg = { "vfe1" },
 		.interrupt = { "vfe1" },
 		.vfe = {
-			.line_num = 4,
+			.line_num = 5,
 			.pd_name = "ife1",
 			.has_pd = true,
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_170
+			.formats_pix = &vfe_formats_pix_170,
+			.formats_view = &vfe_formats_view_170
 		}
 	},
 
@@ -5046,9 +5048,11 @@ static int camss_link_entities(struct camss *camss)
 				for (j = 0; j < camss->vfe[k].res->line_num; j++) {
 					struct v4l2_subdev *csid = &camss->csid[i].subdev;
 					struct v4l2_subdev *vfe = &camss->vfe[k].line[j].subdev;
+					/* Two outputs of one image */
+					int port = j == VFE_LINE_VIEW ? VFE_LINE_PIX : j;
 
 					ret = media_create_pad_link(&csid->entity,
-								    MSM_CSID_PAD_FIRST_SRC + j,
+								    MSM_CSID_PAD_FIRST_SRC + port,
 								    &vfe->entity,
 								    MSM_VFE_PAD_SINK,
 								    0);

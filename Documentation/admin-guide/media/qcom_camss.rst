@@ -118,6 +118,15 @@ The current version of the driver supports:
     :ref:`v4l2-meta-fmt-qcom-vfe170-params`. Without parameters the image is
     demosaiced and converted, but not corrected in any way.
 
+    A second output with a scaler and a crop module of its own delivers another
+    image of up to 1920x1080 pixels, in NV12 or NV21. It is represented by the
+    'msm_vfe0_view' entity, which is linked to the same source pad of the CSID as
+    'msm_vfe0_pix', and has to get the same format on its sink pad. Both can be
+    started and stopped in any order while the other one is running. The settings
+    and the statistics apply to both. Buffers with the same sequence number have
+    the same image of the sensor. An output that has no buffers does not write to
+    memory, so that the large one can wait for a still picture.
+
     An RDI interface of the same VFE can deliver the raw data of the same sensor
     at the same time.
 
@@ -137,7 +146,8 @@ interface, the driver is split into V4L2 sub-devices as follows (8x16 / 8x96):
 - 2 / 4 ISPIF sub-devices - ISPIF is represented by a number of sub-devices
   equal to the number of CSID sub-devices;
 - 4 / 8 VFE sub-devices - VFE is represented by a number of sub-devices equal to
-  the number of the input interfaces (3 RDI and 1 PIX for each VFE).
+  the number of the input interfaces (3 RDI and 1 PIX for each VFE). SDM845 has
+  another one for the second output of the PIX interface.
 
 The considerations to split the driver in this particular way are as follows:
 
@@ -184,10 +194,12 @@ configuration on each hardware module is applied on STREAMON ioctl based on
 the current active media links, formats and controls set.
 
 The output size of the scaler module in the VFE is configured with the actual
-compose selection rectangle on the sink pad of the 'msm_vfe0_pix' entity.
+compose selection rectangle on the sink pad of the 'msm_vfe0_pix' or
+'msm_vfe0_view' entity.
 
 The crop output area of the crop module in the VFE is configured with the actual
-crop selection rectangle on the source pad of the 'msm_vfe0_pix' entity.
+crop selection rectangle on the source pad of the 'msm_vfe0_pix' or
+'msm_vfe0_view' entity.
 
 
 Documentation

@@ -16,8 +16,9 @@ struct vfe_line;
 int vfe170_isp_register(struct vfe_device *vfe, struct v4l2_device *v4l2_dev);
 void vfe170_isp_unregister(struct vfe_device *vfe);
 
-void vfe170_isp_start(struct vfe_line *line);
-void vfe170_isp_disable(struct vfe_device *vfe);
+int vfe170_isp_start(struct vfe_line *line);
+void vfe170_isp_disable(struct vfe_line *line);
+bool vfe170_isp_is_last(struct vfe_line *line);
 void vfe170_isp_drain(struct vfe_device *vfe, bool wait);
 void vfe170_isp_stopped(struct vfe_device *vfe);
 

@@ -59,6 +59,7 @@
 #define VFE_MODULE_ZOOM_EN			(0x04c)
 #define		ZOOM_EN_CST			BIT(0)
 /* Scalers of luma and chroma */
+#define		ZOOM_EN_SCALE_VIEW		(BIT(1) | BIT(2))
 #define		ZOOM_EN_SCALE_FULL		(BIT(3) | BIT(4))
 /* Scaler, crop and packer of the reduced images, 0 = 1/4, 1 = 1/16 */
 #define		ZOOM_EN_DS(n)			((BIT(10) | BIT(12) | BIT(14)) << (n))
@@ -254,6 +255,7 @@
 #define VFE_RGBLUT_CFG				(0x798)
 
 /* Scalers of the outputs, chroma follows luma */
+#define VFE_VIEW_SCALE				(0x9ac)
 #define VFE_FULL_SCALE				(0xa3c)
 #define		SCALE_CHROMA			(0x2c)
 /* Registers relative to these */
@@ -379,6 +381,7 @@
 /* Crop, rounding and clamping of the outputs, chroma follows luma */
 #define VFE_DS_OUT(n)				(0xd8c + (n) * 0x40)
 #define VFE_FULL_OUT				(0xe0c)
+#define VFE_VIEW_OUT				(0xe4c)
 #define		OUT_CHROMA			(0x20)
 /* Registers relative to these */
 #define OUT_CFG					(0x00)
@@ -403,6 +406,7 @@
 
 #define VFE_BUS_COMP_GRP_MASK(n)		(0x2010 + (n) * 4)
 #define		COMP_GRP_0_PIX_MASK		GENMASK(VFE_WM_DS16, VFE_WM_FULL_Y)
+#define		COMP_GRP_1_VIEW_MASK		GENMASK(VFE_WM_VIEW_C, VFE_WM_VIEW_Y)
 
 #define VFE_BUS_IRQ_REG_NUM		3
 #define VFE_BUS_IRQ_MASK(n)		(0x2044 + (n) * 4)

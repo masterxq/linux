@@ -28,7 +28,7 @@ static inline void vfe_reg_set(struct vfe_device *vfe, u32 reg, u32 set_bits)
 static inline u32 vfe_reg_update_bit(struct vfe_device *vfe,
 				     enum vfe_line_id line_id)
 {
-	if (vfe_has_isp(vfe) && line_id == VFE_LINE_PIX)
+	if (vfe_line_has_isp(&vfe->line[line_id]))
 		return REG_UPDATE_CAMIF;
 
 	return REG_UPDATE_RDI(line_id);
@@ -59,7 +59,14 @@ static void vfe_global_reset(struct vfe_device *vfe)
 
 static bool vfe_wm_is_pix(struct vfe_device *vfe, u8 wm)
 {
-	return vfe_has_isp(vfe) && BIT(wm) & COMP_GRP_0_PIX_MASK;
+	return vfe_has_isp(vfe) &&
+	       BIT(wm) & (COMP_GRP_0_PIX_MASK | COMP_GRP_1_VIEW_MASK);
+}
+
+/* Composite group of the write masters of an image */
+static unsigned int vfe_line_comp_group(struct vfe_line *line)
+{
+	return line->id == VFE_LINE_VIEW ? 1 : 0;
 }
 
 struct vfe_wm_image {
@@ -70,18 +77,18 @@ struct vfe_wm_image {
 	u32 packer;
 };
 
-/* What a write master of the PIX line writes */
+/* What a write master of an image writes */
 static void vfe_pix_wm_image(struct vfe_line *line, u8 wm,
 			     struct vfe_wm_image *image)
 {
 	const struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
 	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
-	bool is_chroma = wm == VFE_WM_FULL_C;
+	bool is_chroma = wm == VFE_WM_FULL_C || wm == VFE_WM_VIEW_C;
 
 	image->stride = pix->plane_fmt[0].bytesperline;
 
-	if (wm >= VFE_WM_DS4) {
+	if (wm == VFE_WM_DS4 || wm == VFE_WM_DS16) {
 		const struct titan_reduced_image *r = &reduced[wm - VFE_WM_DS4];
 
 		titan_pyramid_layout(pix->width, pix->height, image->stride,
@@ -150,7 +157,8 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		val = 0;
 		for (i = 0; i < line->output.wm_num; i++)
 			val |= BIT(line->output.wm_idx[i]);
-		writel_relaxed(val, vfe->base + VFE_BUS_COMP_GRP_MASK(0));
+		writel_relaxed(val, vfe->base +
+			       VFE_BUS_COMP_GRP_MASK(vfe_line_comp_group(line)));
 
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_HEADER_ADDR(wm));
 		writel_relaxed(0, vfe->base + VFE_BUS_WM_HEADER_CFG(wm));
@@ -215,9 +223,12 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 	writel_relaxed(0, vfe->base + VFE_BUS_WM_CFG(wm));
 
 	if (vfe_wm_is_pix(vfe, wm)) {
-		writel_relaxed(0, vfe->base + VFE_BUS_COMP_GRP_MASK(0));
-		if (wm == VFE_WM_FULL_Y)
-			vfe170_isp_disable(vfe);
+		struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
+
+		writel_relaxed(0, vfe->base +
+			       VFE_BUS_COMP_GRP_MASK(vfe_line_comp_group(line)));
+		if (wm == line->output.wm_idx[0])
+			vfe170_isp_disable(line);
 	}
 }
 
@@ -286,11 +297,12 @@ static void vfe_enable_irq_common(struct vfe_device *vfe)
 
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(0));
 	/*
-	 * With an ISP, WM 3 to WM 6 report frame completion
-	 * via COMP_GRP_0 (STATUS0_COMP0_BUF_DONE); mask their individual WM
+	 * With an ISP, WM 3 to WM 8 report frame completion via COMP_GRP_0
+	 * and COMP_GRP_1 (STATUS0_COMP_BUF_DONE); mask their individual WM
 	 * interrupts in BUS_IRQ_MASK(1) so frames are not completed more than once.
 	 */
-	writel_relaxed(vfe_has_isp(vfe) ? ~(u32)COMP_GRP_0_PIX_MASK : ~0u,
+	writel_relaxed(vfe_has_isp(vfe) ?
+		       ~(u32)(COMP_GRP_0_PIX_MASK | COMP_GRP_1_VIEW_MASK) : ~0u,
 		       vfe->base + VFE_BUS_IRQ_MASK(1));
 	writel_relaxed(~0u, vfe->base + VFE_BUS_IRQ_MASK(2));
 }
@@ -369,8 +381,10 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	if (vfe_has_isp(vfe)) {
 		num_rdi = VFE_LINE_PIX;
 
-		if (status0 & STATUS_0_CAMIF_REG_UPDATE)
+		if (status0 & STATUS_0_CAMIF_REG_UPDATE) {
 			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
+			vfe->isr_ops.reg_update(vfe, VFE_LINE_VIEW);
+		}
 	}
 
 	for (i = VFE_LINE_RDI0; i < num_rdi; i++) {
@@ -384,7 +398,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(i))
 			vfe->isr_ops.comp_done(vfe, i);
 
-	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++) {
+	for (wm = 0; wm < VFE_WM_NUM; wm++) {
 		if (vfe_wm_is_pix(vfe, wm))
 			continue;
 		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
@@ -443,8 +457,11 @@ static int vfe_enable(struct vfe_line *line)
 
 	mutex_unlock(&vfe->stream_lock);
 
-	if (vfe_line_has_isp(line))
-		vfe170_isp_start(line);
+	if (vfe_line_has_isp(line)) {
+		ret = vfe170_isp_start(line);
+		if (ret < 0)
+			goto error_isp;
+	}
 
 	ret = vfe_get_output_v2(line);
 	if (ret < 0)
@@ -463,10 +480,20 @@ error_enable_output:
 
 error_get_output:
 	if (vfe_line_has_isp(line)) {
-		vfe170_isp_drain(vfe, false);
-		vfe170_isp_stopped(vfe);
+		bool last = vfe170_isp_is_last(line);
+		unsigned long flags;
+
+		spin_lock_irqsave(&vfe->output_lock, flags);
+		vfe170_isp_disable(line);
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+		if (last) {
+			vfe170_isp_drain(vfe, false);
+			vfe170_isp_stopped(vfe);
+		}
 	}
 
+error_isp:
 	mutex_lock(&vfe->stream_lock);
 
 	vfe->stream_count--;
@@ -485,16 +512,28 @@ error_get_output:
 static int vfe170_disable(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
+	unsigned long flags;
+	bool last;
 	int ret;
 
 	if (!vfe_line_has_isp(line))
 		return vfe_disable(line);
 
+	/* The other output keeps the pipeline running */
+	last = vfe170_isp_is_last(line);
+
 	/* Without another line there is a reset that clears the bus */
-	vfe170_isp_drain(vfe, vfe->stream_count > 1 &&
-			      !line->video_out.suspended);
+	if (last)
+		vfe170_isp_drain(vfe, vfe->stream_count > 1 &&
+				      !line->video_out.suspended);
 	ret = vfe_disable(line);
-	vfe170_isp_stopped(vfe);
+	if (last)
+		vfe170_isp_stopped(vfe);
+
+	/* Number of the first frame after a system sleep */
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	line->output.sequence = vfe170_isp_sequence(vfe) + 1;
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	return ret;
 }
@@ -659,12 +698,25 @@ out_unlock:
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
 
+/*
+ * vfe170_isr_comp_done - Process composite image done interrupt
+ * @vfe: VFE Device
+ * @comp: Composite image id
+ */
+static void vfe170_isr_comp_done(struct vfe_device *vfe, u8 comp)
+{
+	static const u8 wm[] = { VFE_WM_FULL_Y, VFE_WM_VIEW_Y };
+
+	if (comp < ARRAY_SIZE(wm) && vfe->wm_output_map[wm[comp]] != VFE_LINE_NONE)
+		vfe_isr_wm_done(vfe, wm[comp]);
+}
+
 static const struct vfe_isr_ops vfe_isr_ops_170 = {
 	.reset_ack = vfe_isr_reset_ack,
 	.halt_ack = vfe_isr_halt_ack,
 	.reg_update = vfe_isr_reg_update,
 	.sof = vfe_isr_sof,
-	.comp_done = vfe_isr_comp_done,
+	.comp_done = vfe170_isr_comp_done,
 	.wm_done = vfe_isr_wm_done,
 };
 

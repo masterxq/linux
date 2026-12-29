@@ -32,6 +32,10 @@
 /* VFE reset timeout */
 #define VFE_RESET_TIMEOUT_MS 50
 
+/* Largest image of the second output */
+#define VFE_VIEW_MAX_WIDTH 1920U
+#define VFE_VIEW_MAX_HEIGHT 1080U
+
 #define SCALER_RATIO_MAX 16
 
 #define VFE_HW_VERSION		0x0
@@ -287,6 +291,13 @@ static const struct camss_format_info formats_pix_170[] = {
 	  PER_PLANE_DATA(0, 1, 1, 2, 3, 16) },
 };
 
+static const struct camss_format_info formats_view_170[] = {
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV21, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+};
+
 static const u32 formats_pix_sink_170[] = {
 	MEDIA_BUS_FMT_SBGGR12_1X12,
 	MEDIA_BUS_FMT_SGBRG12_1X12,
@@ -316,6 +327,11 @@ const struct camss_formats vfe_formats_pix_845 = {
 const struct camss_formats vfe_formats_pix_170 = {
 	.nformats = ARRAY_SIZE(formats_pix_170),
 	.formats = formats_pix_170
+};
+
+const struct camss_formats vfe_formats_view_170 = {
+	.nformats = ARRAY_SIZE(formats_view_170),
+	.formats = formats_view_170
 };
 
 static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
@@ -740,17 +756,18 @@ int vfe_get_output_v2(struct vfe_line *line)
 
 	if (vfe_line_has_isp(line)) {
 		u32 format = line->video_out.active_fmt.fmt.pix_mp.pixelformat;
+		u8 wm = line->id == VFE_LINE_VIEW ? VFE_WM_VIEW_Y : VFE_WM_FULL_Y;
 		unsigned int i;
 
 		/*
-		 * The full size output writes luma and chroma with one write
-		 * master each, the reduced images have one write master each.
-		 * All are grouped in composite group 0.
+		 * The outputs write luma and chroma with one write master
+		 * each, the reduced images have one write master each. The
+		 * ones of a line are grouped in a composite group.
 		 */
 		output->wm_num = format == V4L2_PIX_FMT_QCOM_P010_DS ? 4 : 2;
 		for (i = 0; i < output->wm_num; i++) {
-			output->wm_idx[i] = VFE_WM_FULL_Y + i;
-			vfe->wm_output_map[VFE_WM_FULL_Y + i] = line->id;
+			output->wm_idx[i] = wm + i;
+			vfe->wm_output_map[wm + i] = line->id;
 		}
 	} else {
 		output->wm_num = 1;
@@ -1684,6 +1701,40 @@ static void vfe_try_format(struct vfe_line *line,
 }
 
 /*
+ * vfe_try_compose_view - Limits of the scaler of the second output
+ * @fmt: Input
+ * @rect: Size to adjust
+ *
+ * The output is narrower than the image of most sensors. The scaler is not used
+ * for a reduction by 1 to 4 percent, neither by the firmware of the vendor.
+ */
+static void vfe_try_compose_view(const struct v4l2_mbus_framefmt *fmt,
+				 struct v4l2_rect *rect)
+{
+	u32 percent;
+
+	if (rect->width > VFE_VIEW_MAX_WIDTH) {
+		rect->height = rect->height * VFE_VIEW_MAX_WIDTH / rect->width;
+		rect->width = VFE_VIEW_MAX_WIDTH;
+	}
+
+	if (!rect->width)
+		return;
+
+	percent = fmt->width * 100 / rect->width;
+	if (percent <= 100 || percent >= 105)
+		return;
+
+	if (fmt->width <= VFE_VIEW_MAX_WIDTH) {
+		rect->width = fmt->width;
+		rect->height = fmt->height;
+	} else {
+		rect->width = fmt->width * 20 / 21;
+		rect->height = fmt->height * 20 / 21;
+	}
+}
+
+/*
  * vfe_try_compose - Handle try compose selection by pad subdev method
  * @line: VFE line
  * @sd_state: V4L2 subdev state
@@ -1706,6 +1757,9 @@ static void vfe_try_compose(struct vfe_line *line,
 
 	if (rect->height > fmt->height)
 		rect->height = fmt->height;
+
+	if (line->id == VFE_LINE_VIEW)
+		vfe_try_compose_view(fmt, rect);
 
 	if (fmt->width > rect->width * ratio_max)
 		rect->width = (fmt->width + ratio_max - 1) / ratio_max;
@@ -1740,6 +1794,15 @@ static void vfe_try_crop(struct vfe_line *line,
 	struct v4l2_rect *compose;
 
 	compose = __vfe_get_compose(line, sd_state, which);
+
+	if (line->id == VFE_LINE_VIEW) {
+		rect->width = min(rect->width, VFE_VIEW_MAX_WIDTH);
+		if (rect->height > VFE_VIEW_MAX_HEIGHT) {
+			/* Keep the middle */
+			rect->top += (rect->height - VFE_VIEW_MAX_HEIGHT) / 2;
+			rect->height = VFE_VIEW_MAX_HEIGHT;
+		}
+	}
 
 	if (rect->width > compose->width)
 		rect->width = compose->width;
@@ -2254,7 +2317,10 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 		init_completion(&l->output.reg_update);
 		INIT_LIST_HEAD(&l->output.pending_bufs);
 
-		if (i == VFE_LINE_PIX && !res->vfe.is_lite) {
+		if (i == VFE_LINE_VIEW) {
+			l->nformats = res->vfe.formats_view->nformats;
+			l->formats = res->vfe.formats_view->formats;
+		} else if (i == VFE_LINE_PIX && !res->vfe.is_lite) {
 			l->nformats = res->vfe.formats_pix->nformats;
 			l->formats = res->vfe.formats_pix->formats;
 		} else {
@@ -2345,6 +2411,20 @@ static const struct media_entity_operations vfe_media_ops = {
 	.link_validate = v4l2_subdev_link_validate,
 };
 
+bool msm_vfe_same_input(struct media_entity *a, struct media_entity *b)
+{
+	struct vfe_line *line_a, *line_b;
+
+	if (a->ops != &vfe_media_ops || b->ops != &vfe_media_ops)
+		return false;
+
+	line_a = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(a));
+	line_b = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(b));
+
+	return to_vfe(line_a) == to_vfe(line_b) &&
+	       vfe_line_has_isp(line_a) && vfe_line_has_isp(line_b);
+}
+
 static int vfe_bpl_align_rdi(struct vfe_device *vfe)
 {
 	int ret = 8;
@@ -2411,6 +2491,7 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 	struct v4l2_subdev *sd;
 	struct media_pad *pads;
 	struct camss_video *video_out;
+	unsigned int num_pads;
 	int ret;
 	int i;
 
@@ -2424,9 +2505,15 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		v4l2_subdev_init(sd, &vfe_v4l2_ops);
 		sd->internal_ops = &vfe_v4l2_internal_ops;
 		sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-		if (vfe_line_has_isp(&vfe->line[i]))
+		num_pads = MSM_VFE_PADS_NUM;
+		if (i == VFE_LINE_PIX && vfe_has_isp(vfe)) {
 			sd->flags |= V4L2_SUBDEV_FL_HAS_EVENTS;
-		if (i == VFE_LINE_PIX && vfe->res->is_lite == false)
+			num_pads = MSM_VFE_ISP_PADS_NUM;
+		}
+		if (i == VFE_LINE_VIEW)
+			snprintf(sd->name, ARRAY_SIZE(sd->name), "%s%d_%s",
+				 MSM_VFE_NAME, vfe->id, "view");
+		else if (i == VFE_LINE_PIX && vfe->res->is_lite == false)
 			snprintf(sd->name, ARRAY_SIZE(sd->name), "%s%d_%s",
 				 MSM_VFE_NAME, vfe->id, "pix");
 		else
@@ -2442,10 +2529,7 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 
 		sd->entity.function = MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER;
 		sd->entity.ops = &vfe_media_ops;
-		ret = media_entity_pads_init(&sd->entity,
-					     vfe_line_has_isp(&vfe->line[i]) ?
-					     MSM_VFE_ISP_PADS_NUM : MSM_VFE_PADS_NUM,
-					     pads);
+		ret = media_entity_pads_init(&sd->entity, num_pads, pads);
 		if (ret < 0) {
 			dev_err(dev, "Failed to init media entity: %d\n", ret);
 			goto error_init;
