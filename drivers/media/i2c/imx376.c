@@ -707,6 +707,8 @@ static int imx376_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		v4l2_subdev_state_get_format(fh->state, 0);
 	struct v4l2_rect *try_crop;
 
+	guard(mutex)(&imx376->mutex);
+
 	/* Initialize try_fmt */
 	try_fmt->width = supported_modes[0].width;
 	try_fmt->height = supported_modes[0].height;
@@ -834,6 +836,8 @@ static int imx376_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	struct imx376 *imx376 = to_imx376(sd);
 
+	guard(mutex)(&imx376->mutex);
+
 	/* Only one bayer format (10 bit) is supported */
 	if (code->index > 0)
 		return -EINVAL;
@@ -848,6 +852,8 @@ static int imx376_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
 	struct imx376 *imx376 = to_imx376(sd);
+
+	guard(mutex)(&imx376->mutex);
 
 	if (fse->index >= ARRAY_SIZE(supported_modes))
 		return -EINVAL;

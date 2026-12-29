@@ -586,6 +586,8 @@ static int imx371_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		v4l2_subdev_state_get_format(fh->state, 0);
 	struct v4l2_rect *try_crop;
 
+	guard(mutex)(&imx371->mutex);
+
 	/* Initialize try_fmt */
 	try_fmt->width = imx371->cur_mode->width;
 	try_fmt->height = imx371->cur_mode->height;
@@ -713,6 +715,8 @@ static int imx371_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	struct imx371 *imx371 = to_imx371(sd);
 
+	guard(mutex)(&imx371->mutex);
+
 	/* Only one bayer format (10 bit) is supported */
 	if (code->index > 0)
 		return -EINVAL;
@@ -729,6 +733,8 @@ static int imx371_enum_frame_size(struct v4l2_subdev *sd,
 	struct imx371 *imx371 = to_imx371(sd);
 	unsigned int index = fse->index;
 	unsigned int i;
+
+	guard(mutex)(&imx371->mutex);
 
 	if (fse->code != imx371_get_format_code(imx371))
 		return -EINVAL;

@@ -1525,6 +1525,8 @@ static int imx519_enum_mbus_code(struct v4l2_subdev *sd,
 {
 	struct imx519 *imx519 = to_imx519(sd);
 
+	guard(mutex)(&imx519->mutex);
+
 	if (code->pad >= NUM_PADS)
 		return -EINVAL;
 
@@ -1548,6 +1550,8 @@ static int imx519_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
 	struct imx519 *imx519 = to_imx519(sd);
+
+	guard(mutex)(&imx519->mutex);
 
 	if (fse->pad >= NUM_PADS)
 		return -EINVAL;
@@ -2162,7 +2166,8 @@ static int imx519_init_controls(struct imx519 *imx519)
 	imx519->sd.ctrl_handler = ctrl_hdlr;
 
 	/* Setup exposure and frame/line length limits. */
-	imx519_set_framing_limits(imx519);
+	scoped_guard(mutex, &imx519->mutex)
+		imx519_set_framing_limits(imx519);
 
 	return 0;
 
