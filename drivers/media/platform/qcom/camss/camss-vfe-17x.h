@@ -61,7 +61,9 @@
 /* Scalers of luma and chroma */
 #define		ZOOM_EN_SCALE_VIEW		(BIT(1) | BIT(2))
 #define		ZOOM_EN_SCALE_FULL		(BIT(3) | BIT(4))
-/* Scaler, crop and packer of the reduced images, 0 = 1/4, 1 = 1/16 */
+/* Crop in front of the reduced images */
+#define		ZOOM_EN_DS_IN_CROP		BIT(8)
+/* Scaler and packer of the reduced images, 0 = 1/4, 1 = 1/16 */
 #define		ZOOM_EN_DS(n)			((BIT(10) | BIT(12) | BIT(14)) << (n))
 
 #define VFE_CORE_CFG				(0x050)
@@ -414,6 +416,8 @@
 #define		DS_COEFF_VAL			(144 << 20 | 91 << 10 | 125)
 #define VFE_DS_C_CFG(n)				(0xd68 + (n) * 0x10)
 #define VFE_DS_PACKER_CFG(n)			(0xd6c + (n) * 0x10)
+/* Crop of the scaled image for them, chroma follows luma as below */
+#define VFE_DS_IN_CROP				(0xd84)
 
 /* Crop, rounding and clamping of the outputs, chroma follows luma */
 #define VFE_DS_OUT(n)				(0xd8c + (n) * 0x40)
@@ -423,16 +427,18 @@
 /* Registers relative to these */
 #define OUT_CFG					(0x00)
 #define		OUT_CFG_VAL			(0xe00)
-#define OUT_CROP_LINE				(0x04)
-#define OUT_CROP_PIXEL				(0x08)
-#define		OUT_CROP_FIRST			GENMASK(31, 16)
-#define		OUT_CROP_LAST			GENMASK(15, 0)
+#define OUT_CROP				(0x04)
 #define OUT_CLAMP				(0x0c)
 #define		OUT_CLAMP_MAX			GENMASK(29, 20)
 #define OUT_ROUND				(0x10)
 #define		OUT_ROUND_CHROMA		BIT(0)
 #define		OUT_ROUND_FIXED			GENMASK(2, 1)
 #define		OUT_ROUND_DROP_BITS		GENMASK(5, 3)
+/* Registers relative to a crop */
+#define CROP_LINE				(0x00)
+#define CROP_PIXEL				(0x04)
+#define		CROP_FIRST			GENMASK(31, 16)
+#define		CROP_LAST			GENMASK(15, 0)
 
 #define VFE_DSP_TO_SEL				(0xf00)
 /* Rows Y, Cb, Cr, columns G, B, R */

@@ -2163,6 +2163,19 @@ static u32 isp_format(struct vfe170_isp *isp)
 	return isp->line->video_out.active_fmt.fmt.pix_mp.pixelformat;
 }
 
+/* Crop luma, or chroma: Cb and Cr take turns in a line, half as many lines */
+static void isp_write_crop(struct vfe170_isp *isp, u32 reg,
+			   const struct v4l2_rect *crop, bool chroma)
+{
+	isp_write(isp, reg + CROP_LINE,
+		  FIELD_PREP(CROP_FIRST, crop->top >> chroma) |
+		  FIELD_PREP(CROP_LAST,
+			     ((crop->top + crop->height) >> chroma) - 1));
+	isp_write(isp, reg + CROP_PIXEL,
+		  FIELD_PREP(CROP_FIRST, crop->left) |
+		  FIELD_PREP(CROP_LAST, crop->left + crop->width - 1));
+}
+
 /* Crop the image, round and clamp it to the bits that are written */
 static void isp_crop(struct vfe170_isp *isp, u32 base, const struct v4l2_rect *crop,
 		     unsigned int bits)
@@ -2172,16 +2185,8 @@ static void isp_crop(struct vfe170_isp *isp, u32 base, const struct v4l2_rect *c
 	for (i = 0; i < 2; i++) {
 		u32 reg = base + i * OUT_CHROMA;
 
-		/* Cb and Cr take turns in a line, there are half as many lines */
 		isp_write(isp, reg + OUT_CFG, OUT_CFG_VAL);
-		isp_write(isp, reg + OUT_CROP_LINE,
-			  FIELD_PREP(OUT_CROP_FIRST, crop->top >> i) |
-			  FIELD_PREP(OUT_CROP_LAST,
-				     ((crop->top + crop->height) >> i) - 1));
-		isp_write(isp, reg + OUT_CROP_PIXEL,
-			  FIELD_PREP(OUT_CROP_FIRST, crop->left) |
-			  FIELD_PREP(OUT_CROP_LAST,
-				     crop->left + crop->width - 1));
+		isp_write_crop(isp, reg + OUT_CROP, crop, i);
 		isp_write(isp, reg + OUT_CLAMP,
 			  FIELD_PREP(OUT_CLAMP_MAX, BIT(bits) - 1));
 		isp_write(isp, reg + OUT_ROUND, OUT_ROUND_FIXED |
@@ -2196,7 +2201,8 @@ static u32 isp_output_enable_bits(struct vfe170_isp *isp, struct vfe_line *line)
 		return ZOOM_EN_SCALE_VIEW;
 
 	if (isp_format(isp) == V4L2_PIX_FMT_QCOM_P010_DS)
-		return ZOOM_EN_SCALE_FULL | ZOOM_EN_DS(0) | ZOOM_EN_DS(1);
+		return ZOOM_EN_SCALE_FULL | ZOOM_EN_DS_IN_CROP |
+		       ZOOM_EN_DS(0) | ZOOM_EN_DS(1);
 
 	return ZOOM_EN_SCALE_FULL;
 }
@@ -2225,6 +2231,14 @@ static void isp_configure_output(struct vfe170_isp *isp, struct vfe_line *line)
 	isp_crop(isp, VFE_FULL_OUT, crop, 10);
 	if (isp_format(isp) != V4L2_PIX_FMT_QCOM_P010_DS)
 		return;
+
+	/*
+	 * The crop above does not apply to the reduced images. They get the
+	 * scaled image as well and need the same crop in front of them, with
+	 * more columns than they expect the output stops.
+	 */
+	isp_write_crop(isp, VFE_DS_IN_CROP, crop, false);
+	isp_write_crop(isp, VFE_DS_IN_CROP + OUT_CHROMA, crop, true);
 
 	/* Each reduced image is made from the next larger one */
 	titan_pyramid_layout(crop->width, crop->height, 0, reduced);
