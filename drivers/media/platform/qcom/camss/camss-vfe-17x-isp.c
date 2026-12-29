@@ -162,6 +162,8 @@ struct vfe170_isp {
 	u32 zoom_en;
 	bool streaming;
 	u32 sequence;
+	/* Frames that have started, but are not in the number yet */
+	u32 starts;
 	/* Parameters being written, and whether only the registers are missing */
 	struct isp_params_buffer *params_buf;
 	bool params_ready;
@@ -175,6 +177,11 @@ struct vfe170_isp {
 	bool frame_ended;
 	ktime_t epoch_time;
 	s64 epoch_to_eof;
+	/* The start of the current frame has been seen */
+	bool frame_started;
+	/* Time stamp of the last start */
+	u32 frame_start;
+	bool frame_start_valid;
 
 	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
 	/* A completion is missing, wait until the hardware has no buffer left */
@@ -1787,7 +1794,7 @@ static bool isp_before(u32 a, u32 b)
  */
 static u32 isp_next_frame(struct vfe170_isp *isp)
 {
-	return isp->sequence + 1 + isp_frame_is_over(isp);
+	return isp->sequence + 1 + max_t(u32, isp->starts, isp_frame_is_over(isp));
 }
 
 /*
@@ -2159,6 +2166,34 @@ void vfe170_isp_isr_stats_done(struct vfe_device *vfe, u32 wms)
 		vb2_buffer_done(&ready->vb.vb2_buf, VB2_BUF_STATE_DONE);
 }
 
+static void isp_read_starts(struct vfe170_isp *isp, u32 *last, u32 *previous)
+{
+	struct vfe_device *vfe = isp->vfe;
+	struct csid_device *csid = &vfe->camss->csid[vfe->id];
+
+	csid->res->hw_ops->pix_frame_starts(csid, last, previous);
+}
+
+/*
+ * A late interrupt may stand for the starts of more than one frame. The CSID
+ * keeps the time of the last two.
+ */
+static u32 isp_count_starts(struct vfe170_isp *isp)
+{
+	u32 start = isp->frame_start;
+	bool valid = isp->frame_start_valid;
+	u32 previous;
+
+	isp_read_starts(isp, &isp->frame_start, &previous);
+	isp->frame_start_valid = true;
+	if (!valid || previous == start || isp->frame_start == start ||
+	    isp->frame_start == previous)
+		return 1;
+
+	return max(DIV_ROUND_CLOSEST(isp->frame_start - start,
+				     isp->frame_start - previous), 2);
+}
+
 /*
  * vfe170_isp_isr_sof - Process the start of a frame
  * @vfe: VFE device
@@ -2171,7 +2206,14 @@ void vfe170_isp_isr_sof(struct vfe_device *vfe)
 	};
 
 	spin_lock(&vfe->output_lock);
-	isp->sequence++;
+	if (!isp->starts) {
+		/* Processed together with the end of the frame */
+		spin_unlock(&vfe->output_lock);
+		return;
+	}
+	isp->sequence += isp->starts;
+	isp->starts = 0;
+	isp->frame_started = true;
 	isp->setup = isp->next_setup;
 	event.u.frame_sync.frame_sequence = isp->sequence;
 	spin_unlock(&vfe->output_lock);
@@ -2179,32 +2221,55 @@ void vfe170_isp_isr_sof(struct vfe_device *vfe)
 	v4l2_event_queue(isp->line->subdev.devnode, &event);
 }
 
+static void isp_set_starts(struct vfe170_isp *isp, u32 starts)
+{
+	spin_lock(&isp->vfe->output_lock);
+	isp->starts = starts;
+	spin_unlock(&isp->vfe->output_lock);
+}
+
 /*
- * vfe170_isp_isr_eof - Process the end of a frame
+ * vfe170_isp_isr_frame - Process the start and the end of frames
  * @vfe: VFE device
- * @epoch: There is an epoch interrupt as well
+ * @sof: There is a start of frame interrupt
+ * @eof: There is an end of frame interrupt
+ * @epoch: There is an epoch interrupt
  *
- * To be called before the interrupt status is cleared, and before
- * vfe170_isp_isr_epoch().
+ * To be called before the interrupt status is cleared, and before the images
+ * and statistics are processed that are complete. If the start of the frame
+ * that ends has not been seen yet, process it at once, they belong to it.
  *
  * If the interrupt is late, the end of a frame and the epoch of the next one
- * come together. That is the case if the epoch of the frame that ends has been
- * seen before, unless the handler was so late that the next frame has ended as
- * well. This takes longer than two times the time from the epoch to the end.
+ * come together. With no start left, or if so much time has passed that the
+ * next frame has ended as well, the epoch is of a frame that is over. That
+ * takes longer than two times the time from the epoch to the end.
  */
-void vfe170_isp_isr_eof(struct vfe_device *vfe, bool epoch)
+void vfe170_isp_isr_frame(struct vfe_device *vfe, bool sof, bool eof, bool epoch)
 {
 	struct vfe170_isp *isp = vfe->isp;
 	s64 time = ktime_us_delta(ktime_get(), isp->epoch_time);
+	u32 starts = sof ? isp_count_starts(isp) : 0;
+	bool late = starts && eof && !isp->frame_started;
+
+	if (late) {
+		isp_set_starts(isp, 1);
+		vfe170_isp_isr_sof(vfe);
+		starts--;
+	}
+	isp_set_starts(isp, starts);
+
+	if (!eof)
+		return;
 
 	if (epoch)
-		isp->frame_ended = isp->frame_over ||
-				   time >= 2 * isp->epoch_to_eof;
+		isp->frame_ended = !starts || (!late && starts == 1 &&
+					       time >= 2 * isp->epoch_to_eof);
 	else if (!isp->epoch_to_eof)
 		isp->epoch_to_eof = time;
 	else
 		isp->epoch_to_eof += (time - isp->epoch_to_eof) >> 3;
 
+	isp->frame_started = false;
 	WRITE_ONCE(isp->frame_over, true);
 
 	/* Set the flag before the status is cleared */
@@ -2220,8 +2285,11 @@ void vfe170_isp_isr_eof(struct vfe_device *vfe, bool epoch)
 void vfe170_isp_isr_epoch(struct vfe_device *vfe)
 {
 	struct vfe170_isp *isp = vfe->isp;
+	u32 previous;
 
 	isp->epoch_time = ktime_get();
+	/* The time stamp may have been late for the start of the frame */
+	isp_read_starts(isp, &isp->frame_start, &previous);
 
 	spin_lock(&vfe->output_lock);
 	if (!isp->frame_ended)
@@ -2569,9 +2637,12 @@ int vfe170_isp_start(struct vfe_line *line)
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
 	isp->sequence = sequence - 1;
+	isp->starts = 0;
 	isp->frame_over = true;
 	isp->frame_ended = false;
 	isp->epoch_to_eof = 0;
+	isp->frame_started = false;
+	isp->frame_start_valid = false;
 	reinit_completion(&isp->drained);
 	isp_finish_params(isp, sequence);
 

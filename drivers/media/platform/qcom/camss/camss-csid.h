@@ -153,6 +153,17 @@ struct csid_hw_ops {
 	 * @is_clear: Indicate if it is clearing reg update or setting reg update
 	 */
 	void (*reg_update)(struct csid_device *csid, int port_id, bool is_clear);
+
+	/*
+	 * pix_frame_starts - Read when the last two frames of the PIX port began
+	 * @csid: CSID device
+	 * @last: Time of the last one
+	 * @previous: Time of the one before
+	 *
+	 * Low half of the time stamps of the hardware
+	 */
+	void (*pix_frame_starts)(struct csid_device *csid, u32 *last,
+				 u32 *previous);
 };
 
 struct csid_subdev_resources {

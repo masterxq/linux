@@ -371,8 +371,10 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	if (status0 & (STATUS_0_CAMIF_SOF | STATUS_0_CAMIF_EOF))
 		vfe->blanking = !(status0 & STATUS_0_CAMIF_SOF);
 
-	if (vfe_has_isp(vfe) && status0 & STATUS_0_CAMIF_EOF)
-		vfe170_isp_isr_eof(vfe, status0 & STATUS_0_CAMIF_EPOCH0);
+	if (vfe_has_isp(vfe))
+		vfe170_isp_isr_frame(vfe, status0 & STATUS_0_CAMIF_SOF,
+				     status0 & STATUS_0_CAMIF_EOF,
+				     status0 & STATUS_0_CAMIF_EPOCH0);
 
 	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
 	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
@@ -437,7 +439,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 	if (vfe_has_isp(vfe)) {
 		if (status0 & STATUS_0_CAMIF_SOF)
-			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
+			vfe170_isp_isr_sof(vfe);
 
 		if (status0 & STATUS_0_CAMIF_EPOCH0)
 			vfe170_isp_isr_epoch(vfe);
@@ -567,16 +569,17 @@ static int vfe170_disable(struct vfe_line *line)
 }
 
 /*
- * vfe_isr_rdi_sof - Look for buffers of a stopping RDI that never complete
- * @line: VFE line
+ * vfe_isr_sof - Look for buffers of a stopping RDI that never complete
+ * @vfe: VFE Device
+ * @line_id: VFE line of the RDI
  *
  * If the report of a completion got lost there is one buffer too many. After
  * one frame for each buffer, one that was in progress and one that has started
  * before the interrupt was handled, the hardware has none left.
  */
-static void vfe_isr_rdi_sof(struct vfe_line *line)
+static void vfe_isr_sof(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_line *line = &vfe->line[line_id];
 	struct vfe_output *output = &line->output;
 	unsigned long flags;
 
@@ -585,19 +588,6 @@ static void vfe_isr_rdi_sof(struct vfe_line *line)
 	    ++output->gen2.stop_frames >= ARRAY_SIZE(output->buf) + 2)
 		vfe_take_back_buffers(line);
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
-}
-
-/*
- * vfe_isr_sof - Process start of frame interrupt
- * @vfe: VFE Device
- * @line_id: VFE line
- */
-static void vfe_isr_sof(struct vfe_device *vfe, enum vfe_line_id line_id)
-{
-	if (vfe_line_has_isp(&vfe->line[line_id]))
-		vfe170_isp_isr_sof(vfe);
-	else
-		vfe_isr_rdi_sof(&vfe->line[line_id]);
 }
 
 /*

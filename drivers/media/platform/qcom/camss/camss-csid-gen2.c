@@ -106,6 +106,8 @@
 #define CSID_IPP_LINE_DROP_PATTERN		0x22C
 #define CSID_IPP_LINE_DROP_PERIOD		0x230
 #define CSID_IPP_RST_STROBES			0x240
+#define CSID_IPP_TIMESTAMP_CURR0_SOF		0x290
+#define CSID_IPP_TIMESTAMP_PREV0_SOF		0x298
 
 #define CSID_RDI_CFG0(rdi)			((csid_is_lite(csid) ? 0x200 : 0x300) \
 						 + 0x100 * (rdi))
@@ -601,6 +603,13 @@ static int csid_reset(struct csid_device *csid)
 	return 0;
 }
 
+static void csid_pix_frame_starts(struct csid_device *csid, u32 *last,
+				  u32 *previous)
+{
+	*last = readl_relaxed(csid->base + CSID_IPP_TIMESTAMP_CURR0_SOF);
+	*previous = readl_relaxed(csid->base + CSID_IPP_TIMESTAMP_PREV0_SOF);
+}
+
 static void csid_subdev_init(struct csid_device *csid)
 {
 	csid->testgen.modes = csid_testgen_modes;
@@ -613,6 +622,7 @@ const struct csid_hw_ops csid_ops_gen2 = {
 	.configure_testgen_pattern = csid_configure_testgen_pattern,
 	.hw_version = csid_hw_version,
 	.isr = csid_isr,
+	.pix_frame_starts = csid_pix_frame_starts,
 	.reset = csid_reset,
 	.src_pad_code = csid_src_pad_code,
 	.subdev_init = csid_subdev_init,
