@@ -335,7 +335,7 @@ static void apply_noise_reduction(struct writer *w,
 
 	for (i = 0; i < ARRAY_SIZE(nr_ranges); i++) {
 		ipe_program_registers(&w->program, nr_ranges[i].offset, &regs[index],
-			      nr_ranges[i].count);
+				      nr_ranges[i].count);
 		index += nr_ranges[i].count;
 	}
 	end_program(w, &w->p->lists.anr[stage], IPE_PROG_ANR, start);
@@ -456,7 +456,7 @@ static void apply_color_correction(struct writer *w,
 	u32 regs[9] = {};
 
 	ipe_set_fields(color_correction_fields, ARRAY_SIZE(color_correction_fields),
-		   cc, regs);
+		       cc, regs);
 	ipe_program_registers(&w->program, 0x5e68, regs, ARRAY_SIZE(regs));
 	w->p->settings.color_correction = cpu_to_le32(1);
 }
@@ -520,7 +520,7 @@ static int check_color_table(const void *block)
 	    ipe_check_max(lut->saturation_knee, IPE170_TABLE_SATURATIONS, 0xfff) ||
 	    ipe_check_max(lut->hue_inverse, IPE170_TABLE_HUES - 1, 0x3fff) ||
 	    ipe_check_max(lut->saturation_inverse, IPE170_TABLE_SATURATIONS - 1,
-		      0x7ff) ||
+			  0x7ff) ||
 	    ipe_check_signed(lut->hue[0], IPE170_TABLE_HUES *
 			 IPE170_TABLE_SATURATIONS, 512) ||
 	    ipe_check_signed(lut->saturation[0], IPE170_TABLE_HUES *
@@ -631,7 +631,7 @@ static int check_local_tone_mapping(const void *block)
 	    ipe_check_max(ltm->inverse_gamma, IPE170_LTM_POINTS, 16383) ||
 	    ipe_check_signed(ltm->contrast, IPE170_LTM_POINTS, 2048) ||
 	    ipe_check_signed(ltm->contrast_scale[0], 2 * IPE170_LTM_SCALE_POINTS,
-			 2048))
+			     2048))
 		return -EINVAL;
 	return 0;
 }
@@ -794,7 +794,7 @@ static void put_sharp_registers(struct writer *w,
 	ipe_set_fields(sharp_fields, ARRAY_SIZE(sharp_fields), sharp, regs);
 	for (i = 0; i < ARRAY_SIZE(sharp_ranges); i++) {
 		ipe_program_registers(&w->program, sharp_ranges[i].offset, &regs[index],
-			      sharp_ranges[i].count);
+				      sharp_ranges[i].count);
 		index += sharp_ranges[i].count;
 	}
 }
