@@ -54,7 +54,10 @@
  * from 3840x2160 on, else DS4.
  *
  * The temporal filter works only if it is on in all stages of the noise
- * reduction.
+ * reduction. If the input has reduced images and the filter is on in the full
+ * size alone, it does not use the frame before: it blends the image before and
+ * behind the noise reduction, as it does in the first frame. This is for still
+ * images.
  */
 enum ipe170_params_block_type {
 	IPE170_PARAMS_NOISE_REDUCTION,
@@ -944,9 +947,9 @@ struct ipe170_tf_blocks {
  *	keeps it, 5 bit
  * @erode: Erosion of the indications, enum ipe170_tf_mask
  * @dilate: Dilation of the indications, enum ipe170_tf_mask
- * @start_weight: Weight of the image behind the noise reduction in a frame
- *	without reference, as the share of the way from the first to the second
- *	limit in percent
+ * @start_weight: Weight of the image behind the noise reduction in the first
+ *	frame, as the share of the way from the first to the second limit in
+ *	percent. Not used if only the filter of the full size is on
  */
 struct ipe170_params_temporal_filter {
 	struct v4l2_isp_block_header header;

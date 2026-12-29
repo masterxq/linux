@@ -1199,13 +1199,16 @@ static u32 tf_mask(u8 size)
 		TF_MASK_ENABLE | FIELD_PREP(TF_MASK_SIZE, size);
 }
 
-/* The lowest and the highest weight of the image behind the noise reduction */
+/*
+ * The lowest and the highest weight of the image behind the noise reduction.
+ * They are the same in the first frame of several ones.
+ */
 static u32 tf_reduced(const struct ipe170_params_temporal_filter *tf,
-		     const struct ipe170_tf_weights *weights, bool reference)
+		     const struct ipe170_tf_weights *weights, bool starting)
 {
 	int min = weights->reduced_min, max = weights->reduced_max;
 
-	if (!reference)
+	if (starting)
 		min = max = min + (max - min) * tf->start_weight / 100;
 	return min | max << 8;
 }
@@ -1371,8 +1374,9 @@ static void apply_temporal_copy(struct writer *w, enum ipe_stage stage,
 static void apply_temporal_filter(struct writer *w,
 		const struct ipe170_params_temporal_filter *tf,
 		const struct ipe_fw_config_io *io, enum ipe_stage stage,
-		bool last, u32 request, bool reference)
+		bool last, u32 request, bool reference, bool single)
 {
+	bool starting = !reference && !single;
 	u32 regs[TF_NUM_REGS] = {};
 	u32 flags = tf->flags;
 	unsigned int i;
@@ -1416,8 +1420,8 @@ static void apply_temporal_filter(struct writer *w,
 	regs[6] = tf->radial.x_start & GENMASK(20, 0);
 	set_refinement(w, tf, io, stage, reference, regs);
 	regs[15] = tf->radial.y_start & GENMASK(20, 0);
-	regs[82] = tf_reduced(tf, &tf->luma_weights, reference) |
-		   tf_reduced(tf, &tf->chroma_weights, reference) << 16;
+	regs[82] = tf_reduced(tf, &tf->luma_weights, starting) |
+		   tf_reduced(tf, &tf->chroma_weights, starting) << 16;
 	set_fields(tf_fields, ARRAY_SIZE(tf_fields), tf, regs);
 	if (!(flags & (IPE170_TF_GHOST_LUMA | IPE170_TF_GHOST_CHROMA)))
 		disable_ghosts(regs);
@@ -1510,6 +1514,14 @@ unsigned int ipe_params_temporal_stages(const struct ipe_params *params,
 	return stages;
 }
 
+/* Only the full size is on: nothing to compare with the frame before */
+static bool is_single_frame_filter(const struct ipe_params *params)
+{
+	return test_bit(IPE170_PARAMS_TEMPORAL_FILTER, &params->enabled) &&
+	       !test_bit(IPE170_PARAMS_TEMPORAL_FILTER_DS4, &params->enabled) &&
+	       !test_bit(IPE170_PARAMS_TEMPORAL_FILTER_DS16, &params->enabled);
+}
+
 /**
  * ipe_params_apply() - Add the programs and settings of all blocks to a packet
  * @params: Parameters
@@ -1542,7 +1554,11 @@ void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
 		for (i = 0; i < stages; i++)
 			apply_temporal_filter(&w, &params->temporal_filter[i],
 					      io, i, i == stages - 1, request,
-					      reference);
+					      reference, false);
+	} else if (stages && is_single_frame_filter(params)) {
+		apply_temporal_filter(&w, &params->temporal_filter[0], io,
+				      IPE_STAGE_FULL, true, request, false,
+				      true);
 	}
 
 	if (!test_bit(IPE170_PARAMS_YUV_TO_RGB, &enabled) ||
