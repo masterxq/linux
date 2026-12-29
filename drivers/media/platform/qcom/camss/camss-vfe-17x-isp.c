@@ -980,7 +980,7 @@ static void isp_default_hist_stats(struct vfe170_isp *isp)
 static const struct vfe170_params_focus_stats isp_focus_template = {
 	.flags = VFE170_FOCUS_FL_H_FIR | VFE170_FOCUS_FL_V_IIR,
 	.num_regions = 1,
-	.luma = { 612, 1202, 234 },
+	.luma = { 435, 1465, 148 },	/* Rec. 709 */
 	.h_fir = { [5] = -8, [6] = 16, [7] = -8 },
 	.h_iir = { .b1 = { 1 << 14 }, .b2 = { 1 << 14 } },
 	.v_iir = { .b1 = { 1 << 13, -(1 << 13) }, .b2 = { 1 << 14 } },
