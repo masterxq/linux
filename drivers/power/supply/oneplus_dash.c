@@ -1186,6 +1186,7 @@ static int dash_get_gpios(struct dash *dash)
 static int dash_probe(struct i2c_client *client)
 {
 	struct power_supply_config cfg = {};
+	char **supplied_to;
 	struct device *dev = &client->dev;
 	struct dash *dash;
 	int ret;
@@ -1230,8 +1231,18 @@ static int dash_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
+	/* While it is online, it goes straight into the battery */
+	supplied_to = devm_kzalloc(dev, sizeof(*supplied_to), GFP_KERNEL);
+	if (!supplied_to)
+		return -ENOMEM;
+	supplied_to[0] = devm_kstrdup(dev, dash->gauge->desc->name, GFP_KERNEL);
+	if (!supplied_to[0])
+		return -ENOMEM;
+
 	cfg.drv_data = dash;
 	cfg.fwnode = dev_fwnode(dev);
+	cfg.supplied_to = supplied_to;
+	cfg.num_supplicants = 1;
 	dash->psy = devm_power_supply_register(dev, &dash_psy_desc, &cfg);
 	if (IS_ERR(dash->psy))
 		return dev_err_probe(dev, PTR_ERR(dash->psy),
