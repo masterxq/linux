@@ -619,6 +619,7 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	}
 
 	WARN_ON(output->gen2.active_num);
+	output->gen2.resync = false;
 
 	output->state = VFE_OUTPUT_ON;
 
@@ -636,6 +637,8 @@ int vfe_enable_output_v2(struct vfe_line *line)
 		if (!output->buf[i])
 			break;
 		output->gen2.active_num++;
+		if (vfe_line_has_isp(line))
+			vfe170_isp_buffer_queued(line, i);
 		for (w = 0; w < output->wm_num; w++)
 			ops->vfe_wm_update(vfe, output->wm_idx[w],
 					   output->buf[i]->addr[w], line);
@@ -661,12 +664,15 @@ void vfe_fill_output(struct vfe_line *line)
 	struct camss_buffer *buf;
 	unsigned int w;
 
-	while (output->state == VFE_OUTPUT_ON && output->gen2.active_num < 2) {
+	while (output->state == VFE_OUTPUT_ON && !output->gen2.resync &&
+	       output->gen2.active_num < 2) {
 		buf = vfe_buf_get_pending(output);
 		if (!buf)
 			break;
 
 		output->buf[output->gen2.active_num++] = buf;
+		if (vfe_line_has_isp(line))
+			vfe170_isp_buffer_queued(line, output->gen2.active_num - 1);
 		for (w = 0; w < output->wm_num; w++)
 			ops->vfe_wm_update(vfe, output->wm_idx[w],
 					   buf->addr[w], line);
@@ -865,8 +871,11 @@ static u64 vfe_frame_time(struct vfe_line *line, bool shortest)
 
 unsigned int vfe_drain_timeout(struct vfe_line *line)
 {
-	/* The frame in progress, two buffers and a lost interrupt, with a reserve */
-	return clamp_t(u64, div_u64(6 * vfe_frame_time(line, false), USEC_PER_MSEC),
+	/*
+	 * The frame in progress, two buffers, two frames to be sure if one of
+	 * them does not complete, and the stop, with a reserve
+	 */
+	return clamp_t(u64, div_u64(8 * vfe_frame_time(line, false), USEC_PER_MSEC),
 		       VFE_DRAIN_TIMEOUT_MS, VFE_DRAIN_TIMEOUT_MAX_MS);
 }
 
@@ -1018,6 +1027,30 @@ void vfe_stop_output(struct vfe_line *line)
 }
 
 /*
+ * vfe_take_back_buffers - Put the buffers of the hardware back in the queue
+ * @line: VFE line
+ *
+ * The hardware must have used all their addresses. The write masters may still
+ * be on, only do this to fill the buffers again or to stop. Called with the
+ * output lock held.
+ */
+void vfe_take_back_buffers(struct vfe_line *line)
+{
+	struct vfe_output *output = &line->output;
+	int i;
+
+	for (i = output->gen2.active_num - 1; i >= 0; i--) {
+		list_add(&output->buf[i]->queue, &output->pending_bufs);
+		output->buf[i] = NULL;
+	}
+	output->gen2.active_num = 0;
+	output->gen2.resync = false;
+
+	if (output->state == VFE_OUTPUT_STOPPING)
+		vfe_stop_output(line);
+}
+
+/*
  * vfe_buf_flush_pending - Flush all pending buffers.
  * @output: VFE output
  * @state: vb2 buffer state
@@ -1075,6 +1108,7 @@ static void vfe_disable_output(struct vfe_line *line)
 	if (drain) {
 		reinit_completion(&output->reg_update);
 		output->state = VFE_OUTPUT_STOPPING;
+		output->gen2.stop_frames = 0;
 		if (!output->gen2.active_num)
 			vfe_stop_output(line);
 	} else {

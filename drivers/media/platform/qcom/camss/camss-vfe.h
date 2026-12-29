@@ -107,6 +107,10 @@ struct vfe_output {
 			bool starting;
 			/* Register updates until last_buffer is given back */
 			int hold_updates;
+			/* A completion is missing, wait for the hardware */
+			bool resync;
+			/* Frames since the output is about to stop */
+			unsigned int stop_frames;
 		} gen2;
 	};
 	enum vfe_output_state state;
@@ -301,6 +305,7 @@ void vfe_abort(struct vfe_device *vfe);
 int vfe_disable(struct vfe_line *line);
 
 void vfe_stop_output(struct vfe_line *line);
+void vfe_take_back_buffers(struct vfe_line *line);
 
 /*
  * vfe_fill_output - Give pending buffers to the hardware

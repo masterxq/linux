@@ -43,8 +43,6 @@
 
 /* Statistics buffers handed to the hardware in advance */
 #define ISP_STATS_ACTIVE		2
-/* Frames after which the hardware has used the buffers it was given, plus one */
-#define ISP_STATS_FRAMES		(ISP_STATS_ACTIVE + 2)
 
 /* Time for the statistics of the last frames to complete */
 
@@ -111,6 +109,8 @@ struct isp_stats_buffer {
 	void *vaddr;
 	/* Write masters that have completed */
 	u32 done;
+	/* Number of the frame it is going to be filled with, or one more */
+	u32 frame;
 	struct isp_stats_setup setup;
 };
 
@@ -177,11 +177,7 @@ struct vfe170_isp {
 	s64 epoch_to_eof;
 
 	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
-	/* Frame in which the last buffer was handed over */
-	u32 fill_sequence;
-	/* The first active one if its frame is over and something is missing */
-	struct isp_stats_buffer *unfinished;
-	/* Out of step with the hardware, wait until it has no buffer left */
+	/* A completion is missing, wait until the hardware has no buffer left */
 	bool resync;
 	bool stopping;
 	struct completion drained;
@@ -1763,6 +1759,91 @@ static bool isp_frame_is_over(struct vfe170_isp *isp)
 }
 
 /*
+ * Every buffer belongs to a frame, and the write masters report its completion
+ * with one status bit. A report can get lost: two of them before the interrupt
+ * is handled look like one. Each later report would be taken for the buffer
+ * before then, all images come a frame late and the last one is never complete.
+ *
+ * So remember which frame a buffer is going to be filled with. If it is not
+ * complete when the next one is underway, a report is missing. There is no way
+ * to know what the hardware has done. Do not give it any more buffers until it
+ * has used up those it has, one frame after the last of them, and start again.
+ * The frames in between are lost.
+ *
+ * If the interrupt was so late that a start of a frame is missing as well, the
+ * numbers do not tell at once. The hardware has a buffer less than expected,
+ * though. New ones are only handed over while a frame lasts, so that it goes
+ * without one in the next frame, and it shows after that.
+ */
+static bool isp_before(u32 a, u32 b)
+{
+	return (s32)(a - b) < 0;
+}
+
+/*
+ * The frame that uses the addresses written now. During the blanking the next
+ * one may have started already, the completion of the buffer in front of it
+ * corrects the number.
+ */
+static u32 isp_next_frame(struct vfe170_isp *isp)
+{
+	return isp->sequence + 1 + isp_frame_is_over(isp);
+}
+
+/*
+ * vfe170_isp_buffer_queued - Note the frame of an image buffer
+ * @line: Line of the output
+ * @index: Which one of the buffers of the hardware
+ *
+ * Called with the output lock held.
+ */
+void vfe170_isp_buffer_queued(struct vfe_line *line, unsigned int index)
+{
+	struct camss_buffer **buf = line->output.buf;
+
+	buf[index]->frame = isp_next_frame(to_vfe(line)->isp);
+	if (index && isp_before(buf[index]->frame, buf[0]->frame + 1))
+		buf[index]->frame = buf[0]->frame + 1;
+}
+
+/*
+ * vfe170_isp_buffer_done - Correct the frame of the buffer after a complete one
+ * @line: Line of the output
+ *
+ * Called with the output lock held.
+ */
+void vfe170_isp_buffer_done(struct vfe_line *line)
+{
+	struct camss_buffer *next = line->output.buf[0];
+	u32 frame = to_vfe(line)->isp->sequence + 1;
+
+	if (next && isp_before(frame, next->frame))
+		next->frame = frame;
+}
+
+/* Images that miss a completion. Called with the output lock held. */
+static void isp_recover_output(struct vfe170_isp *isp, struct vfe_line *line)
+{
+	struct vfe_output *output = &line->output;
+	int i = output->gen2.active_num;
+
+	if (!i || output->state < VFE_OUTPUT_STOPPING)
+		return;
+
+	if (!output->gen2.resync &&
+	    isp_before(output->buf[0]->frame, isp->sequence)) {
+		dev_dbg(isp->vfe->camss->dev,
+			"VFE%u: line %d: image of frame %u incomplete\n",
+			isp->vfe->id, line->id, output->buf[0]->frame);
+		output->gen2.resync = true;
+	}
+
+	if (output->gen2.resync &&
+	    !isp_before(isp->sequence, output->buf[i - 1]->frame + 2))
+		vfe_take_back_buffers(line);
+}
+
+/*
  * vfe170_isp_can_update - Whether the outputs can be given new buffers
  * @vfe: VFE device
  *
@@ -1926,8 +2007,10 @@ static void isp_stats_fill(struct vfe170_isp *isp)
 
 		list_del(&buf->queue);
 		buf->done = 0;
+		buf->frame = isp_next_frame(isp);
+		if (slot && isp_before(buf->frame, isp->active[0]->frame + 1))
+			buf->frame = isp->active[0]->frame + 1;
 		isp->active[slot] = buf;
-		isp->fill_sequence = isp->sequence;
 
 		for (i = 0; i < ARRAY_SIZE(isp_stats_outputs); i++)
 			isp_write(isp, VFE_BUS_WM_IMAGE_ADDR(isp_stats_outputs[i].wm),
@@ -1949,37 +2032,26 @@ static void isp_stats_take_back(struct vfe170_isp *isp)
 		list_add(&isp->active[slot]->queue, &isp->stats.pending);
 		isp->active[slot] = NULL;
 	}
-	isp->unfinished = NULL;
 	isp->resync = false;
 }
 
-/*
- * Get back in step with the hardware
- *
- * The write masters report their completion one by one, and a report can get
- * lost: there is one status bit for each of them, two completions before the
- * interrupt is handled look like one. All later reports of this write master
- * would be taken for the buffer before then, and the last one would never be
- * complete. A buffer that is only partly done when the next frame is underway
- * tells that this has happened. There is no way to know what the write master
- * has done, so do not give any more buffers to the hardware until it has used
- * up all of them. That is the case after some frames.
- *
- * Called with the output lock held.
- */
+/* Statistics that miss a completion, see isp_before(). With the output lock held. */
 static void isp_stats_recover(struct vfe170_isp *isp)
 {
-	if (isp->unfinished && !isp->resync) {
+	struct isp_stats_buffer *first = isp->active[0];
+	struct isp_stats_buffer *last = isp->active[1] ?: first;
+
+	if (!first)
+		return;
+
+	if (!isp->resync && isp_before(first->frame, isp->sequence)) {
 		dev_dbg(isp->vfe->camss->dev,
-			"VFE%u: statistics incomplete before frame %u, got %#x of %#lx\n",
-			isp->vfe->id, isp->sequence, isp->unfinished->done,
-			ISP_STATS_ALL);
+			"VFE%u: statistics of frame %u incomplete, got %#x of %#lx\n",
+			isp->vfe->id, first->frame, first->done, ISP_STATS_ALL);
 		isp->resync = true;
 	}
-	isp->unfinished = NULL;
 
-	if (!isp->active[0] ||
-	    isp->sequence - isp->fill_sequence < ISP_STATS_FRAMES)
+	if (!isp->resync || isp_before(isp->sequence, last->frame + 2))
 		return;
 
 	isp_stats_take_back(isp);
@@ -2029,23 +2101,6 @@ u32 vfe170_isp_sequence(struct vfe_device *vfe)
 }
 
 /*
- * vfe170_isp_isr_stats_over - Note whether the statistics are still incomplete
- * @vfe: VFE device
- *
- * To be called with the start of a frame, before vfe170_isp_isr_stats_done():
- * What has been reported by an earlier interrupt belongs to a frame before.
- */
-void vfe170_isp_isr_stats_over(struct vfe_device *vfe)
-{
-	struct vfe170_isp *isp = vfe->isp;
-
-	spin_lock(&vfe->output_lock);
-	isp->unfinished = isp->active[0] && isp->active[0]->done ?
-			  isp->active[0] : NULL;
-	spin_unlock(&vfe->output_lock);
-}
-
-/*
  * vfe170_isp_isr_stats_done - Process finished statistics
  * @vfe: VFE device
  * @wms: Write masters that have finished
@@ -2076,8 +2131,9 @@ void vfe170_isp_isr_stats_done(struct vfe_device *vfe, u32 wms)
 		ready = isp->active[0];
 		isp->active[0] = isp->active[1];
 		isp->active[1] = NULL;
-		if (isp->unfinished == ready)
-			isp->unfinished = NULL;
+		if (isp->active[0] &&
+		    isp_before(isp->sequence + 1, isp->active[0]->frame))
+			isp->active[0]->frame = isp->sequence + 1;
 
 		if (isp->resync) {
 			/* The parts may be of different frames */
@@ -2173,6 +2229,8 @@ void vfe170_isp_isr_epoch(struct vfe_device *vfe)
 	isp->frame_ended = false;
 	isp->bank_free = true;
 	isp_stats_recover(isp);
+	isp_recover_output(isp, &vfe->line[VFE_LINE_PIX]);
+	isp_recover_output(isp, &vfe->line[VFE_LINE_VIEW]);
 	if (!isp_frame_is_over(isp)) {
 		vfe_fill_output(&vfe->line[VFE_LINE_PIX]);
 		vfe_fill_output(&vfe->line[VFE_LINE_VIEW]);

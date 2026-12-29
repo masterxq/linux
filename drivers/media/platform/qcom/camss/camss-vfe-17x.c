@@ -413,9 +413,6 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 	/* A finished frame belongs in front of the start of the next one */
 	if (vfe_has_isp(vfe)) {
-		if (status0 & STATUS_0_CAMIF_SOF)
-			vfe170_isp_isr_stats_over(vfe);
-
 		if (vfe_bus_status[1] & STATUS1_WM_STATS)
 			vfe170_isp_isr_stats_done(vfe, vfe_bus_status[1]);
 
@@ -550,6 +547,27 @@ static int vfe170_disable(struct vfe_line *line)
 }
 
 /*
+ * vfe_isr_rdi_sof - Look for buffers of a stopping RDI that never complete
+ * @line: VFE line
+ *
+ * If the report of a completion got lost there is one buffer too many. After
+ * one frame for each buffer, one that was in progress and one that has started
+ * before the interrupt was handled, the hardware has none left.
+ */
+static void vfe_isr_rdi_sof(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe_output *output = &line->output;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (output->state == VFE_OUTPUT_STOPPING && output->gen2.active_num &&
+	    ++output->gen2.stop_frames >= ARRAY_SIZE(output->buf) + 2)
+		vfe_take_back_buffers(line);
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
+/*
  * vfe_isr_sof - Process start of frame interrupt
  * @vfe: VFE Device
  * @line_id: VFE line
@@ -558,6 +576,8 @@ static void vfe_isr_sof(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
 	if (vfe_line_has_isp(&vfe->line[line_id]))
 		vfe170_isp_isr_sof(vfe);
+	else
+		vfe_isr_rdi_sof(&vfe->line[line_id]);
 }
 
 /*
@@ -680,10 +700,27 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 	if (output->buf[0])
 		index = 1;
 
+	if (vfe_line_has_isp(line)) {
+		vfe170_isp_buffer_done(line);
+
+		if (output->gen2.resync) {
+			/* It may be of a different frame, fill it again */
+			vfe_buf_add_pending(output, ready_buf);
+			if (!--output->gen2.active_num)
+				vfe_take_back_buffers(line);
+			goto out_unlock;
+		}
+	}
+
 	if (output->state == VFE_OUTPUT_ON) {
-		output->buf[index] = vfe_buf_get_pending(output);
+		/* With another one left, the next frame does it */
+		if (!index || !vfe_line_has_isp(line) ||
+		    vfe170_isp_can_update(vfe))
+			output->buf[index] = vfe_buf_get_pending(output);
 
 		if (output->buf[index]) {
+			if (vfe_line_has_isp(line))
+				vfe170_isp_buffer_queued(line, index);
 			for (w = 0; w < output->wm_num; w++)
 				vfe_wm_update(vfe, output->wm_idx[w],
 					      output->buf[index]->addr[w], line);

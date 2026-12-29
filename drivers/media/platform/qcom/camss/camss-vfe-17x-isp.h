@@ -24,10 +24,11 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait);
 void vfe170_isp_stopped(struct vfe_device *vfe);
 
 bool vfe170_isp_can_update(struct vfe_device *vfe);
+void vfe170_isp_buffer_queued(struct vfe_line *line, unsigned int index);
+void vfe170_isp_buffer_done(struct vfe_line *line);
 void vfe170_isp_isr_sof(struct vfe_device *vfe);
 void vfe170_isp_isr_eof(struct vfe_device *vfe, bool epoch);
 void vfe170_isp_isr_epoch(struct vfe_device *vfe);
-void vfe170_isp_isr_stats_over(struct vfe_device *vfe);
 void vfe170_isp_isr_stats_done(struct vfe_device *vfe, u32 wms);
 u32 vfe170_isp_sequence(struct vfe_device *vfe);
 

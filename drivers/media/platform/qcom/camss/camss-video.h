@@ -23,6 +23,8 @@ struct camss_buffer {
 	struct vb2_v4l2_buffer vb;
 	dma_addr_t addr[4];
 	struct list_head queue;
+	/* Number of the frame it is going to be filled with, or one more */
+	u32 frame;
 };
 
 struct camss_video;
