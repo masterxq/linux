@@ -66,7 +66,7 @@ void ipe_hfi_cleanup(struct ipe_hfi *hfi);
 int ipe_hfi_start(struct ipe_hfi *hfi);
 void ipe_hfi_stop(struct ipe_hfi *hfi);
 
-int ipe_hfi_open(struct ipe_hfi *hfi, u32 *handle);
+int ipe_hfi_open(struct ipe_hfi *hfi, bool realtime, u32 *handle);
 void ipe_hfi_close(struct ipe_hfi *hfi, u32 handle);
 int ipe_hfi_config_io(struct ipe_hfi *hfi, u32 handle, u32 io,
 		      u32 *scratch_size);

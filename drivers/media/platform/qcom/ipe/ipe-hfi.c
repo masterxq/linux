@@ -122,6 +122,7 @@ enum {
 
 /* Kind of a stream */
 #define OPEN_IPE_REALTIME		2
+#define OPEN_IPE_OFFLINE		3
 
 /* Operations of a stream */
 #define OP_CONFIG_IO			5
@@ -354,9 +355,12 @@ static int call(struct ipe_hfi *hfi, const u32 *words, unsigned int num,
  * Streams
  */
 
-int ipe_hfi_open(struct ipe_hfi *hfi, u32 *handle)
+/* The firmware begins with waiting frames of the real time streams */
+int ipe_hfi_open(struct ipe_hfi *hfi, bool realtime, u32 *handle)
 {
-	const u32 cmd[] = { 28, CMD_OPEN, OPEN_IPE_REALTIME, 0, 0, 0, 0 };
+	const u32 cmd[] = { 28, CMD_OPEN,
+			    realtime ? OPEN_IPE_REALTIME : OPEN_IPE_OFFLINE,
+			    0, 0, 0, 0 };
 	int ret;
 
 	guard(mutex)(&hfi->call_lock);

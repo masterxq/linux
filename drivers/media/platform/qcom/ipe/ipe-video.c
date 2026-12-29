@@ -3,7 +3,8 @@
  * Qualcomm Titan 170 IPE - video nodes and jobs
  *
  * Each image has a node of its own, and so have the parameters. A job takes one
- * buffer from every node that is streaming.
+ * buffer from every node that is streaming. There is a media device with such a
+ * set of nodes for each context.
  */
 
 #include <linux/dma-mapping.h>
@@ -31,14 +32,14 @@
 /* The firmware gives up after 1 s */
 #define WATCHDOG_MS		2000
 
-/* With a second failure in this time the engine is not used any more */
+/* With a second failure in this time a context is not used any more */
 #define RESTART_INTERVAL_MS	10000
 
 #define PARAMS_SIZE		v4l2_isp_buffer_size(IPE170_PARAMS_MAX_SIZE)
 
 /* Room for the packet and the register programs of a job */
 #define JOB_MEMORY		((IPE_HFI_SHARED_SIZE - IPE_HFI_PACKETS) / \
-				 IPE_NUM_JOBS & ~0xfff)
+				 (IPE_NUM_CONTEXTS * IPE_NUM_JOBS) & ~0xfff)
 
 struct ipe_format_info {
 	u32 fourcc;
@@ -70,6 +71,17 @@ static const struct {
 	[IPE_NODE_OUTPUT0] = { "output0", IPE_OUT_DISPLAY, false, 0, 2 },
 	[IPE_NODE_OUTPUT1] = { "output1", IPE_OUT_VIDEO, false, 0, 2 },
 	[IPE_NODE_PARAMS] = { "params", IPE_NUM_IMAGES, true },
+};
+
+static const struct {
+	/* Name of the media device and start of the names of the nodes */
+	const char *name;
+	bool realtime;
+	/* Jobs that may be in the engine at the same time */
+	unsigned int max_jobs;
+} context_info[IPE_NUM_CONTEXTS] = {
+	[IPE_CONTEXT_LIVE] = { IPE_NAME, true, IPE_NUM_JOBS },
+	[IPE_CONTEXT_OFFLINE] = { IPE_NAME "-offline", false, 1 },
 };
 
 static struct ipe_buffer *to_ipe_buffer(struct vb2_buffer *vb)
@@ -133,164 +145,195 @@ static bool finish_job(struct ipe *ipe, struct ipe_job *job, u32 cookie,
 	return true;
 }
 
+static unsigned int num_busy(struct ipe_context *ctx)
+{
+	unsigned int num = 0;
+	int i;
+
+	lockdep_assert_held(&ctx->ipe->lock);
+
+	for (i = 0; i < IPE_NUM_JOBS; i++)
+		num += ctx->jobs[i].busy;
+	return num;
+}
+
 static bool jobs_busy(struct ipe *ipe)
 {
 	int i;
 
 	guard(spinlock_irqsave)(&ipe->lock);
 
-	for (i = 0; i < IPE_NUM_JOBS; i++)
-		if (ipe->jobs[i].busy)
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++)
+		if (num_busy(&ipe->contexts[i]))
 			return true;
 	return false;
 }
 
-/* Collect the buffers for a job. Returns NULL if there is nothing to do. */
-static struct ipe_job *take_job(struct ipe *ipe)
+/*
+ * With several frames in the engine it does not have to wait for the next one.
+ * But the firmware would never get to an offline frame if there was always
+ * another live one waiting.
+ */
+static unsigned int max_busy(struct ipe_context *ctx)
 {
+	int i;
+
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++)
+		if (i != ctx->id && num_busy(&ctx->ipe->contexts[i]))
+			return 1;
+	return context_info[ctx->id].max_jobs;
+}
+
+/* Collect the buffers for a job. Returns NULL if there is nothing to do. */
+static struct ipe_job *take_job(struct ipe_context *ctx)
+{
+	struct ipe *ipe = ctx->ipe;
 	struct ipe_job *job;
 	int i;
 
 	guard(spinlock_irqsave)(&ipe->lock);
 
-	job = &ipe->jobs[ipe->next_job];
-	if (ipe->suspended || ipe->failed || ipe->broken || job->busy)
+	job = &ctx->jobs[ctx->next_job];
+	if (ipe->suspended || ipe->failed || ipe->broken || ctx->broken ||
+	    job->busy || num_busy(ctx) >= max_busy(ctx))
 		return NULL;
-	if (!ipe->nodes[IPE_NODE_INPUT].streaming ||
-	    (!ipe->nodes[IPE_NODE_OUTPUT0].streaming &&
-	     !ipe->nodes[IPE_NODE_OUTPUT1].streaming))
+	if (!ctx->nodes[IPE_NODE_INPUT].streaming ||
+	    (!ctx->nodes[IPE_NODE_OUTPUT0].streaming &&
+	     !ctx->nodes[IPE_NODE_OUTPUT1].streaming))
 		return NULL;
 	for (i = 0; i < IPE_NUM_NODES; i++)
-		if (ipe->nodes[i].streaming &&
-		    list_empty(&ipe->nodes[i].buffers))
+		if (ctx->nodes[i].streaming &&
+		    list_empty(&ctx->nodes[i].buffers))
 			return NULL;
 
 	for (i = 0; i < IPE_NUM_NODES; i++) {
 		job->buffers[i] = NULL;
-		if (!ipe->nodes[i].streaming)
+		if (!ctx->nodes[i].streaming)
 			continue;
-		job->buffers[i] = list_first_entry(&ipe->nodes[i].buffers,
+		job->buffers[i] = list_first_entry(&ctx->nodes[i].buffers,
 						   struct ipe_buffer, list);
 		list_del(&job->buffers[i]->list);
 	}
-	job->buffers[IPE_NODE_INPUT]->vb.sequence = ipe->sequence++;
+	job->buffers[IPE_NODE_INPUT]->vb.sequence = ctx->sequence++;
 	job->busy = true;
+	job->bytes = 0;
+	job->cycles = 0;
 	job->cookie = ++ipe->next_cookie;
-	ipe->next_job = (ipe->next_job + 1) % IPE_NUM_JOBS;
+	ctx->next_job = (ctx->next_job + 1) % context_info[ctx->id].max_jobs;
 	return job;
 }
 
-static void free_scratch(struct ipe *ipe)
+static void free_scratch(struct ipe_context *ctx)
 {
 	int i;
 
 	for (i = 0; i < IPE_NUM_JOBS; i++) {
-		if (ipe->jobs[i].scratch)
-			dma_free_attrs(ipe->dev, ipe->scratch_size,
-				       ipe->jobs[i].scratch,
-				       ipe->jobs[i].scratch_dma,
+		if (ctx->jobs[i].scratch)
+			dma_free_attrs(ctx->ipe->dev, ctx->scratch_size,
+				       ctx->jobs[i].scratch,
+				       ctx->jobs[i].scratch_dma,
 				       DMA_ATTR_NO_KERNEL_MAPPING);
-		ipe->jobs[i].scratch = NULL;
+		ctx->jobs[i].scratch = NULL;
 	}
-	ipe->scratch_size = 0;
+	ctx->scratch_size = 0;
 }
 
-static int alloc_scratch(struct ipe *ipe, size_t size)
+static int alloc_scratch(struct ipe_context *ctx, size_t size)
 {
 	int i;
 
 	size = PAGE_ALIGN(max_t(size_t, size, 1));
-	if (size <= ipe->scratch_size)
+	if (size <= ctx->scratch_size)
 		return 0;
-	free_scratch(ipe);
-	ipe->scratch_size = size;
-	for (i = 0; i < IPE_NUM_JOBS; i++) {
-		ipe->jobs[i].scratch =
-			dma_alloc_attrs(ipe->dev, size,
-					&ipe->jobs[i].scratch_dma, GFP_KERNEL,
+	free_scratch(ctx);
+	ctx->scratch_size = size;
+	for (i = 0; i < context_info[ctx->id].max_jobs; i++) {
+		ctx->jobs[i].scratch =
+			dma_alloc_attrs(ctx->ipe->dev, size,
+					&ctx->jobs[i].scratch_dma, GFP_KERNEL,
 					DMA_ATTR_NO_KERNEL_MAPPING);
-		if (!ipe->jobs[i].scratch) {
-			free_scratch(ipe);
+		if (!ctx->jobs[i].scratch) {
+			free_scratch(ctx);
 			return -ENOMEM;
 		}
 	}
 	return 0;
 }
 
-static void free_references(struct ipe *ipe)
+static void free_references(struct ipe_context *ctx)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(ipe->references); i++) {
-		if (ipe->references[i])
-			dma_free_attrs(ipe->dev, ipe->reference_size,
-				       ipe->references[i],
-				       ipe->references_dma[i],
+	for (i = 0; i < ARRAY_SIZE(ctx->references); i++) {
+		if (ctx->references[i])
+			dma_free_attrs(ctx->ipe->dev, ctx->reference_size,
+				       ctx->references[i],
+				       ctx->references_dma[i],
 				       DMA_ATTR_NO_KERNEL_MAPPING);
-		ipe->references[i] = NULL;
+		ctx->references[i] = NULL;
 	}
-	ipe->reference_size = 0;
+	ctx->reference_size = 0;
 }
 
-static int alloc_references(struct ipe *ipe, size_t size)
+static int alloc_references(struct ipe_context *ctx, size_t size)
 {
 	int i;
 
 	size = PAGE_ALIGN(size);
-	if (size == ipe->reference_size)
+	if (size == ctx->reference_size)
 		return 0;
-	free_references(ipe);
+	free_references(ctx);
 	if (!size)
 		return 0;
-	ipe->reference_size = size;
-	for (i = 0; i < ARRAY_SIZE(ipe->references); i++) {
-		ipe->references[i] =
-			dma_alloc_attrs(ipe->dev, size, &ipe->references_dma[i],
+	ctx->reference_size = size;
+	for (i = 0; i < ARRAY_SIZE(ctx->references); i++) {
+		ctx->references[i] =
+			dma_alloc_attrs(ctx->ipe->dev, size, &ctx->references_dma[i],
 					GFP_KERNEL, DMA_ATTR_NO_KERNEL_MAPPING);
-		if (!ipe->references[i]) {
-			free_references(ipe);
+		if (!ctx->references[i]) {
+			free_references(ctx);
 			return -ENOMEM;
 		}
 	}
 	return 0;
 }
 
-static bool has_reduced_images(struct ipe *ipe)
+static bool has_reduced_images(struct ipe_context *ctx)
 {
-	return ipe->nodes[IPE_NODE_INPUT].format.fmt.pix_mp.pixelformat ==
+	return ctx->nodes[IPE_NODE_INPUT].format.fmt.pix_mp.pixelformat ==
 	       V4L2_PIX_FMT_QCOM_P010_DS;
 }
 
 /* The input and the references for the temporal filter have the same layout */
-static size_t input_layout(struct ipe *ipe, struct titan_reduced_image *reduced)
+static size_t input_layout(struct ipe_context *ctx, struct titan_reduced_image *reduced)
 {
 	const struct v4l2_pix_format_mplane *pix =
-		&ipe->nodes[IPE_NODE_INPUT].format.fmt.pix_mp;
+		&ctx->nodes[IPE_NODE_INPUT].format.fmt.pix_mp;
 
 	return titan_pyramid_layout(pix->width, pix->height,
 				    pix->plane_fmt[0].bytesperline, reduced);
 }
 
 /* Number of stages that need an image of the last frame */
-static unsigned int num_references(struct ipe *ipe, const struct ipe_job *job)
+static unsigned int num_references(struct ipe_context *ctx, const struct ipe_job *job)
 {
 	if (!job->buffers[IPE_NODE_PARAMS])
 		return 0;
-	return ipe_params_temporal_stages(&ipe->params,
-					  has_reduced_images(ipe) ?
+	return ipe_params_temporal_stages(&ctx->params,
+					  has_reduced_images(ctx) ?
 					  1 + TITAN_PYRAMID_REDUCED : 1);
 }
 
-static void get_images(struct ipe *ipe, struct ipe_job *job,
+static void get_images(struct ipe_context *ctx, struct ipe_job *job,
 		       struct ipe_image_format *images)
 {
-	unsigned int references = num_references(ipe, job);
+	unsigned int references = num_references(ctx, job);
 	int i;
 
 	memset(images, 0, sizeof(*images) * IPE_NUM_IMAGES);
 	for (i = 0; i < IPE_NODE_PARAMS; i++) {
 		struct ipe_image_format *image = &images[node_info[i].image];
-		struct ipe_node *node = &ipe->nodes[i];
+		struct ipe_node *node = &ctx->nodes[i];
 		const struct v4l2_pix_format_mplane *pix =
 			&node->format.fmt.pix_mp;
 
@@ -303,10 +346,10 @@ static void get_images(struct ipe *ipe, struct ipe_job *job,
 		image->lines = pix->height;
 	}
 
-	if (has_reduced_images(ipe)) {
+	if (has_reduced_images(ctx)) {
 		struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
 
-		input_layout(ipe, reduced);
+		input_layout(ctx, reduced);
 		for (i = 0; i < TITAN_PYRAMID_REDUCED; i++)
 			images[IPE_IN_DS4 + i] = (struct ipe_image_format) {
 				.format = IPE_FMT_PD10,
@@ -322,65 +365,67 @@ static void get_images(struct ipe *ipe, struct ipe_job *job,
 	}
 }
 
-static int wait_for_other_jobs(struct ipe *ipe, struct ipe_job *job)
+static int wait_for_other_jobs(struct ipe_context *ctx, struct ipe_job *job)
 {
 	int i;
 
 	for (i = 0; i < IPE_NUM_JOBS; i++)
-		if (&ipe->jobs[i] != job &&
-		    !wait_event_timeout(ipe->idle,
-					!READ_ONCE(ipe->jobs[i].busy),
+		if (&ctx->jobs[i] != job &&
+		    !wait_event_timeout(ctx->ipe->idle,
+					!READ_ONCE(ctx->jobs[i].busy),
 					msecs_to_jiffies(WATCHDOG_MS)))
 			return -ETIMEDOUT;
 	return 0;
 }
 
-/* Tell the firmware about the images. No job may be running. */
-static int configure(struct ipe *ipe, const struct ipe_fw_config_io *io)
+/* Tell the firmware about the images. No job of the context may be running. */
+static int configure(struct ipe_context *ctx, const struct ipe_fw_config_io *io)
 {
 	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+	struct ipe *ipe = ctx->ipe;
 	u32 scratch_size;
 	int ret;
 
-	ipe->reference_valid = false;
-	if (ipe->configured) {
-		ipe_hfi_close(&ipe->hfi, ipe->handle);
-		ipe->configured = false;
+	ctx->reference_valid = false;
+	if (ctx->configured) {
+		ipe_hfi_close(&ipe->hfi, ctx->handle);
+		ctx->configured = false;
 	}
 
-	ipe->io = *io;
-	ipe->packet_size = ALIGN(ipe_packet_size(io), 4096);
-	if (ipe->packet_size + ipe_stripe_programs_size(io) > JOB_MEMORY)
+	ctx->io = *io;
+	ctx->packet_size = ALIGN(ipe_packet_size(io), 4096);
+	if (ctx->packet_size + ipe_stripe_programs_size(io) > JOB_MEMORY)
 		return -EINVAL;
 
 	*ipe->io_shared = *io;
-	ret = ipe_hfi_open(&ipe->hfi, &ipe->handle);
+	ret = ipe_hfi_open(&ipe->hfi, context_info[ctx->id].realtime,
+			   &ctx->handle);
 	if (ret)
 		return ret;
-	ret = ipe_hfi_config_io(&ipe->hfi, ipe->handle, ipe->io_dma,
+	ret = ipe_hfi_config_io(&ipe->hfi, ctx->handle, ipe->io_dma,
 				&scratch_size);
 	if (!ret) {
 		dev_dbg(ipe->dev, "firmware needs %u bytes per frame\n",
 			scratch_size);
 		/* It keeps images in there as well */
-		ret = alloc_scratch(ipe, scratch_size + TITAN_READ_AHEAD_LINES *
+		ret = alloc_scratch(ctx, scratch_size + TITAN_READ_AHEAD_LINES *
 				    le32_to_cpu(io->images[IPE_IN_FULL].plane[0].stride));
 	}
 	if (!ret)
-		ret = alloc_references(ipe, io->images[IPE_IN_REF_FULL].format ?
-				       input_layout(ipe, reduced) : 0);
+		ret = alloc_references(ctx, io->images[IPE_IN_REF_FULL].format ?
+				       input_layout(ctx, reduced) : 0);
 	if (ret) {
-		ipe_hfi_close(&ipe->hfi, ipe->handle);
+		ipe_hfi_close(&ipe->hfi, ctx->handle);
 		return ret;
 	}
-	ipe->configured = true;
+	ctx->configured = true;
 	return 0;
 }
 
-static u64 buffer_bytes(struct ipe *ipe, struct ipe_job *job)
+static u64 buffer_bytes(struct ipe_context *ctx, struct ipe_job *job)
 {
 	/* One of them is read and the other one is written */
-	u64 bytes = ipe->reference_size * ARRAY_SIZE(ipe->references);
+	u64 bytes = ctx->reference_size * ARRAY_SIZE(ctx->references);
 	int i;
 
 	for (i = 0; i < IPE_NODE_PARAMS; i++)
@@ -389,7 +434,7 @@ static u64 buffer_bytes(struct ipe *ipe, struct ipe_job *job)
 	return bytes;
 }
 
-static void update_params(struct ipe *ipe,
+static void update_params(struct ipe_context *ctx,
 			  const struct v4l2_isp_params_buffer *buffer)
 {
 	const struct v4l2_isp_block_header *block;
@@ -397,17 +442,41 @@ static void update_params(struct ipe *ipe,
 
 	for (offset = 0; offset < buffer->data_size; offset += block->size) {
 		block = (const void *)&buffer->data[offset];
-		ipe_params_store(&ipe->params, block->type,
+		ipe_params_store(&ctx->params, block->type,
 				 block->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE ?
 				 NULL : block);
 	}
 }
 
-static int run_job(struct ipe *ipe, struct ipe_job *job)
+/* The frames that the engine has got share its time */
+static int set_load(struct ipe *ipe)
+{
+	u64 bytes = 0, cycles = 0;
+	int i, j;
+
+	scoped_guard(spinlock_irqsave, &ipe->lock) {
+		for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
+			struct ipe_job *jobs = ipe->contexts[i].jobs;
+
+			/* Those of a context follow each other */
+			for (j = 0; j < IPE_NUM_JOBS; j++) {
+				if (!jobs[j].busy || !jobs[j].cycles)
+					continue;
+				bytes += jobs[j].bytes;
+				cycles += jobs[j].cycles;
+				break;
+			}
+		}
+	}
+	return ipe_set_load(ipe, bytes, cycles);
+}
+
+static int run_job(struct ipe_context *ctx, struct ipe_job *job)
 {
 	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
-	bool temporal = ipe->io.images[IPE_IN_REF_FULL].format;
-	unsigned int next = !ipe->last_reference;
+	bool temporal = ctx->io.images[IPE_IN_REF_FULL].format;
+	unsigned int next = !ctx->last_reference;
+	struct ipe *ipe = ctx->ipe;
 	struct ipe_packet_memory mem = {};
 	int i, ret;
 
@@ -418,10 +487,10 @@ static int run_job(struct ipe *ipe, struct ipe_job *job)
 							      0);
 	if (temporal) {
 		mem.images[IPE_IN_REF_FULL] =
-			ipe->references_dma[ipe->last_reference];
-		mem.images[IPE_OUT_REF_FULL] = ipe->references_dma[next];
+			ctx->references_dma[ctx->last_reference];
+		mem.images[IPE_OUT_REF_FULL] = ctx->references_dma[next];
 	}
-	input_layout(ipe, reduced);
+	input_layout(ctx, reduced);
 	for (i = 0; i < TITAN_PYRAMID_REDUCED; i++) {
 		static const enum ipe_image images[] = {
 			IPE_IN_FULL, IPE_IN_REF_FULL, IPE_OUT_REF_FULL
@@ -434,42 +503,87 @@ static int run_job(struct ipe *ipe, struct ipe_job *job)
 				mem.images[images[j]] + reduced[i].offset;
 	}
 	mem.packet = job->packet_dma;
-	mem.programs = job->packet_dma + ipe->packet_size;
-	mem.programs_size = ipe_stripe_programs_size(&ipe->io);
+	mem.programs = job->packet_dma + ctx->packet_size;
+	mem.programs_size = ipe_stripe_programs_size(&ctx->io);
 	mem.scratch = job->scratch_dma;
-	mem.scratch_size = ipe->scratch_size;
+	mem.scratch_size = ctx->scratch_size;
 
-	ipe_packet_init(job->packet, &ipe->io);
+	ipe_packet_init(job->packet, &ctx->io);
 	if (job->buffers[IPE_NODE_PARAMS])
-		ipe_params_apply(&ipe->params, job->packet, job->packet_dma,
-				 &ipe->io, job->cookie,
-				 READ_ONCE(ipe->reference_valid));
-	ret = ipe_packet_finish(job->packet, ipe->stripe_work, &ipe->io, &mem,
+		ipe_params_apply(&ctx->params, job->packet, job->packet_dma,
+				 &ctx->io, job->cookie,
+				 READ_ONCE(ctx->reference_valid));
+	ret = ipe_packet_finish(job->packet, ipe->stripe_work, &ctx->io, &mem,
 				2, job->cookie);
 	if (ret)
 		return ret;
 
 	/* Empirical share of the time that the cores spend on pixels */
-	ret = ipe_set_load(ipe, buffer_bytes(ipe, job),
-			   div_u64((u64)le32_to_cpu(job->packet->stripes.pixels) *
-				   180, 146));
+	job->bytes = buffer_bytes(ctx, job);
+	job->cycles = div_u64((u64)le32_to_cpu(job->packet->stripes.pixels) *
+			      180, 146);
+	ret = set_load(ipe);
 	if (ret)
 		return ret;
 
 	/* An error of the frame takes this back */
-	ipe->last_reference = next;
-	WRITE_ONCE(ipe->reference_valid, temporal);
+	ctx->last_reference = next;
+	WRITE_ONCE(ctx->reference_valid, temporal);
 
 	job->start = ktime_get();
-	return ipe_hfi_frame(&ipe->hfi, ipe->handle, job->packet_dma,
+	return ipe_hfi_frame(&ipe->hfi, ctx->handle, job->packet_dma,
 			     job->cookie);
 }
 
-/* Start the firmware again and return the frames it still had */
+/* The frames that the engine still has are returned with an error */
+static void finish_all_jobs(struct ipe *ipe)
+{
+	int i, j;
+
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
+		struct ipe_job *jobs = ipe->contexts[i].jobs;
+
+		for (j = 0; j < IPE_NUM_JOBS; j++)
+			finish_job(ipe, &jobs[j], jobs[j].cookie,
+				   VB2_BUF_STATE_ERROR);
+	}
+}
+
+/* The engine works on the oldest frame. Returns NULL if there is none. */
+static struct ipe_context *find_culprit(struct ipe *ipe)
+{
+	struct ipe_context *culprit = NULL;
+	u32 oldest = 0;
+	int i, j;
+
+	guard(spinlock_irqsave)(&ipe->lock);
+
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
+		struct ipe_context *ctx = &ipe->contexts[i];
+
+		for (j = 0; j < IPE_NUM_JOBS; j++) {
+			struct ipe_job *job = &ctx->jobs[j];
+
+			if (!job->busy ||
+			    (culprit && (s32)(job->cookie - oldest) > 0))
+				continue;
+			culprit = ctx;
+			oldest = job->cookie;
+		}
+	}
+	return culprit;
+}
+
+/*
+ * Start the firmware again. All frames that it still had are lost, but only the
+ * context that has caused the failure counts it.
+ */
 static void recover(struct ipe *ipe)
 {
+	struct ipe_context *culprit;
 	ktime_t now = ktime_get();
-	bool broken;
+	ktime_t *last;
+	bool again;
 	int i, ret;
 
 	/* Runtime PM must not turn it off at the same time */
@@ -479,11 +593,15 @@ static void recover(struct ipe *ipe)
 	if (!READ_ONCE(ipe->failed))
 		goto out;
 
-	dev_err(ipe->dev, "restart of the firmware\n");
-	broken = ipe->last_restart &&
-		 ktime_ms_delta(now, ipe->last_restart) < RESTART_INTERVAL_MS;
-	ipe->last_restart = now;
-	ipe->configured = false;
+	culprit = ipe->culprit ?: find_culprit(ipe);
+	ipe->culprit = NULL;
+	dev_err(ipe->dev, "restart of the firmware, failure in %s\n",
+		culprit ? context_info[culprit->id].name : "no frame");
+	last = culprit ? &culprit->last_failure : &ipe->last_failure;
+	again = *last && ktime_ms_delta(now, *last) < RESTART_INTERVAL_MS;
+	*last = now;
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++)
+		ipe->contexts[i].configured = false;
 
 	/* Runtime PM thinks that it is off if the system has failed to resume it */
 	if (pm_runtime_status_suspended(ipe->dev))
@@ -492,79 +610,107 @@ static void recover(struct ipe *ipe)
 		ret = ipe_restart(ipe);
 
 	/* The cores use the buffers until they are reset */
-	for (i = 0; i < IPE_NUM_JOBS; i++)
-		finish_job(ipe, &ipe->jobs[i], ipe->jobs[i].cookie,
-			   VB2_BUF_STATE_ERROR);
+	finish_all_jobs(ipe);
 
 	if (ret < 0)
 		dev_err(ipe->dev, "restart fails: %d\n", ret);
-	if (ret < 0 || broken)
+	if (ret < 0 || (again && !culprit))
 		dev_err(ipe->dev, "too many failures, not used any more\n");
+	else if (again)
+		dev_err(ipe->dev, "too many failures, %s not used any more\n",
+			context_info[culprit->id].name);
 	scoped_guard(spinlock_irqsave, &ipe->lock) {
 		ipe->failed = false;
-		ipe->broken |= ret < 0 || broken;
+		ipe->broken |= ret < 0 || (again && !culprit);
+		if (again && culprit)
+			culprit->broken = true;
 	}
 out:
 	pm_runtime_mark_last_busy(ipe->dev);
 	pm_runtime_put_autosuspend(ipe->dev);
 }
 
+static bool is_broken(struct ipe_context *ctx)
+{
+	return READ_ONCE(ctx->ipe->broken) || READ_ONCE(ctx->broken);
+}
+
 /* Return what is queued to the nodes that stream */
-static void fail_buffers(struct ipe *ipe)
+static void fail_buffers(struct ipe_context *ctx)
 {
 	struct ipe_buffer *buf, *next;
 	LIST_HEAD(buffers);
 	int i;
 
-	scoped_guard(spinlock_irqsave, &ipe->lock)
+	scoped_guard(spinlock_irqsave, &ctx->ipe->lock)
 		for (i = 0; i < IPE_NUM_NODES; i++)
-			if (ipe->nodes[i].streaming)
-				list_splice_tail_init(&ipe->nodes[i].buffers,
+			if (ctx->nodes[i].streaming)
+				list_splice_tail_init(&ctx->nodes[i].buffers,
 						      &buffers);
 	list_for_each_entry_safe(buf, next, &buffers, list)
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 }
 
+/* Give the next frame of a context to the engine */
+static bool run_next_job(struct ipe_context *ctx)
+{
+	struct ipe_job *job = take_job(ctx);
+	struct ipe_image_format images[IPE_NUM_IMAGES];
+	struct ipe *ipe = ctx->ipe;
+	struct ipe_fw_config_io io;
+	bool changed;
+	int ret = 0;
+
+	if (!job)
+		return false;
+
+	if (job->buffers[IPE_NODE_PARAMS])
+		update_params(ctx, job->buffers[IPE_NODE_PARAMS]->params);
+	get_images(ctx, job, images);
+	ipe_packet_config_io(&io, images);
+	changed = !ctx->configured || memcmp(&io, &ctx->io, sizeof(io));
+	/* The temporal filter needs the result of the last job */
+	if (changed || io.images[IPE_IN_REF_FULL].format)
+		ret = wait_for_other_jobs(ctx, job);
+	if (!ret && changed) {
+		ret = configure(ctx, &io);
+		if (ipe->hfi.failed)
+			ipe->culprit = ctx;
+	}
+	if (!ret) {
+		mod_delayed_work(system_dfl_wq, &ipe->watchdog,
+				 msecs_to_jiffies(WATCHDOG_MS));
+		ret = run_job(ctx, job);
+	}
+	if (ret) {
+		dev_err_ratelimited(ipe->dev, "frame fails: %d\n", ret);
+		ctx->reference_valid = false;
+		finish_job(ipe, job, job->cookie, VB2_BUF_STATE_ERROR);
+		if (ipe->hfi.failed)
+			ipe_video_failed(ipe);
+	}
+	return true;
+}
+
 static void ipe_work(struct work_struct *work)
 {
 	struct ipe *ipe = container_of(work, struct ipe, work);
-	struct ipe_image_format images[IPE_NUM_IMAGES];
-	struct ipe_fw_config_io io;
-	struct ipe_job *job;
-	bool changed;
-	int ret;
+	bool more;
+	int i;
 
 	if (READ_ONCE(ipe->failed) && !READ_ONCE(ipe->suspended))
 		recover(ipe);
 
-	if (READ_ONCE(ipe->broken))
-		fail_buffers(ipe);
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++)
+		if (is_broken(&ipe->contexts[i]))
+			fail_buffers(&ipe->contexts[i]);
 
-	while ((job = take_job(ipe))) {
-		if (job->buffers[IPE_NODE_PARAMS])
-			update_params(ipe, job->buffers[IPE_NODE_PARAMS]->params);
-		get_images(ipe, job, images);
-		ipe_packet_config_io(&io, images);
-		ret = 0;
-		changed = !ipe->configured || memcmp(&io, &ipe->io, sizeof(io));
-		/* The temporal filter needs the result of the last job */
-		if (changed || io.images[IPE_IN_REF_FULL].format)
-			ret = wait_for_other_jobs(ipe, job);
-		if (!ret && changed)
-			ret = configure(ipe, &io);
-		if (!ret) {
-			mod_delayed_work(system_dfl_wq, &ipe->watchdog,
-					 msecs_to_jiffies(WATCHDOG_MS));
-			ret = run_job(ipe, job);
-		}
-		if (ret) {
-			dev_err_ratelimited(ipe->dev, "frame fails: %d\n", ret);
-			ipe->reference_valid = false;
-			finish_job(ipe, job, job->cookie, VB2_BUF_STATE_ERROR);
-			if (ipe->hfi.failed)
-				ipe_video_failed(ipe);
-		}
-	}
+	/* In turns, the live one first */
+	do {
+		more = false;
+		for (i = 0; i < IPE_NUM_CONTEXTS; i++)
+			more |= run_next_job(&ipe->contexts[i]);
+	} while (more);
 }
 
 static void ipe_watchdog(struct work_struct *work)
@@ -583,15 +729,17 @@ void ipe_video_frame_done(struct ipe *ipe, u32 cookie, int error)
 {
 	int i;
 
-	for (i = 0; i < IPE_NUM_JOBS; i++) {
-		struct ipe_job *job = &ipe->jobs[i];
+	for (i = 0; i < IPE_NUM_CONTEXTS * IPE_NUM_JOBS; i++) {
+		struct ipe_context *ctx = &ipe->contexts[i / IPE_NUM_JOBS];
+		struct ipe_job *job = &ctx->jobs[i % IPE_NUM_JOBS];
 
 		if (job->cookie != cookie)
 			continue;
-		dev_dbg(ipe->dev, "frame %u: %lld us, result %d\n", cookie,
+		dev_dbg(ipe->dev, "%s frame %u: %lld us, result %d\n",
+			context_info[ctx->id].name, cookie,
 			ktime_us_delta(ktime_get(), job->start), error);
 		if (error)
-			WRITE_ONCE(ipe->reference_valid, false);
+			WRITE_ONCE(ctx->reference_valid, false);
 		finish_job(ipe, job, cookie, error ? VB2_BUF_STATE_ERROR :
 			   VB2_BUF_STATE_DONE);
 	}
@@ -607,15 +755,20 @@ void ipe_video_failed(struct ipe *ipe)
 	queue_work(ipe->wq, &ipe->work);
 }
 
-/* No job is left. The references are large, do not keep them without a user */
+/* No job is left. The images are large, do not keep them without a user */
 void ipe_video_powered_off(struct ipe *ipe)
 {
+	int i;
+
 	/* The last interrupt may have started it again */
 	cancel_delayed_work_sync(&ipe->watchdog);
 	scoped_guard(spinlock_irqsave, &ipe->lock)
 		ipe->failed = false;
-	ipe->configured = false;
-	free_references(ipe);
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
+		ipe->contexts[i].configured = false;
+		free_scratch(&ipe->contexts[i]);
+		free_references(&ipe->contexts[i]);
+	}
 }
 
 void ipe_video_suspend(struct ipe *ipe)
@@ -632,12 +785,8 @@ void ipe_video_suspend(struct ipe *ipe)
 /* With @failed the work tries to start the firmware again */
 void ipe_video_resume(struct ipe *ipe, bool failed)
 {
-	int i;
-
 	/* The firmware has forgotten these */
-	for (i = 0; i < IPE_NUM_JOBS; i++)
-		finish_job(ipe, &ipe->jobs[i], ipe->jobs[i].cookie,
-			   VB2_BUF_STATE_ERROR);
+	finish_all_jobs(ipe);
 	scoped_guard(spinlock_irqsave, &ipe->lock) {
 		ipe->suspended = false;
 		ipe->failed = failed;
@@ -735,7 +884,7 @@ static int ipe_params_buf_prepare(struct vb2_buffer *vb)
 {
 	struct ipe_node *node = vb2_get_drv_priv(vb->vb2_queue);
 	struct ipe_buffer *buf = to_ipe_buffer(vb);
-	struct device *dev = node->ipe->dev;
+	struct device *dev = node->ctx->ipe->dev;
 	int ret;
 
 	ret = v4l2_isp_params_validate_buffer_size(dev, vb, PARAMS_SIZE);
@@ -756,9 +905,9 @@ static void ipe_buf_queue(struct vb2_buffer *vb)
 {
 	struct ipe_node *node = vb2_get_drv_priv(vb->vb2_queue);
 
-	scoped_guard(spinlock_irqsave, &node->ipe->lock)
+	scoped_guard(spinlock_irqsave, &node->ctx->ipe->lock)
 		list_add_tail(&to_ipe_buffer(vb)->list, &node->buffers);
-	queue_work(node->ipe->wq, &node->ipe->work);
+	queue_work(node->ctx->ipe->wq, &node->ctx->ipe->work);
 }
 
 static void return_buffers(struct ipe_node *node, enum vb2_buffer_state state)
@@ -766,7 +915,7 @@ static void return_buffers(struct ipe_node *node, enum vb2_buffer_state state)
 	struct ipe_buffer *buf, *next;
 	LIST_HEAD(buffers);
 
-	scoped_guard(spinlock_irqsave, &node->ipe->lock)
+	scoped_guard(spinlock_irqsave, &node->ctx->ipe->lock)
 		list_splice_init(&node->buffers, &buffers);
 	list_for_each_entry_safe(buf, next, &buffers, list)
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
@@ -775,11 +924,11 @@ static void return_buffers(struct ipe_node *node, enum vb2_buffer_state state)
 static int ipe_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct ipe_node *node = vb2_get_drv_priv(q);
-	struct ipe *ipe = node->ipe;
+	struct ipe_context *ctx = node->ctx;
+	struct ipe *ipe = ctx->ipe;
 	int ret;
 
-	ret = READ_ONCE(ipe->broken) ? -EIO :
-				       pm_runtime_resume_and_get(ipe->dev);
+	ret = is_broken(ctx) ? -EIO : pm_runtime_resume_and_get(ipe->dev);
 	if (ret) {
 		return_buffers(node, VB2_BUF_STATE_QUEUED);
 		return ret;
@@ -787,13 +936,13 @@ static int ipe_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (node->id == IPE_NODE_PARAMS) {
 		/* Nothing is left of the last user */
 		flush_work(&ipe->work);
-		ipe->params.enabled = 0;
-		ipe->reference_valid = false;
+		ctx->params.enabled = 0;
+		ctx->reference_valid = false;
 	}
 	scoped_guard(spinlock_irqsave, &ipe->lock) {
 		node->streaming = true;
 		if (node->id == IPE_NODE_INPUT)
-			ipe->sequence = 0;
+			ctx->sequence = 0;
 	}
 	queue_work(ipe->wq, &ipe->work);
 	return 0;
@@ -802,7 +951,8 @@ static int ipe_start_streaming(struct vb2_queue *q, unsigned int count)
 static void ipe_stop_streaming(struct vb2_queue *q)
 {
 	struct ipe_node *node = vb2_get_drv_priv(q);
-	struct ipe *ipe = node->ipe;
+	struct ipe_context *ctx = node->ctx;
+	struct ipe *ipe = ctx->ipe;
 
 	scoped_guard(spinlock_irqsave, &ipe->lock)
 		node->streaming = false;
@@ -934,7 +1084,7 @@ static int ipe_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	if (vb2_is_busy(&node->queue))
 		return -EBUSY;
 	/* Tell the user before the buffers get allocated */
-	if (READ_ONCE(node->ipe->broken))
+	if (is_broken(node->ctx))
 		return -EIO;
 	adjust_format(node, f);
 	node->format = *f;
@@ -1010,15 +1160,15 @@ static const struct v4l2_file_operations ipe_fops = {
  * Registration
  */
 
-static int init_node(struct ipe *ipe, enum ipe_node_id id)
+static int init_node(struct ipe_context *ctx, enum ipe_node_id id)
 {
 	bool output = node_info[id].output, params = id == IPE_NODE_PARAMS;
-	struct ipe_node *node = &ipe->nodes[id];
+	struct ipe_node *node = &ctx->nodes[id];
 	struct video_device *vdev = &node->vdev;
 	struct vb2_queue *q = &node->queue;
 	int ret;
 
-	node->ipe = ipe;
+	node->ctx = ctx;
 	node->id = id;
 	mutex_init(&node->lock);
 	INIT_LIST_HEAD(&node->buffers);
@@ -1039,15 +1189,15 @@ static int init_node(struct ipe *ipe, enum ipe_node_id id)
 	q->mem_ops = params ? &vb2_vmalloc_memops : &vb2_dma_contig_memops;
 	q->buf_struct_size = sizeof(struct ipe_buffer);
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
-	q->dev = ipe->dev;
+	q->dev = ctx->ipe->dev;
 	q->lock = &node->lock;
 	ret = vb2_queue_init(q);
 	if (ret)
 		return ret;
 
-	snprintf(vdev->name, sizeof(vdev->name), "%s-%s", IPE_NAME,
-		 node_info[id].name);
-	vdev->v4l2_dev = &ipe->v4l2_dev;
+	snprintf(vdev->name, sizeof(vdev->name), "%s-%s",
+		 context_info[ctx->id].name, node_info[id].name);
+	vdev->v4l2_dev = &ctx->v4l2_dev;
 	vdev->fops = &ipe_fops;
 	vdev->ioctl_ops = params ? &ipe_params_ioctl_ops : &ipe_ioctl_ops;
 	vdev->release = video_device_release_empty;
@@ -1069,11 +1219,11 @@ static int init_node(struct ipe *ipe, enum ipe_node_id id)
 		return ret;
 
 	if (output)
-		ret = media_create_pad_link(&vdev->entity, 0, &ipe->sd.entity,
+		ret = media_create_pad_link(&vdev->entity, 0, &ctx->sd.entity,
 					    id, MEDIA_LNK_FL_IMMUTABLE |
 					    MEDIA_LNK_FL_ENABLED);
 	else
-		ret = media_create_pad_link(&ipe->sd.entity, id, &vdev->entity,
+		ret = media_create_pad_link(&ctx->sd.entity, id, &vdev->entity,
 					    0, MEDIA_LNK_FL_IMMUTABLE |
 					    MEDIA_LNK_FL_ENABLED);
 	if (ret)
@@ -1084,9 +1234,81 @@ static int init_node(struct ipe *ipe, enum ipe_node_id id)
 static const struct v4l2_subdev_ops ipe_subdev_ops = {
 };
 
+static void unregister_context(struct ipe_context *ctx)
+{
+	int i;
+
+	media_device_unregister(&ctx->mdev);
+	for (i = IPE_NUM_NODES - 1; i >= 0; i--)
+		vb2_video_unregister_device(&ctx->nodes[i].vdev);
+	v4l2_device_unregister_subdev(&ctx->sd);
+	v4l2_device_unregister(&ctx->v4l2_dev);
+	media_device_cleanup(&ctx->mdev);
+}
+
+static int register_context(struct ipe *ipe, enum ipe_context_id id)
+{
+	struct ipe_context *ctx = &ipe->contexts[id];
+	const char *name = context_info[id].name;
+	int i, num = 0, ret;
+
+	ctx->ipe = ipe;
+	ctx->id = id;
+	for (i = 0; i < IPE_NUM_JOBS; i++) {
+		size_t offset = IPE_HFI_PACKETS +
+			(id * IPE_NUM_JOBS + i) * JOB_MEMORY;
+
+		ctx->jobs[i].packet = ipe->hfi.shared + offset;
+		ctx->jobs[i].packet_dma = ipe->hfi.shared_dma + offset;
+	}
+
+	ctx->mdev.dev = ipe->dev;
+	strscpy(ctx->mdev.model, name, sizeof(ctx->mdev.model));
+	media_device_init(&ctx->mdev);
+	ctx->v4l2_dev.mdev = &ctx->mdev;
+	ret = v4l2_device_register(ipe->dev, &ctx->v4l2_dev);
+	if (ret)
+		goto err_media;
+
+	v4l2_subdev_init(&ctx->sd, &ipe_subdev_ops);
+	ctx->sd.owner = THIS_MODULE;
+	ctx->sd.dev = ipe->dev;
+	ctx->sd.entity.function = MEDIA_ENT_F_PROC_VIDEO_ISP;
+	strscpy(ctx->sd.name, name, sizeof(ctx->sd.name));
+	for (i = 0; i < IPE_NUM_NODES; i++)
+		ctx->pads[i].flags = node_info[i].output ? MEDIA_PAD_FL_SINK :
+							   MEDIA_PAD_FL_SOURCE;
+	ret = media_entity_pads_init(&ctx->sd.entity, IPE_NUM_NODES, ctx->pads);
+	if (ret)
+		goto err_v4l2;
+	ret = v4l2_device_register_subdev(&ctx->v4l2_dev, &ctx->sd);
+	if (ret)
+		goto err_v4l2;
+
+	for (num = 0; num < IPE_NUM_NODES; num++) {
+		ret = init_node(ctx, num);
+		if (ret)
+			goto err_nodes;
+	}
+	ret = media_device_register(&ctx->mdev);
+	if (ret)
+		goto err_nodes;
+	return 0;
+
+err_nodes:
+	while (--num >= 0)
+		vb2_video_unregister_device(&ctx->nodes[num].vdev);
+	v4l2_device_unregister_subdev(&ctx->sd);
+err_v4l2:
+	v4l2_device_unregister(&ctx->v4l2_dev);
+err_media:
+	media_device_cleanup(&ctx->mdev);
+	return ret;
+}
+
 int ipe_video_init(struct ipe *ipe)
 {
-	int i, num = 0, ret;
+	int i, ret;
 
 	BUILD_BUG_ON(JOB_MEMORY < SZ_1M);
 
@@ -1098,12 +1320,6 @@ int ipe_video_init(struct ipe *ipe)
 	/* Room for CONFIG_IO in front of the packets */
 	ipe->io_shared = ipe->hfi.shared + IPE_HFI_PACKETS - SZ_4K;
 	ipe->io_dma = ipe->hfi.shared_dma + IPE_HFI_PACKETS - SZ_4K;
-	for (i = 0; i < IPE_NUM_JOBS; i++) {
-		size_t offset = IPE_HFI_PACKETS + i * JOB_MEMORY;
-
-		ipe->jobs[i].packet = ipe->hfi.shared + offset;
-		ipe->jobs[i].packet_dma = ipe->hfi.shared_dma + offset;
-	}
 	ipe->stripe_work = devm_kzalloc(ipe->dev, ipe_stripe_work_size(),
 					GFP_KERNEL);
 	if (!ipe->stripe_work)
@@ -1113,47 +1329,16 @@ int ipe_video_init(struct ipe *ipe)
 	if (!ipe->wq)
 		return -ENOMEM;
 
-	ipe->mdev.dev = ipe->dev;
-	strscpy(ipe->mdev.model, IPE_NAME, sizeof(ipe->mdev.model));
-	media_device_init(&ipe->mdev);
-	ipe->v4l2_dev.mdev = &ipe->mdev;
-	ret = v4l2_device_register(ipe->dev, &ipe->v4l2_dev);
-	if (ret)
-		goto err_media;
-
-	v4l2_subdev_init(&ipe->sd, &ipe_subdev_ops);
-	ipe->sd.owner = THIS_MODULE;
-	ipe->sd.dev = ipe->dev;
-	ipe->sd.entity.function = MEDIA_ENT_F_PROC_VIDEO_ISP;
-	strscpy(ipe->sd.name, IPE_NAME, sizeof(ipe->sd.name));
-	for (i = 0; i < IPE_NUM_NODES; i++)
-		ipe->pads[i].flags = node_info[i].output ? MEDIA_PAD_FL_SINK :
-							   MEDIA_PAD_FL_SOURCE;
-	ret = media_entity_pads_init(&ipe->sd.entity, IPE_NUM_NODES, ipe->pads);
-	if (ret)
-		goto err_v4l2;
-	ret = v4l2_device_register_subdev(&ipe->v4l2_dev, &ipe->sd);
-	if (ret)
-		goto err_v4l2;
-
-	for (num = 0; num < IPE_NUM_NODES; num++) {
-		ret = init_node(ipe, num);
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
+		ret = register_context(ipe, i);
 		if (ret)
-			goto err_nodes;
+			goto err_contexts;
 	}
-	ret = media_device_register(&ipe->mdev);
-	if (ret)
-		goto err_nodes;
 	return 0;
 
-err_nodes:
-	while (--num >= 0)
-		vb2_video_unregister_device(&ipe->nodes[num].vdev);
-	v4l2_device_unregister_subdev(&ipe->sd);
-err_v4l2:
-	v4l2_device_unregister(&ipe->v4l2_dev);
-err_media:
-	media_device_cleanup(&ipe->mdev);
+err_contexts:
+	while (--i >= 0)
+		unregister_context(&ipe->contexts[i]);
 	destroy_workqueue(ipe->wq);
 	return ret;
 }
@@ -1162,12 +1347,8 @@ void ipe_video_unregister(struct ipe *ipe)
 {
 	int i;
 
-	media_device_unregister(&ipe->mdev);
-	for (i = IPE_NUM_NODES - 1; i >= 0; i--)
-		vb2_video_unregister_device(&ipe->nodes[i].vdev);
-	v4l2_device_unregister_subdev(&ipe->sd);
-	v4l2_device_unregister(&ipe->v4l2_dev);
-	media_device_cleanup(&ipe->mdev);
+	for (i = IPE_NUM_CONTEXTS - 1; i >= 0; i--)
+		unregister_context(&ipe->contexts[i]);
 	/* Nothing may start the firmware again from here on */
 	ipe_video_suspend(ipe);
 }
@@ -1175,8 +1356,12 @@ void ipe_video_unregister(struct ipe *ipe)
 /* The interrupt uses the work, the engine has to be off */
 void ipe_video_cleanup(struct ipe *ipe)
 {
+	int i;
+
 	cancel_delayed_work_sync(&ipe->watchdog);
 	destroy_workqueue(ipe->wq);
-	free_scratch(ipe);
-	free_references(ipe);
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++) {
+		free_scratch(&ipe->contexts[i]);
+		free_references(&ipe->contexts[i]);
+	}
 }

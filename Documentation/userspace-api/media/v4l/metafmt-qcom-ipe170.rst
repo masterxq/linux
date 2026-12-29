@@ -19,6 +19,11 @@ needs to contain the blocks that change, they apply to this frame and the next
 ones. All blocks are off when the node starts to stream, and as long as it does
 not stream.
 
+There are two media devices with a set of nodes each, so that two streams with
+their own formats and parameters can share the engine. `qcom-ipe` is for live
+images. `qcom-ipe-offline` is for images that may take longer, like still images
+next to a preview. A live image waits for a single one of these at most.
+
 Qualcomm IPE 170 uAPI data types
 ================================
 

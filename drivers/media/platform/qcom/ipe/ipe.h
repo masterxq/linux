@@ -37,7 +37,7 @@ struct ipe_buffer {
 };
 
 struct ipe_node {
-	struct ipe *ipe;
+	struct ipe_context *ctx;
 	enum ipe_node_id id;
 	struct video_device vdev;
 	struct media_pad pad;
@@ -50,7 +50,7 @@ struct ipe_node {
 	bool streaming;
 };
 
-/* Frames that are given to the firmware at the same time */
+/* Jobs of a context */
 #define IPE_NUM_JOBS		3
 
 struct ipe_job {
@@ -66,6 +66,58 @@ struct ipe_job {
 	/* Images between the stages, for the cores only */
 	void *scratch;
 	dma_addr_t scratch_dma;
+	/* What the cores move and calculate */
+	u64 bytes;
+	u64 cycles;
+};
+
+/*
+ * A context has got nodes, formats, parameters and references of its own. They
+ * share the engine in turns, the live one first. The offline one only gets to
+ * have a single frame in the engine, so that a live frame never waits for more
+ * than that.
+ */
+enum ipe_context_id {
+	IPE_CONTEXT_LIVE,
+	IPE_CONTEXT_OFFLINE,
+	IPE_NUM_CONTEXTS
+};
+
+struct ipe_context {
+	struct ipe *ipe;
+	enum ipe_context_id id;
+
+	struct media_device mdev;
+	struct v4l2_device v4l2_dev;
+	struct v4l2_subdev sd;
+	struct media_pad pads[IPE_NUM_NODES];
+	struct ipe_node nodes[IPE_NUM_NODES];
+
+	/* These are protected by ipe->lock */
+	struct ipe_job jobs[IPE_NUM_JOBS];
+	unsigned int next_job;
+	u32 sequence;
+	/* Its frames have made the firmware fail too often, no jobs any more */
+	bool broken;
+	ktime_t last_failure;
+
+	/* All below is only used by the worker and while it can't run */
+	bool configured;
+	u32 handle;
+	struct ipe_fw_config_io io;
+	size_t scratch_size;
+	size_t packet_size;
+	struct ipe_params params;
+
+	/*
+	 * Results for the temporal filter of the next frame. The last frame has
+	 * written, or still writes, the one at last_reference.
+	 */
+	void *references[2];
+	dma_addr_t references_dma[2];
+	size_t reference_size;
+	unsigned int last_reference;
+	bool reference_valid;
 };
 
 struct ipe {
@@ -84,48 +136,28 @@ struct ipe {
 
 	struct ipe_hfi hfi;
 
-	struct media_device mdev;
-	struct v4l2_device v4l2_dev;
-	struct v4l2_subdev sd;
-	struct media_pad pads[IPE_NUM_NODES];
-	struct ipe_node nodes[IPE_NUM_NODES];
+	struct ipe_context contexts[IPE_NUM_CONTEXTS];
 
 	/* Protects the lists of buffers, the state of the nodes and jobs */
 	spinlock_t lock;
-	struct ipe_job jobs[IPE_NUM_JOBS];
-	unsigned int next_job;
 	u32 next_cookie;
-	u32 sequence;
 	bool suspended;
 	bool failed;
-	/* Failed too often, no jobs any more */
+	/* Can't be used any more */
 	bool broken;
-	ktime_t last_restart;
+	/* Last failure that did not belong to a frame */
+	ktime_t last_failure;
 	wait_queue_head_t idle;
 
 	/* All below is only used by the worker and while it can't run */
 	struct workqueue_struct *wq;
 	struct work_struct work;
 	struct delayed_work watchdog;
-	bool configured;
-	u32 handle;
-	struct ipe_fw_config_io io;
 	struct ipe_fw_config_io *io_shared;
 	u32 io_dma;
-	size_t scratch_size;
-	size_t packet_size;
 	struct ipe_stripe_work *stripe_work;
-	struct ipe_params params;
-
-	/*
-	 * Results for the temporal filter of the next frame. The last frame has
-	 * written, or still writes, the one at last_reference.
-	 */
-	void *references[2];
-	dma_addr_t references_dma[2];
-	size_t reference_size;
-	unsigned int last_reference;
-	bool reference_valid;
+	/* The firmware has failed when it was told about these formats */
+	struct ipe_context *culprit;
 };
 
 int ipe_video_init(struct ipe *ipe);
