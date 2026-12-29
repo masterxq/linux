@@ -1137,6 +1137,10 @@
 	dai@1 {
 		reg = <VOICEMMODE1>;
 	};
+
+	dai@2 {
+		reg = <VOICEMMODE2>;
+	};
 };
 
 &qupv3_id_1 {
@@ -1387,6 +1391,15 @@
 
 		codec {
 			sound-dai = <&wcn3990_sco 1>;
+		};
+	};
+
+	/* Last, so that the numbers of the other PCM devices stay the same */
+	voicemmode2-dai-link {
+		link-name = "VoiceMMode2";
+
+		cpu {
+			sound-dai = <&q6voicedai VOICEMMODE2>;
 		};
 	};
 };
