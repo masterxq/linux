@@ -25,7 +25,6 @@ struct smb_test {
 	int stuck_reg;
 	int vbus_uv;
 	unsigned int suspends;
-	unsigned int apsd_reruns;
 
 	struct i2c_adapter adapter;
 	struct smb_zone zones[4];
@@ -50,10 +49,6 @@ static int smb_test_reg_write(void *context, unsigned int reg, unsigned int val)
 	reg -= SMB_TEST_BASE;
 	if (reg == USBIN_CMD_IL && (val & USBIN_SUSPEND_BIT))
 		t->suspends++;
-	if (reg == CMD_APSD && (val & APSD_RERUN_BIT)) {
-		t->apsd_reruns++;
-		return 0;
-	}
 	if (reg != t->stuck_reg)
 		t->regs[reg] = val;
 	return 0;
@@ -164,6 +159,8 @@ static void smb_test_expect_unchanged(struct kunit *test)
 {
 	struct smb_test *t = test->priv;
 
+	/* Set until the source is unplugged, see smb_test_direct_source() */
+	t->regs[USBIN_ICL_OPTIONS] &= ~USBIN_MODE_CHG_BIT;
 	KUNIT_EXPECT_MEMEQ(test, t->regs, t->initial, sizeof(t->regs));
 }
 
@@ -196,7 +193,6 @@ static void smb_test_start_stop(struct kunit *test)
 	qcom_smbx_direct_charge_stop(psy);
 	smb_test_expect_unchanged(test);
 	KUNIT_EXPECT_EQ(test, t->suspends, 0);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 1);
 
 	/* Back to normal */
 	smb_status_change_work(&t->chip.status_change_work.work);
@@ -205,7 +201,8 @@ static void smb_test_start_stop(struct kunit *test)
 
 	/* A second stop is harmless */
 	qcom_smbx_direct_charge_stop(psy);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 1);
+	KUNIT_EXPECT_EQ(test, t->regs[USBIN_CURRENT_LIMIT_CFG],
+			DCP_CURRENT_UA / CURRENT_SCALE_FACTOR);
 }
 
 static int smb_test_get(struct smb_test *t, enum power_supply_property psp)
@@ -244,68 +241,60 @@ static void smb_test_properties(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, smb_test_get(t, POWER_SUPPLY_PROP_ONLINE), 0);
 }
 
-/* One run of the worker, @ms after the last start of APSD */
-static void smb_test_worker(struct smb_test *t, unsigned int ms)
+static void smb_test_worker(struct smb_test *t)
 {
 	struct smb_chip *chip = &t->chip;
 
 	cancel_delayed_work_sync(&chip->status_change_work);
-	chip->apsd_start = jiffies - msecs_to_jiffies(ms);
 	smb_status_change_work(&chip->status_change_work.work);
 	cancel_delayed_work_sync(&chip->status_change_work);
 }
 
-/* After direct charging the adapter first looks like an SDP */
-static void smb_test_apsd_retry(struct kunit *test)
+/* After direct charging the adapter looks like an SDP */
+static void smb_test_direct_source(struct kunit *test)
 {
 	struct smb_test *t = test->priv;
 	struct power_supply *psy = t->chip.chg_psy;
-	int i;
 
+	t->chip.dcp_current_ua = 1800000;
 	KUNIT_ASSERT_EQ(test, qcom_smbx_direct_charge_start(psy), 0);
 	t->regs[APSD_RESULT_STATUS] = SDP_CHARGER_BIT;
 	qcom_smbx_direct_charge_stop(psy);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 1);
+	smb_test_worker(t);
+	KUNIT_EXPECT_EQ(test, smb_test_get(t, POWER_SUPPLY_PROP_USB_TYPE),
+			POWER_SUPPLY_USB_TYPE_DCP);
+	KUNIT_EXPECT_EQ(test, t->regs[USBIN_CURRENT_LIMIT_CFG],
+			1800000 / CURRENT_SCALE_FACTOR);
+	KUNIT_EXPECT_EQ(test, t->regs[USBIN_ICL_OPTIONS],
+			USB51_MODE_BIT | USBIN_MODE_CHG_BIT);
 
-	/* The low limit in the meantime */
-	smb_test_worker(t, 1500);
-	smb_test_worker(t, 1500);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 1);
+	/* Not even with APSD still running */
+	t->regs[APSD_STATUS] = 0;
+	KUNIT_EXPECT_EQ(test, smb_test_get(t, POWER_SUPPLY_PROP_USB_TYPE),
+			POWER_SUPPLY_USB_TYPE_DCP);
+	t->regs[APSD_STATUS] = APSD_DTC_STATUS_DONE_BIT;
+
+	/* An edge without unplugging changes nothing */
+	smb_handle_usb_plugin(0, &t->chip);
+	KUNIT_EXPECT_EQ(test, smb_test_get(t, POWER_SUPPLY_PROP_USB_TYPE),
+			POWER_SUPPLY_USB_TYPE_DCP);
+
+	/* It may start again */
+	KUNIT_EXPECT_EQ(test, qcom_smbx_direct_charge_start(psy), 0);
+	qcom_smbx_direct_charge_stop(psy);
+
+	/* Another source is an SDP */
+	t->regs[INT_RT_STS] = 0;
+	smb_handle_usb_plugin(0, &t->chip);
+	KUNIT_EXPECT_EQ(test, t->regs[USBIN_ICL_OPTIONS], USB51_MODE_BIT);
+	t->regs[INT_RT_STS] = USBIN_PLUGIN_RT_STS_BIT;
+	smb_handle_usb_plugin(0, &t->chip);
+	smb_test_worker(t);
+	KUNIT_EXPECT_EQ(test, smb_test_get(t, POWER_SUPPLY_PROP_USB_TYPE),
+			POWER_SUPPLY_USB_TYPE_SDP);
 	KUNIT_EXPECT_EQ(test, t->regs[USBIN_CURRENT_LIMIT_CFG],
 			SDP_CURRENT_UA / CURRENT_SCALE_FACTOR);
-	smb_test_worker(t, DIRECT_APSD_RETRY_MS + 100);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 2);
-
-	t->regs[APSD_RESULT_STATUS] = DCP_CHARGER_BIT;
-	smb_test_worker(t, 1500);
-	KUNIT_EXPECT_EQ(test, t->regs[USBIN_CURRENT_LIMIT_CFG],
-			DCP_CURRENT_UA / CURRENT_SCALE_FACTOR);
-	t->regs[APSD_RESULT_STATUS] = SDP_CHARGER_BIT;
-	smb_test_worker(t, DIRECT_APSD_RETRY_MS + 100);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 2);
-
-	/* Not forever */
-	t->regs[APSD_RESULT_STATUS] = DCP_CHARGER_BIT;
-	KUNIT_ASSERT_EQ(test, qcom_smbx_direct_charge_start(psy), 0);
-	t->regs[APSD_RESULT_STATUS] = SDP_CHARGER_BIT;
-	qcom_smbx_direct_charge_stop(psy);
-	for (i = 0; i < 10; i++)
-		smb_test_worker(t, DIRECT_APSD_RETRY_MS + 100);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 3 + DIRECT_APSD_RETRIES);
-	KUNIT_EXPECT_EQ(test, t->regs[USBIN_CURRENT_LIMIT_CFG],
-			SDP_CURRENT_UA / CURRENT_SCALE_FACTOR);
-
-	/* Another source may well be an SDP */
-	t->regs[APSD_RESULT_STATUS] = DCP_CHARGER_BIT;
-	KUNIT_ASSERT_EQ(test, qcom_smbx_direct_charge_start(psy), 0);
-	t->regs[APSD_RESULT_STATUS] = SDP_CHARGER_BIT;
-	qcom_smbx_direct_charge_stop(psy);
-	smb_test_worker(t, 1500);
-	t->apsd_reruns = 0;
-	set_bit(SMB_EVENT_PLUGIN, &t->chip.events);
-	for (i = 0; i < 3; i++)
-		smb_test_worker(t, DIRECT_APSD_RETRY_MS + 100);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 0);
+	KUNIT_EXPECT_EQ(test, qcom_smbx_direct_charge_start(psy), -ENODEV);
 }
 
 static void smb_test_refuse(struct kunit *test)
@@ -402,14 +391,14 @@ static void smb_test_reverse_boost(struct kunit *test)
 	t->vbus_uv = 0;
 	qcom_smbx_direct_charge_stop(psy);
 	KUNIT_EXPECT_EQ(test, t->suspends, 1);
-	KUNIT_EXPECT_EQ(test, t->apsd_reruns, 1);
+	KUNIT_EXPECT_EQ(test, t->regs[USBIN_ICL_OPTIONS], USB51_MODE_BIT);
 	KUNIT_EXPECT_EQ(test, t->regs[CHARGING_ENABLE_CMD], CHARGING_ENABLE_CMD_BIT);
 }
 
 static struct kunit_case smb_test_cases[] = {
 	KUNIT_CASE(smb_test_start_stop),
 	KUNIT_CASE(smb_test_properties),
-	KUNIT_CASE(smb_test_apsd_retry),
+	KUNIT_CASE(smb_test_direct_source),
 	KUNIT_CASE(smb_test_refuse),
 	KUNIT_CASE(smb_test_check),
 	KUNIT_CASE(smb_test_rollback),

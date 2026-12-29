@@ -398,9 +398,6 @@
 /* ... and below which the port is taken as unplugged after it */
 #define DIRECT_VBUS_PRESENT_UV				2500000
 #define DIRECT_REVERSE_BOOST_SUSPEND_MS			1000
-/* ... and how often and when to look again for a source found to be an SDP */
-#define DIRECT_APSD_RETRIES				5
-#define DIRECT_APSD_RETRY_MS				3000
 /* clang-format on */
 
 enum smb_apsd_state {
@@ -411,7 +408,6 @@ enum smb_apsd_state {
 
 /* chip->events */
 #define SMB_EVENT_PLUGIN				0
-#define SMB_EVENT_DIRECT_END				1
 
 enum charger_status {
 	TRICKLE_CHARGE = 0,
@@ -515,7 +511,6 @@ static const struct smb_init_register smb_direct_charge_seq[] = {
  * @events:		Events for the worker (SMB_EVENT_*)
  * @apsd_state:		APSD progress since the last plug event
  * @apsd_start:		Start of the current APSD wait, in jiffies
- * @apsd_retries:	Further APSD runs for a source found to be an SDP
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -545,6 +540,8 @@ static const struct smb_init_register smb_direct_charge_seq[] = {
  *			registers of smb_direct_charge_seq, the charge limits and
  *			the input current limit alone. Written under @guard_lock.
  * @direct_saved:	Registers of smb_direct_charge_seq before direct charging
+ * @direct_source:	The attached source has charged the battery directly. It is
+ *			a DCP then, whatever APSD finds.
  */
 struct smb_chip {
 	struct device *dev;
@@ -558,7 +555,6 @@ struct smb_chip {
 	unsigned long events;
 	enum smb_apsd_state apsd_state;
 	unsigned long apsd_start;
-	unsigned int apsd_retries;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -590,6 +586,7 @@ struct smb_chip {
 
 	bool direct_charge;
 	u8 direct_saved[ARRAY_SIZE(smb_direct_charge_seq)];
+	bool direct_source;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -649,6 +646,11 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 	if (!usb_online) {
 		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		return rc;
+	}
+
+	if (READ_ONCE(chip->direct_source)) {
+		*val = POWER_SUPPLY_USB_TYPE_DCP;
+		return 0;
 	}
 
 	rc = regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd_stat);
@@ -795,36 +797,43 @@ static bool smb_apsd_wait(struct smb_chip *chip)
 	return true;
 }
 
-/*
- * An adapter that has just charged the battery directly is no SDP, but it can
- * take some time to look like a dedicated charger again. Returns true if APSD
- * has been restarted.
- */
-static bool smb_apsd_retry(struct smb_chip *chip, int charger_type)
+/* The Type-C port knows it best, VBUS can be away for a moment */
+static bool smb_source_attached(struct smb_chip *chip)
 {
-	unsigned long next = chip->apsd_start +
-			     msecs_to_jiffies(DIRECT_APSD_RETRY_MS);
+	union power_supply_propval val;
+	int present;
 
-	if (charger_type != POWER_SUPPLY_USB_TYPE_SDP)
-		chip->apsd_retries = 0;
-	if (!chip->apsd_retries)
-		return false;
+	if (!power_supply_get_property_from_supplier(chip->chg_psy,
+						     POWER_SUPPLY_PROP_ONLINE,
+						     &val))
+		return val.intval;
 
-	if (time_before(jiffies, next)) {
-		schedule_delayed_work(&chip->status_change_work, next - jiffies);
-		return false;
-	}
+	return !smb_get_prop_usb_present(chip, &present) && present;
+}
 
-	dev_dbg(chip->dev, "SDP after direct charging, rerunning APSD\n");
-	chip->apsd_retries--;
-	chip->apsd_state = SMB_APSD_WAIT;
-	chip->apsd_start = jiffies;
-	regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-			   APSD_RERUN_BIT, APSD_RERUN_BIT);
-	schedule_delayed_work(&chip->status_change_work,
-			      msecs_to_jiffies(APSD_POLL_MS));
+/*
+ * An adapter that has charged the battery directly does not have to look like a
+ * dedicated charger to APSD afterwards. The hardware does not go beyond the
+ * limit of an SDP then, unless it is told to use the configured one.
+ */
+static void smb_set_direct_source(struct smb_chip *chip, bool direct)
+{
+	int rc;
 
-	return true;
+	WRITE_ONCE(chip->direct_source, direct);
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
+				USBIN_MODE_CHG_BIT,
+				direct ? USBIN_MODE_CHG_BIT : 0);
+	if (rc < 0)
+		dev_err(chip->dev, "Couldn't set the input current mode: %d\n",
+			rc);
+}
+
+/* The next source may well be an SDP */
+static void smb_check_direct_source(struct smb_chip *chip)
+{
+	if (READ_ONCE(chip->direct_source) && !smb_source_attached(chip))
+		smb_set_direct_source(chip, false);
 }
 
 /*
@@ -899,8 +908,9 @@ static unsigned int smb_input_current_limit(struct smb_chip *chip,
 		if (!legacy && typec_ua >= TYPEC_3A_CURRENT_UA)
 			return TYPEC_3A_CURRENT_UA;
 		regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &apsd);
-		return apsd & DCP_CHARGER_BIT ? chip->dcp_current_ua :
-						DCP_CURRENT_UA;
+		if (READ_ONCE(chip->direct_source) || apsd & DCP_CHARGER_BIT)
+			return chip->dcp_current_ua;
+		return DCP_CURRENT_UA;
 	case POWER_SUPPLY_USB_TYPE_SDP:
 	default:
 		return SDP_CURRENT_UA;
@@ -1474,12 +1484,6 @@ static void smb_status_change_work(struct work_struct *work)
 	if (test_and_clear_bit(SMB_EVENT_PLUGIN, &chip->events)) {
 		chip->apsd_state = SMB_APSD_WAIT;
 		chip->apsd_start = jiffies;
-		chip->apsd_retries = 0;
-	}
-	if (test_and_clear_bit(SMB_EVENT_DIRECT_END, &chip->events)) {
-		chip->apsd_state = SMB_APSD_WAIT;
-		chip->apsd_start = jiffies;
-		chip->apsd_retries = DIRECT_APSD_RETRIES;
 	}
 
 	/* The end of direct charging queues the worker again */
@@ -1499,8 +1503,6 @@ static void smb_status_change_work(struct work_struct *work)
 		dev_err(chip->dev, "get charger type failed: %d\n", rc);
 		return;
 	}
-	if (smb_apsd_retry(chip, charger_type))
-		return;
 
 	current_ua = smb_input_current_limit(chip, charger_type);
 	dev_dbg(chip->dev, "input current limit %u uA\n", current_ua);
@@ -1957,7 +1959,6 @@ void qcom_smbx_direct_charge_stop(struct power_supply *psy)
 {
 	struct smb_chip *chip = smb_chip_from_psy(psy);
 	int num = ARRAY_SIZE(smb_direct_charge_seq);
-	int present;
 
 	if (!chip || !READ_ONCE(chip->direct_charge))
 		return;
@@ -1972,18 +1973,13 @@ void qcom_smbx_direct_charge_stop(struct power_supply *psy)
 	scoped_guard(mutex, &chip->guard_lock) {
 		smb_direct_charge_restore(chip, num);
 		WRITE_ONCE(chip->direct_charge, false);
-
-		/*
-		 * The data lines were not connected to this charger, so what it
-		 * may have detected in the meantime is worthless.
-		 */
-		if (!smb_get_prop_usb_present(chip, &present) && present)
-			regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
-					   APSD_RERUN_BIT, APSD_RERUN_BIT);
 	}
 
+	/* In this order: it may be unplugged right now */
+	smb_set_direct_source(chip, true);
+	smb_check_direct_source(chip);
+
 	smb_guard_kick(chip);
-	set_bit(SMB_EVENT_DIRECT_END, &chip->events);
 	power_supply_changed(chip->chg_psy);
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
@@ -2017,6 +2013,7 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 {
 	struct smb_chip *chip = data;
 
+	smb_check_direct_source(chip);
 	set_bit(SMB_EVENT_PLUGIN, &chip->events);
 	/* Stay awake until the source is known and the battery checked */
 	pm_wakeup_dev_event(chip->dev, SMB_PLUGIN_AWAKE_MS, false);
@@ -2065,6 +2062,9 @@ static void smb_external_power_changed(struct power_supply *psy)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
+	/* A supplier can call this while the power supply registers */
+	if (READ_ONCE(chip->chg_psy))
+		smb_check_direct_source(chip);
 	mod_delayed_work(system_percpu_wq, &chip->status_change_work, 0);
 }
 
