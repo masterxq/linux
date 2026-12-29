@@ -1923,6 +1923,32 @@ static u32 isp_scaler_phase_cfg(u32 in_dim, u32 out_dim)
 	return (reso << 28) | ((u32)step & 0x0fffffff);
 }
 
+static void isp_scale_dim(struct vfe170_isp *isp, u32 reg, u32 in, u32 out)
+{
+	isp_write(isp, reg + SCALE_SIZE, FIELD_PREP(SCALE_SIZE_IN, in - 1) |
+		  FIELD_PREP(SCALE_SIZE_OUT, out - 1));
+	isp_write(isp, reg + SCALE_PHASE, isp_scaler_phase_cfg(in, out));
+	isp_write(isp, reg + SCALE_STRIPE_0, 0);
+	isp_write(isp, reg + SCALE_STRIPE_1, 0);
+	isp_write(isp, reg + SCALE_PAD, in - 1);
+}
+
+/* Scale luma, and chroma to half the size */
+static void isp_scale(struct vfe170_isp *isp, u32 base,
+		      const struct v4l2_mbus_framefmt *in,
+		      const struct v4l2_rect *out)
+{
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		u32 reg = base + i * SCALE_CHROMA;
+
+		isp_write(isp, reg + SCALE_CFG, SCALE_CFG_H_EN | SCALE_CFG_V_EN);
+		isp_scale_dim(isp, reg + SCALE_H, in->width, out->width >> i);
+		isp_scale_dim(isp, reg + SCALE_V, in->height, out->height >> i);
+	}
+}
+
 static void isp_decode_bayer(u32 mbus_code, u32 *pattern, u32 *demux_even,
 			     u32 *demux_odd)
 {
@@ -2030,11 +2056,6 @@ static void isp_configure_output(struct vfe170_isp *isp)
 static void isp_configure(struct vfe170_isp *isp)
 {
 	const struct v4l2_mbus_framefmt *sink = isp_input(isp);
-	const struct v4l2_rect *compose = &isp->line->compose;
-	u32 in_w = sink->width;
-	u32 in_h = sink->height;
-	u32 out_w = compose->width;
-	u32 out_h = compose->height;
 	u32 pattern, demux_even, demux_odd;
 	unsigned int i;
 
@@ -2058,7 +2079,7 @@ static void isp_configure(struct vfe170_isp *isp)
 		  STATS_EN_BHIST | STATS_EN_BF);
 	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
 	isp_write(isp, VFE_MODULE_ZOOM_EN,
-		  ZOOM_EN_CST | ZOOM_EN_SCALE_VID | ZOOM_EN_CROP_VID |
+		  ZOOM_EN_CST | ZOOM_EN_SCALE_FULL |
 		  (isp_format(isp) == V4L2_PIX_FMT_QCOM_P010_DS ?
 		   ZOOM_EN_DS(0) | ZOOM_EN_DS(1) : 0));
 	isp_write(isp, VFE_CORE_CFG, pattern);
@@ -2090,39 +2111,7 @@ static void isp_configure(struct vfe170_isp *isp)
 	for (i = 0; i < 6; i++)
 		isp_write(isp, VFE_STATS_BF_SCALE(i), 0);
 
-	/* Scaler, separate for luma and for the chroma at half the size */
-	isp_write(isp, VFE_SCALE_VID_Y_CFG, 0x00000003);
-	isp_write(isp, VFE_SCALE_VID_Y_H_IMAGE_SIZE_CFG,
-		  ((out_w - 1) << 16) | (in_w - 1));
-	isp_write(isp, VFE_SCALE_VID_Y_H_PHASE_CFG,
-		  isp_scaler_phase_cfg(in_w, out_w));
-	isp_write(isp, VFE_SCALE_VID_Y_H_STRIPE_CFG_0, 0);
-	isp_write(isp, VFE_SCALE_VID_Y_H_STRIPE_CFG_1, 0);
-	isp_write(isp, VFE_SCALE_VID_Y_H_PAD_CFG, in_w - 1);
-	isp_write(isp, VFE_SCALE_VID_Y_V_IMAGE_SIZE_CFG,
-		  ((out_h - 1) << 16) | (in_h - 1));
-	isp_write(isp, VFE_SCALE_VID_Y_V_PHASE_CFG,
-		  isp_scaler_phase_cfg(in_h, out_h));
-	isp_write(isp, VFE_SCALE_VID_Y_V_STRIPE_CFG_0, 0);
-	isp_write(isp, VFE_SCALE_VID_Y_V_STRIPE_CFG_1, 0);
-	isp_write(isp, VFE_SCALE_VID_Y_V_PAD_CFG, in_h - 1);
-
-	isp_write(isp, VFE_SCALE_VID_C_CFG, 0x00000003);
-	isp_write(isp, VFE_SCALE_VID_C_H_IMAGE_SIZE_CFG,
-		  (((out_w / 2) - 1) << 16) | (in_w - 1));
-	isp_write(isp, VFE_SCALE_VID_C_H_PHASE_CFG,
-		  isp_scaler_phase_cfg(in_w, out_w / 2));
-	isp_write(isp, VFE_SCALE_VID_C_H_STRIPE_CFG_0, 0);
-	isp_write(isp, VFE_SCALE_VID_C_H_STRIPE_CFG_1, 0);
-	isp_write(isp, VFE_SCALE_VID_C_H_PAD_CFG, in_w - 1);
-	isp_write(isp, VFE_SCALE_VID_C_V_IMAGE_SIZE_CFG,
-		  (((out_h / 2) - 1) << 16) | (in_h - 1));
-	isp_write(isp, VFE_SCALE_VID_C_V_PHASE_CFG,
-		  isp_scaler_phase_cfg(in_h, out_h / 2));
-	isp_write(isp, VFE_SCALE_VID_C_V_STRIPE_CFG_0, 0);
-	isp_write(isp, VFE_SCALE_VID_C_V_STRIPE_CFG_1, 0);
-	isp_write(isp, VFE_SCALE_VID_C_V_PAD_CFG, in_h - 1);
-
+	isp_scale(isp, VFE_FULL_SCALE, sink, &isp->line->compose);
 	isp_configure_output(isp);
 }
 

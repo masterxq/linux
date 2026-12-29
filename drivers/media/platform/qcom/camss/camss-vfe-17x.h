@@ -58,8 +58,8 @@
 #define		COLOR_EN_RGB_LUT		BIT(3)
 #define VFE_MODULE_ZOOM_EN			(0x04c)
 #define		ZOOM_EN_CST			BIT(0)
-#define		ZOOM_EN_SCALE_VID		BIT(3)
-#define		ZOOM_EN_CROP_VID		BIT(4)
+/* Scalers of luma and chroma */
+#define		ZOOM_EN_SCALE_FULL		(BIT(3) | BIT(4))
 /* Scaler, crop and packer of the reduced images, 0 = 1/4, 1 = 1/16 */
 #define		ZOOM_EN_DS(n)			((BIT(10) | BIT(12) | BIT(14)) << (n))
 
@@ -253,29 +253,23 @@
 #define VFE_TONE_MAPPING_CFG			(0x794)
 #define VFE_RGBLUT_CFG				(0x798)
 
-#define VFE_SCALE_VID_Y_CFG			(0xa3c)
-#define VFE_SCALE_VID_Y_H_IMAGE_SIZE_CFG	(0xa40)
-#define VFE_SCALE_VID_Y_H_PHASE_CFG		(0xa44)
-#define VFE_SCALE_VID_Y_H_STRIPE_CFG_0		(0xa48)
-#define VFE_SCALE_VID_Y_H_STRIPE_CFG_1		(0xa4c)
-#define VFE_SCALE_VID_Y_H_PAD_CFG		(0xa50)
-#define VFE_SCALE_VID_Y_V_IMAGE_SIZE_CFG	(0xa54)
-#define VFE_SCALE_VID_Y_V_PHASE_CFG		(0xa58)
-#define VFE_SCALE_VID_Y_V_STRIPE_CFG_0		(0xa5c)
-#define VFE_SCALE_VID_Y_V_STRIPE_CFG_1		(0xa60)
-#define VFE_SCALE_VID_Y_V_PAD_CFG		(0xa64)
-
-#define VFE_SCALE_VID_C_CFG			(0xa68)
-#define VFE_SCALE_VID_C_H_IMAGE_SIZE_CFG	(0xa6c)
-#define VFE_SCALE_VID_C_H_PHASE_CFG		(0xa70)
-#define VFE_SCALE_VID_C_H_STRIPE_CFG_0		(0xa74)
-#define VFE_SCALE_VID_C_H_STRIPE_CFG_1		(0xa78)
-#define VFE_SCALE_VID_C_H_PAD_CFG		(0xa7c)
-#define VFE_SCALE_VID_C_V_IMAGE_SIZE_CFG	(0xa80)
-#define VFE_SCALE_VID_C_V_PHASE_CFG		(0xa84)
-#define VFE_SCALE_VID_C_V_STRIPE_CFG_0		(0xa88)
-#define VFE_SCALE_VID_C_V_STRIPE_CFG_1		(0xa8c)
-#define VFE_SCALE_VID_C_V_PAD_CFG		(0xa90)
+/* Scalers of the outputs, chroma follows luma */
+#define VFE_FULL_SCALE				(0xa3c)
+#define		SCALE_CHROMA			(0x2c)
+/* Registers relative to these */
+#define SCALE_CFG				(0x00)
+#define		SCALE_CFG_H_EN			BIT(0)
+#define		SCALE_CFG_V_EN			BIT(1)
+#define SCALE_H					(0x04)
+#define SCALE_V					(0x18)
+/* Registers relative to SCALE_H and SCALE_V */
+#define SCALE_SIZE				(0x00)
+#define		SCALE_SIZE_IN			GENMASK(13, 0)
+#define		SCALE_SIZE_OUT			GENMASK(29, 16)
+#define SCALE_PHASE				(0x04)
+#define SCALE_STRIPE_0				(0x08)
+#define SCALE_STRIPE_1				(0x0c)
+#define SCALE_PAD				(0x10)
 
 /*
  * Grid statistics. HDR_BE takes its input in front of the lens shading
