@@ -12,9 +12,12 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/slab.h>
 #include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
@@ -133,6 +136,14 @@
 /* Weights of the pixels that are binned, for the phase detection */
 #define IMX519_REG_PD_BINNING_H		CCI_REG8(0x3f4c)
 #define IMX519_REG_PD_BINNING_V		CCI_REG8(0x3f4d)
+
+/*
+ * Gains of the two kinds of phase detection pixels, a table of 10 x 7 bytes for
+ * each kind. They compensate that the two sides of the lens are shaded in a
+ * different way. The values belong to the module.
+ */
+#define IMX519_REG_PD_GAINS		0x7520
+#define IMX519_PD_GAINS_LEN		140
 
 #define IMX519_PD_DATA_TYPE		MIPI_CSI2_DT_USER_DEFINED(6)
 /* Room for the results, in lines of the image */
@@ -1203,6 +1214,11 @@ struct imx519 {
 	bool streaming;
 	bool common_regs_written;
 
+	/* Read with the first stream */
+	u8 pd_gains[IMX519_PD_GAINS_LEN];
+	bool pd_gains_read;
+	bool pd_gains_valid;
+
 	/* Current long exposure factor in use. Set through V4L2_CID_VBLANK */
 	unsigned int long_exp_shift;
 };
@@ -1783,6 +1799,60 @@ static int imx519_setup_phase_detection(struct imx519 *imx519)
 	return ret;
 }
 
+/*
+ * The EEPROM of the module has the table as the sensor takes it, followed by 1
+ * if it is valid and the sum of the table modulo 255.
+ */
+static int imx519_read_phase_gains(struct imx519 *imx519, struct device *dev)
+{
+	struct nvmem_cell *cell;
+	unsigned int i, sum = 0;
+	size_t len;
+	u8 *buf;
+
+	cell = nvmem_cell_get(dev, "phase-gains");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	if (len == IMX519_PD_GAINS_LEN + 2) {
+		for (i = 0; i < IMX519_PD_GAINS_LEN; i++)
+			sum += buf[i];
+		imx519->pd_gains_valid = buf[i] == 1 && buf[i + 1] == sum % 255;
+	}
+	if (imx519->pd_gains_valid)
+		memcpy(imx519->pd_gains, buf, IMX519_PD_GAINS_LEN);
+	kfree(buf);
+
+	return imx519->pd_gains_valid ? 0 : -EINVAL;
+}
+
+/* The sensor works without the gains, only the phase difference is less exact */
+static int imx519_set_phase_gains(struct imx519 *imx519)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
+	int ret;
+
+	if (!imx519->pd_gains_read) {
+		ret = imx519_read_phase_gains(imx519, &client->dev);
+		/* The EEPROM may not be there yet, or not answer once */
+		imx519->pd_gains_read = !ret || ret == -ENOENT || ret == -EINVAL;
+		if (ret && ret != -ENOENT)
+			dev_warn(&client->dev,
+				 "no gains for the phase detection: %d\n", ret);
+	}
+
+	if (!imx519->pd_gains_valid)
+		return 0;
+
+	return regmap_bulk_write(imx519->regmap, IMX519_REG_PD_GAINS,
+				 imx519->pd_gains, IMX519_PD_GAINS_LEN);
+}
+
 /* Start streaming */
 static int imx519_start_streaming(struct imx519 *imx519)
 {
@@ -1796,6 +1866,13 @@ static int imx519_start_streaming(struct imx519 *imx519)
 		if (ret) {
 			dev_err(&client->dev, "%s failed to set common settings\n",
 				__func__);
+			return ret;
+		}
+
+		ret = imx519_set_phase_gains(imx519);
+		if (ret) {
+			dev_err(&client->dev, "failed to set the phase gains: %d\n",
+				ret);
 			return ret;
 		}
 		imx519->common_regs_written = true;
