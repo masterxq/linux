@@ -14,6 +14,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kthread.h>
@@ -2483,6 +2484,9 @@ static void isp_stats_stop_streaming(struct vb2_queue *q)
 			 "VFE%u: statistics did not complete\n", isp->vfe->id);
 		vfe_abort(isp->vfe);
 	}
+
+	/* The interrupt handler may still have to return the last one */
+	synchronize_irq(isp->vfe->irq);
 
 	/* The image may have stopped in between and left some behind */
 	isp_stats_flush(node);

@@ -1538,6 +1538,9 @@ static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
 		if (ret < 0)
 			dev_err(vfe->camss->dev,
 				"Failed to disable vfe outputs\n");
+
+		/* The handler may still have to return a buffer it has taken */
+		synchronize_irq(vfe->irq);
 	}
 
 	return ret;
