@@ -274,13 +274,25 @@
 #define SCALE_PAD				(0x10)
 
 /*
- * Grid statistics. HDR_BE takes its input in front of the lens shading
- * correction, AWB_BG behind it.
+ * Inputs of the statistics. AWB_BG has none here, it is always behind the lens
+ * shading correction. What STATS_INPUT_FIXED does is not known. The fields of
+ * RS, CS, HDR_BHIST and IHIST are not tested, these blocks are not in use.
  */
 #define VFE_STATS_INPUT_CFG			(0xaac)
-#define		STATS_INPUT_BHIST_GAMMA		BIT(4)
+#define		STATS_INPUT_HDR_BE_FIELD	GENMASK(1, 0)	/* not tested */
+#define		STATS_INPUT_HDR_BE_CORRECTED	BIT(3)
+#define		STATS_INPUT_BHIST_UNIFORM	BIT(4)	/* bins of the same size */
 #define		STATS_INPUT_FIXED		BIT(6)
+#define		STATS_INPUT_RS_CHANNEL		BIT(8)
+#define		STATS_INPUT_RS_SHIFT		GENMASK(12, 9)
+#define		STATS_INPUT_CS_SHIFT		GENMASK(17, 14)
+#define		STATS_INPUT_HDR_BHIST_FIELD	GENMASK(19, 18)
+#define		STATS_INPUT_HDR_BHIST_CHANNEL	BIT(20)
 #define		STATS_INPUT_BHIST_CHANNEL	GENMASK(23, 21)
+#define		STATS_INPUT_IHIST_CHANNEL	GENMASK(25, 24)
+#define		STATS_INPUT_IHIST_SHIFT		GENMASK(31, 28)
+
+/* Grid statistics */
 #define VFE_STATS_HDR_BE			(0xab8)
 #define VFE_STATS_HDR_BE_Y_CFG			(0xc0c)
 #define VFE_STATS_HDR_BE_CFG			(0xc98)

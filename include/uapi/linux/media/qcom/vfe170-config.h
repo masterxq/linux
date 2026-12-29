@@ -9,8 +9,9 @@
  *
  * The statistics are taken at these points:
  *
- * - exposure: behind the channel gains. The samples still contain the black
- *   level and the lens shading.
+ * - exposure: behind the channel gains, so that the samples still contain the
+ *   black level and the lens shading. With VFE170_GRID_FL_CORRECTED where the
+ *   white balance statistics are taken.
  * - white balance and histogram: behind the lens shading correction, in front
  *   of the white balance gains
  * - focus: behind the noise reduction. Its settings have an influence on the
@@ -400,6 +401,13 @@ struct vfe170_params_color_conversion {
 
 #define VFE170_GRID_MAX_REGIONS		3072
 
+/*
+ * Flag in the header of VFE170_PARAMS_AE_STATS: take the samples behind the
+ * lens shading correction, with 14 instead of 13 bits. The header of
+ * VFE170_STATS_AE has the flag when its results were taken there.
+ */
+#define VFE170_GRID_FL_CORRECTED	(1U << V4L2_ISP_FL_DRIVER_FLAGS(0))
+
 /**
  * struct vfe170_grid - Regions of the grid statistics
  *
@@ -414,7 +422,8 @@ struct vfe170_params_color_conversion {
  *
  * The white balance statistics compare 14 bit samples and leave out all four
  * samples of a Bayer quad when one of them is outside of the limits. The
- * exposure statistics compare 13 bit samples, each one on its own.
+ * exposure statistics compare each sample on its own, 13 bits without and 14
+ * bits with VFE170_GRID_FL_CORRECTED.
  */
 struct vfe170_grid {
 	__u16 left;
@@ -639,8 +648,8 @@ enum vfe170_grid_channel {
  * struct vfe170_grid_region - Result of one region of the grid statistics
  *
  * @sum: Sum of the samples per channel, in the order of enum
- *	vfe170_grid_channel. White balance: 14 bit samples, exposure: 13 bit
- *	samples.
+ *	vfe170_grid_channel. The samples have 14 bits, those of the exposure
+ *	statistics without VFE170_GRID_FL_CORRECTED 13 bits.
  * @count: Number of samples in the sum
  */
 struct vfe170_grid_region {

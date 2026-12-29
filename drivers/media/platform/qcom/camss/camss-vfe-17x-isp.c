@@ -89,6 +89,7 @@ enum isp_block_state {
 /* Setup of the statistics as reported along with them */
 struct isp_stats_setup {
 	struct vfe170_grid grid[2];
+	u16 ae_flags;
 	struct vfe170_hist_config hist;
 	u32 num_focus;
 };
@@ -698,6 +699,13 @@ static void isp_grid_stats(struct vfe170_isp *isp, const struct vfe170_grid *gri
 	isp_set(isp, y_reg, 0);
 }
 
+/* Several statistics share the register */
+static void isp_stats_input(struct vfe170_isp *isp, u32 mask, u32 val)
+{
+	val |= isp->reg[VFE_STATS_INPUT_CFG / 4] & ~mask;
+	isp_set(isp, VFE_STATS_INPUT_CFG, val | STATS_INPUT_FIXED);
+}
+
 static void isp_awb_stats(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_grid_stats *cfg = block;
@@ -711,7 +719,12 @@ static void isp_ae_stats(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_grid_stats *cfg = block;
 
+	u16 flags = cfg->header.flags & VFE170_GRID_FL_CORRECTED;
+
 	isp->new_setup.grid[VFE170_STATS_AE] = cfg->grid;
+	isp->new_setup.ae_flags = flags;
+	isp_stats_input(isp, STATS_INPUT_HDR_BE_CORRECTED,
+			flags ? STATS_INPUT_HDR_BE_CORRECTED : 0);
 	isp_grid_stats(isp, &cfg->grid, VFE_STATS_HDR_BE, VFE_STATS_HDR_BE_CFG,
 		       VFE_STATS_HDR_BE_Y_CFG);
 }
@@ -726,8 +739,8 @@ static void isp_hist_stats(struct vfe170_isp *isp, const void *block)
 	isp_set(isp, VFE_STATS_BHIST_OFFSET, hist->top << 16 | hist->left);
 	isp_set(isp, VFE_STATS_BHIST_COUNT, (hist->height / 2 - 1) << 16 |
 		  (hist->width / 2 - 1));
-	isp_set(isp, VFE_STATS_INPUT_CFG, STATS_INPUT_FIXED |
-		  FIELD_PREP(STATS_INPUT_BHIST_CHANNEL, hist->channel));
+	isp_stats_input(isp, STATS_INPUT_BHIST_CHANNEL,
+			FIELD_PREP(STATS_INPUT_BHIST_CHANNEL, hist->channel));
 }
 
 static u32 isp_iir_pair(s16 lo, s16 hi)
@@ -1257,6 +1270,10 @@ static int isp_check_grid_stats(struct device *dev,
 	    (g->left | g->top | g->width | g->height) & 1)
 		return isp_invalid(dev, "region size");
 
+	if (block->flags & VFE170_GRID_FL_CORRECTED &&
+	    block->type != VFE170_PARAMS_AE_STATS)
+		return isp_invalid(dev, "input");
+
 	if (g->min_level > GENMASK(13, 0) || g->max_level > GENMASK(13, 0))
 		return isp_invalid(dev, "region level");
 
@@ -1777,6 +1794,7 @@ static void isp_stats_finish(struct vfe170_isp *isp, struct isp_stats_buffer *bu
 
 	layout->awb.grid = buf->setup.grid[VFE170_STATS_AWB];
 	layout->ae.grid = buf->setup.grid[VFE170_STATS_AE];
+	layout->ae.header.flags = buf->setup.ae_flags;
 	layout->hist.config = buf->setup.hist;
 	layout->focus.num_regions = buf->setup.num_focus;
 }
