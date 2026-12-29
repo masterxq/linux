@@ -2250,6 +2250,18 @@ bool vfe170_isp_is_last(struct vfe_line *line)
 }
 
 /*
+ * vfe170_isp_remove_output - Forget an output that does not run any more
+ * @line: Line of the output
+ *
+ * The first output that starts after the last one has been removed sets up the
+ * pipeline. Called with the output lock held.
+ */
+void vfe170_isp_remove_output(struct vfe_line *line)
+{
+	to_vfe(line)->isp->outputs &= ~BIT(line->id);
+}
+
+/*
  * vfe170_isp_disable - Turn off an output from the next frame on
  * @line: Line of the output
  *
@@ -2260,7 +2272,7 @@ void vfe170_isp_disable(struct vfe_line *line)
 	struct vfe170_isp *isp = to_vfe(line)->isp;
 	unsigned int i;
 
-	isp->outputs &= ~BIT(line->id);
+	vfe170_isp_remove_output(line);
 	if (isp->outputs) {
 		isp->zoom_en &= ~isp_output_enable_bits(isp, line);
 		isp_write(isp, VFE_MODULE_ZOOM_EN, isp->zoom_en);

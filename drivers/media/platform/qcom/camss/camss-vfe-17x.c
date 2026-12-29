@@ -534,8 +534,10 @@ static int vfe170_disable(struct vfe_line *line)
 	if (last)
 		vfe170_isp_stopped(vfe);
 
-	/* Number of the first frame after a system sleep */
 	spin_lock_irqsave(&vfe->output_lock, flags);
+	/* An output that has been stopped by vfe_abort() is still in use */
+	vfe170_isp_remove_output(line);
+	/* Number of the first frame after a system sleep */
 	line->output.sequence = vfe170_isp_sequence(vfe) + 1;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
