@@ -2521,6 +2521,9 @@ int vfe170_isp_start(struct vfe_line *line)
 	isp->streaming = true;
 	isp_stats_fill(isp);
 
+	/* Without any buffer yet, the first frame has to start all the same */
+	vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
+
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 	mutex_unlock(&isp->apply_lock);
 
