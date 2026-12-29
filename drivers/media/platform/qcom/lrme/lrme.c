@@ -339,7 +339,7 @@ static void lrme_run(struct lrme *lrme)
 		lrme_set_output(lrme, lrme->dst);
 		lrme_set_search(lrme);
 		lrme->deadline = jiffies + msecs_to_jiffies(WATCHDOG_MS);
-		mod_delayed_work(system_wq, &lrme->watchdog,
+		mod_delayed_work(system_dfl_wq, &lrme->watchdog,
 				 msecs_to_jiffies(WATCHDOG_MS));
 		/* Takes over the registers and starts */
 		writel(LRME_RD_CMD_GO, lrme->base + LRME_RD_CMD);
@@ -379,7 +379,7 @@ static irqreturn_t lrme_irq(int irq, void *data)
 					  LRME_TOP_VIOLATION_STATUS));
 		/* The reset has to sleep */
 		lrme->failed = true;
-		mod_delayed_work(system_wq, &lrme->watchdog, 0);
+		mod_delayed_work(system_dfl_wq, &lrme->watchdog, 0);
 		return IRQ_HANDLED;
 	}
 	if (wr0 & LRME_WR_IRQ_REG_UPDATE)
@@ -401,8 +401,8 @@ static void lrme_watchdog(struct work_struct *work)
 		if (!lrme->src)
 			return;
 		if (!lrme->failed && time_before(jiffies, lrme->deadline)) {
-			schedule_delayed_work(&lrme->watchdog,
-					      lrme->deadline - jiffies);
+			queue_delayed_work(system_dfl_wq, &lrme->watchdog,
+					   lrme->deadline - jiffies);
 			return;
 		}
 		lrme->failed = true;

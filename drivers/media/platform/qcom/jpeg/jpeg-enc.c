@@ -436,7 +436,7 @@ static void jenc_device_run(void *priv)
 	jenc->running = ctx;
 	jenc->failed = false;
 	jenc->deadline = jiffies + msecs_to_jiffies(WATCHDOG_MS);
-	mod_delayed_work(system_wq, &jenc->watchdog,
+	mod_delayed_work(system_dfl_wq, &jenc->watchdog,
 			 msecs_to_jiffies(WATCHDOG_MS));
 	jenc_start(jenc, ctx, &src->vb2_buf, &dst->vb2_buf);
 }
@@ -468,7 +468,7 @@ static irqreturn_t jenc_irq(int irq, void *data)
 			dev_err_ratelimited(jenc->dev, "error %#x\n", status);
 			/* The reset has to sleep */
 			jenc->failed = true;
-			mod_delayed_work(system_wq, &jenc->watchdog, 0);
+			mod_delayed_work(system_dfl_wq, &jenc->watchdog, 0);
 			return IRQ_HANDLED;
 		}
 		jenc->running = NULL;
