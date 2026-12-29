@@ -14,7 +14,6 @@
 #include <media/v4l2-dev.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
-#include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
 
 #include "bps-params.h"
@@ -35,6 +34,8 @@ enum ipe_node_id {
 struct ipe_buffer {
 	struct vb2_v4l2_buffer vb;
 	struct list_head list;
+	/* Address of the image for the hardware */
+	dma_addr_t address;
 	/* Copy of the parameters that user space can not change */
 	struct v4l2_isp_params_buffer *params;
 	/* Position in a sequence, for parameters of a context that blends */
@@ -92,7 +93,7 @@ struct ipe_job {
 /* Address of an image for the hardware */
 static inline u32 job_address(const struct ipe_job *job, enum ipe_node_id id)
 {
-	return vb2_dma_contig_plane_dma_addr(&job->buffers[id]->vb.vb2_buf, 0);
+	return job->buffers[id]->address;
 }
 
 /*

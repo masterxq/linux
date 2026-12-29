@@ -16,6 +16,7 @@
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-isp.h>
 #include <media/videobuf2-dma-contig.h>
+#include <media/videobuf2-dma-sg.h>
 #include <media/videobuf2-vmalloc.h>
 
 #include "ipe.h"
@@ -87,12 +88,14 @@ struct ipe_node_info {
 	unsigned int num_formats;
 	/* A frame does without it if no buffer is queued */
 	bool optional;
+	/* The processor reads the images, so they need cached memory */
+	bool cached;
 };
 
 static const struct ipe_node_info ipe_nodes[IPE_NUM_NODES] = {
 	[IPE_NODE_INPUT] = { "input", true, 1, 3 },
-	[IPE_NODE_OUTPUT0] = { "output0", false, 0, 2 },
-	[IPE_NODE_OUTPUT1] = { "output1", false, 0, 2 },
+	[IPE_NODE_OUTPUT0] = { "output0", false, 0, 2, .cached = true },
+	[IPE_NODE_OUTPUT1] = { "output1", false, 0, 2, .cached = true },
 	[IPE_NODE_PARAMS] = { "params", true },
 };
 
@@ -105,7 +108,7 @@ static const struct ipe_node_info blend_nodes[IPE_NUM_NODES] = {
 static const struct ipe_node_info bps_nodes[IPE_NUM_NODES] = {
 	[IPE_NODE_INPUT] = { "input", true, 4, 4 },
 	[IPE_NODE_OUTPUT0] = { "output", false, 3, 1 },
-	[IPE_NODE_OUTPUT1] = { "registration", false, 0, 1, true },
+	[IPE_NODE_OUTPUT1] = { "registration", false, 0, 1, true, true },
 	[IPE_NODE_PARAMS] = { "params", true },
 };
 
@@ -820,6 +823,24 @@ static int ipe_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
 	return 0;
 }
 
+static int ipe_buf_init(struct vb2_buffer *vb)
+{
+	struct ipe_buffer *buf = to_ipe_buffer(vb);
+	struct sg_table *sgt;
+
+	if (!node_info(vb2_get_drv_priv(vb->vb2_queue))->cached) {
+		buf->address = vb2_dma_contig_plane_dma_addr(vb, 0);
+		return 0;
+	}
+
+	/* The IOMMU joins the pages, the hardware only gets the start */
+	sgt = vb2_dma_sg_plane_desc(vb, 0);
+	if (sg_dma_len(sgt->sgl) < vb2_plane_size(vb, 0))
+		return -EINVAL;
+	buf->address = sg_dma_address(sgt->sgl);
+	return 0;
+}
+
 static int ipe_buf_prepare(struct vb2_buffer *vb)
 {
 	struct ipe_node *node = vb2_get_drv_priv(vb->vb2_queue);
@@ -974,6 +995,7 @@ static void ipe_stop_streaming(struct vb2_queue *q)
 
 static const struct vb2_ops ipe_queue_ops = {
 	.queue_setup = ipe_queue_setup,
+	.buf_init = ipe_buf_init,
 	.buf_prepare = ipe_buf_prepare,
 	.buf_out_validate = ipe_buf_out_validate,
 	.buf_queue = ipe_buf_queue,
@@ -1203,7 +1225,8 @@ static int init_node(struct ipe_context *ctx, enum ipe_node_id id,
 	q->io_modes = VB2_MMAP | VB2_DMABUF;
 	q->drv_priv = node;
 	q->ops = params ? &ipe_params_queue_ops : &ipe_queue_ops;
-	q->mem_ops = params ? &vb2_vmalloc_memops : &vb2_dma_contig_memops;
+	q->mem_ops = params ? &vb2_vmalloc_memops :
+		     info->cached ? &vb2_dma_sg_memops : &vb2_dma_contig_memops;
 	q->buf_struct_size = sizeof(struct ipe_buffer);
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	q->dev = ctx->ipe->dev;

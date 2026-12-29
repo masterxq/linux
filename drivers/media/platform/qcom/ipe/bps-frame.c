@@ -5,7 +5,6 @@
 
 #include <linux/math64.h>
 #include <media/v4l2-isp.h>
-#include <media/videobuf2-dma-contig.h>
 
 #include "bps-packet.h"
 #include "bps-stripe.h"

@@ -7,7 +7,6 @@
 #include <linux/math64.h>
 #include <linux/mm.h>
 #include <media/v4l2-isp.h>
-#include <media/videobuf2-dma-contig.h>
 
 #include "ipe.h"
 #include "ipe-stripe.h"
