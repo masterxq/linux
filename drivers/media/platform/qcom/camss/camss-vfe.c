@@ -865,8 +865,8 @@ static u64 vfe_frame_time(struct vfe_line *line, bool shortest)
 
 unsigned int vfe_drain_timeout(struct vfe_line *line)
 {
-	/* The frame in progress and two buffers, with a reserve */
-	return clamp_t(u64, div_u64(4 * vfe_frame_time(line, false), USEC_PER_MSEC),
+	/* The frame in progress, two buffers and a lost interrupt, with a reserve */
+	return clamp_t(u64, div_u64(6 * vfe_frame_time(line, false), USEC_PER_MSEC),
 		       VFE_DRAIN_TIMEOUT_MS, VFE_DRAIN_TIMEOUT_MAX_MS);
 }
 

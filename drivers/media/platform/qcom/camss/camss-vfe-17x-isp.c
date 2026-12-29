@@ -43,6 +43,8 @@
 
 /* Statistics buffers handed to the hardware in advance */
 #define ISP_STATS_ACTIVE		2
+/* Frames after which the hardware has used the buffers it was given, plus one */
+#define ISP_STATS_FRAMES		(ISP_STATS_ACTIVE + 2)
 
 /* Time for the statistics of the last frames to complete */
 
@@ -175,6 +177,13 @@ struct vfe170_isp {
 	s64 epoch_to_eof;
 
 	struct isp_stats_buffer *active[ISP_STATS_ACTIVE];
+	/* Frame in which the last buffer was handed over */
+	u32 fill_sequence;
+	/* The first active one if its frame is over and something is missing */
+	struct isp_stats_buffer *unfinished;
+	/* Out of step with the hardware, wait until it has no buffer left */
+	bool resync;
+	bool stopping;
 	struct completion drained;
 	struct isp_stats_setup setup;
 	struct isp_stats_setup next_setup;
@@ -1901,6 +1910,9 @@ static void isp_stats_fill(struct vfe170_isp *isp)
 {
 	unsigned int slot, i;
 
+	if (isp->resync || isp->stopping)
+		return;
+
 	for (slot = 0; slot < ISP_STATS_ACTIVE; slot++) {
 		struct isp_stats_buffer *buf;
 
@@ -1915,6 +1927,7 @@ static void isp_stats_fill(struct vfe170_isp *isp)
 		list_del(&buf->queue);
 		buf->done = 0;
 		isp->active[slot] = buf;
+		isp->fill_sequence = isp->sequence;
 
 		for (i = 0; i < ARRAY_SIZE(isp_stats_outputs); i++)
 			isp_write(isp, VFE_BUS_WM_IMAGE_ADDR(isp_stats_outputs[i].wm),
@@ -1922,6 +1935,56 @@ static void isp_stats_fill(struct vfe170_isp *isp)
 
 		isp->vfe->res->hw_ops->reg_update(isp->vfe, VFE_LINE_PIX);
 	}
+}
+
+/* Put the buffers of the hardware back in front of the pending ones */
+static void isp_stats_take_back(struct vfe170_isp *isp)
+{
+	int slot;
+
+	for (slot = ISP_STATS_ACTIVE - 1; slot >= 0; slot--) {
+		if (!isp->active[slot])
+			continue;
+
+		list_add(&isp->active[slot]->queue, &isp->stats.pending);
+		isp->active[slot] = NULL;
+	}
+	isp->unfinished = NULL;
+	isp->resync = false;
+}
+
+/*
+ * Get back in step with the hardware
+ *
+ * The write masters report their completion one by one, and a report can get
+ * lost: there is one status bit for each of them, two completions before the
+ * interrupt is handled look like one. All later reports of this write master
+ * would be taken for the buffer before then, and the last one would never be
+ * complete. A buffer that is only partly done when the next frame is underway
+ * tells that this has happened. There is no way to know what the write master
+ * has done, so do not give any more buffers to the hardware until it has used
+ * up all of them. That is the case after some frames.
+ *
+ * Called with the output lock held.
+ */
+static void isp_stats_recover(struct vfe170_isp *isp)
+{
+	if (isp->unfinished && !isp->resync) {
+		dev_dbg(isp->vfe->camss->dev,
+			"VFE%u: statistics incomplete before frame %u, got %#x of %#lx\n",
+			isp->vfe->id, isp->sequence, isp->unfinished->done,
+			ISP_STATS_ALL);
+		isp->resync = true;
+	}
+	isp->unfinished = NULL;
+
+	if (!isp->active[0] ||
+	    isp->sequence - isp->fill_sequence < ISP_STATS_FRAMES)
+		return;
+
+	isp_stats_take_back(isp);
+	if (!isp->streaming)
+		complete(&isp->drained);
 }
 
 /* Describe the statistics, the results are already in place */
@@ -1966,6 +2029,23 @@ u32 vfe170_isp_sequence(struct vfe_device *vfe)
 }
 
 /*
+ * vfe170_isp_isr_stats_over - Note whether the statistics are still incomplete
+ * @vfe: VFE device
+ *
+ * To be called with the start of a frame, before vfe170_isp_isr_stats_done():
+ * What has been reported by an earlier interrupt belongs to a frame before.
+ */
+void vfe170_isp_isr_stats_over(struct vfe_device *vfe)
+{
+	struct vfe170_isp *isp = vfe->isp;
+
+	spin_lock(&vfe->output_lock);
+	isp->unfinished = isp->active[0] && isp->active[0]->done ?
+			  isp->active[0] : NULL;
+	spin_unlock(&vfe->output_lock);
+}
+
+/*
  * vfe170_isp_isr_stats_done - Process finished statistics
  * @vfe: VFE device
  * @wms: Write masters that have finished
@@ -1996,14 +2076,24 @@ void vfe170_isp_isr_stats_done(struct vfe_device *vfe, u32 wms)
 		ready = isp->active[0];
 		isp->active[0] = isp->active[1];
 		isp->active[1] = NULL;
+		if (isp->unfinished == ready)
+			isp->unfinished = NULL;
 
-		ready->setup = isp->setup;
-		ready->vb.sequence = isp->sequence;
-		ready->vb.vb2_buf.timestamp = ktime_get_ns();
+		if (isp->resync) {
+			/* The parts may be of different frames */
+			list_add_tail(&ready->queue, &isp->stats.pending);
+			ready = NULL;
+			isp->resync = isp->active[0];
+		} else {
+			ready->setup = isp->setup;
+			ready->vb.sequence = isp->sequence;
+			ready->vb.vb2_buf.timestamp = ktime_get_ns();
+		}
 
-		if (isp->streaming)
+		/* Otherwise the next frame does it, see vfe170_isp_isr_epoch() */
+		if (isp->streaming && !isp_frame_is_over(isp))
 			isp_stats_fill(isp);
-		else if (!isp->active[0])
+		else if (!isp->streaming && !isp->active[0])
 			complete(&isp->drained);
 	}
 
@@ -2082,6 +2172,7 @@ void vfe170_isp_isr_epoch(struct vfe_device *vfe)
 		WRITE_ONCE(isp->frame_over, false);
 	isp->frame_ended = false;
 	isp->bank_free = true;
+	isp_stats_recover(isp);
 	if (!isp_frame_is_over(isp)) {
 		vfe_fill_output(&vfe->line[VFE_LINE_PIX]);
 		vfe_fill_output(&vfe->line[VFE_LINE_VIEW]);
@@ -2535,16 +2626,9 @@ void vfe170_isp_stopped(struct vfe_device *vfe)
 {
 	struct vfe170_isp *isp = vfe->isp;
 	unsigned long flags;
-	int slot;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
-	for (slot = ISP_STATS_ACTIVE - 1; slot >= 0; slot--) {
-		if (!isp->active[slot])
-			continue;
-
-		list_add(&isp->active[slot]->queue, &isp->stats.pending);
-		isp->active[slot] = NULL;
-	}
+	isp_stats_take_back(isp);
 	if (isp->params_buf)
 		list_add(&isp->params_buf->queue, &isp->params.pending);
 	isp->params_buf = NULL;
@@ -2738,6 +2822,16 @@ static bool isp_stats_idle(struct vfe170_isp *isp)
 	return idle;
 }
 
+/* Whether the hardware does not get any more buffers */
+static void isp_stats_set_stopping(struct vfe170_isp *isp, bool stopping)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&isp->vfe->output_lock, flags);
+	isp->stopping = stopping;
+	spin_unlock_irqrestore(&isp->vfe->output_lock, flags);
+}
+
 static void isp_stats_flush(struct isp_node *node)
 {
 	spinlock_t *lock = &node->isp->vfe->output_lock;
@@ -2761,6 +2855,7 @@ static void isp_stats_stop_streaming(struct vb2_queue *q)
 	struct vfe170_isp *isp = node->isp;
 	bool idle;
 
+	isp_stats_set_stopping(isp, true);
 	isp_stats_flush(node);
 
 	/* The image can go on, its next frames fill the buffers in use */
@@ -2776,8 +2871,9 @@ static void isp_stats_stop_streaming(struct vb2_queue *q)
 	/* The interrupt handler may still have to return the last one */
 	synchronize_irq(isp->vfe->irq);
 
-	/* The image may have stopped in between and left some behind */
+	/* Some may have been taken back in between */
 	isp_stats_flush(node);
+	isp_stats_set_stopping(isp, false);
 }
 
 static const struct vb2_ops isp_stats_queue_ops = {

@@ -413,6 +413,9 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 	/* A finished frame belongs in front of the start of the next one */
 	if (vfe_has_isp(vfe)) {
+		if (status0 & STATUS_0_CAMIF_SOF)
+			vfe170_isp_isr_stats_over(vfe);
+
 		if (vfe_bus_status[1] & STATUS1_WM_STATS)
 			vfe170_isp_isr_stats_done(vfe, vfe_bus_status[1]);
 
