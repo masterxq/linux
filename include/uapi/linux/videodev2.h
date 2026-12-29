@@ -821,6 +821,7 @@ struct v4l2_pix_format {
 #define V4L2_PIX_FMT_QC08C    v4l2_fourcc('Q', '0', '8', 'C') /* Qualcomm 8-bit compressed */
 #define V4L2_PIX_FMT_QC10C    v4l2_fourcc('Q', '1', '0', 'C') /* Qualcomm 10-bit compressed */
 #define V4L2_PIX_FMT_QCOM_P010_DS v4l2_fourcc('Q', 'P', 'D', 'S') /* Qualcomm P010 and two reduced images */
+#define V4L2_PIX_FMT_QCOM_P010_DS64 v4l2_fourcc('Q', 'P', 'D', '6') /* Qualcomm P010 and three reduced images */
 #define V4L2_PIX_FMT_AJPG     v4l2_fourcc('A', 'J', 'P', 'G') /* Aspeed JPEG */
 #define V4L2_PIX_FMT_HEXTILE  v4l2_fourcc('H', 'X', 'T', 'L') /* Hextile compressed */
 
@@ -906,6 +907,7 @@ struct v4l2_pix_format {
 #define V4L2_META_FMT_QCOM_VFE170_STATS	v4l2_fourcc('Q', 'V', '7', 'S') /* Qualcomm VFE 170 Statistics */
 #define V4L2_META_FMT_QCOM_IPE170_PARAMS	v4l2_fourcc('Q', 'I', '7', 'P') /* Qualcomm IPE 170 Parameters */
 #define V4L2_META_FMT_QCOM_LRME_VECTORS	v4l2_fourcc('Q', 'L', 'M', 'V') /* Qualcomm LRME Motion Vectors */
+#define V4L2_META_FMT_QCOM_BPS170_PARAMS	v4l2_fourcc('Q', 'B', '7', 'P') /* Qualcomm BPS 170 Parameters */
 
 #ifdef __KERNEL__
 /*

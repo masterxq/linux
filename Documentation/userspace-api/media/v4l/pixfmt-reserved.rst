@@ -274,6 +274,15 @@ please make a proposal on the linux-media mailing list.
         8 bytes hold 2x2 pixels, four luma and two chroma samples of 10 bits
         each. The bytes per line are the width times 4, rounded up to a multiple
         of 64.
+    * .. _V4L2-PIX-FMT-QCOM-P010-DS64:
+
+      - ``V4L2_PIX_FMT_QCOM_P010_DS64``
+      - 'QPD6'
+      - Image that the Bayer Processing Segment (BPS) of Qualcomm platforms
+        writes for the IPE. It is the same as
+        :ref:`V4L2_PIX_FMT_QCOM_P010_DS <V4L2-PIX-FMT-QCOM-P010-DS>` with a third
+        reduced image behind the others, which results from the second one in
+        the same way.
     * .. _V4L2-PIX-FMT-AJPG:
 
       - ``V4L2_PIX_FMT_AJPG``
