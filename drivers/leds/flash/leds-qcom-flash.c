@@ -273,6 +273,18 @@ static int qcom_flash_read_battery_limit(struct qcom_flash_data *flash_data, u32
 	if (IS_ERR_OR_NULL(psy))
 		return psy ? PTR_ERR(psy) : -ENODEV;
 
+	/*
+	 * A supply of the battery itself raises the voltage by the drop of several
+	 * amperes, carries the load of the device and may end at any time. Neither
+	 * the voltage without it nor the load is known then. The values may also
+	 * be from different moments: the gauge averages the current, and it may
+	 * have to leave its bus to the supply and return older values.
+	 */
+	if (power_supply_am_i_supplied(psy) > 0) {
+		power_supply_put(psy);
+		return -ENODATA;
+	}
+
 	rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &volt);
 	if (!rc)
 		rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &curr);
