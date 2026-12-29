@@ -4,7 +4,9 @@
  *
  * The line buffers of the BPS hold 448 pixels. The first pass turns the Bayer
  * image into the full YCbCr image and DS4, the second one reduces DS4 to DS16
- * and DS64. Each pass works in vertical stripes from right to left.
+ * and DS64. A scaler for any ratio can write one more image, that is meant for
+ * the registration of several frames. Each pass works in vertical stripes from
+ * right to left.
  *
  * As in ipe-stripe.c the range to fetch is first calculated backwards from the
  * wanted output, and then forwards again, to find out what each block really
@@ -19,12 +21,14 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/string.h>
 
 #include "bps-stripe.h"
 
-#define ONE		(1 << 21)
+#define FRAC_BITS	21
+#define ONE		(1 << FRAC_BITS)
 
 #define MAX_WIDTH	448
 /* No limit in the vertical direction */
@@ -34,6 +38,7 @@
 /* Width that is fetched for the last stripe, at the left edge */
 #define LAST_FETCH	200
 #define MAX_TRIES	8
+#define MAX_RATIO	64
 
 /* Length of the filters. Half of it is lost at each inner edge. */
 #define TAPS_DEFECTS	13
@@ -54,13 +59,25 @@ struct range {
 	int e;
 };
 
+/* Scaler of the image for the registration, the same for luma and chroma */
+struct ratio {
+	/* Input pixels for each output pixel, with FRAC_BITS */
+	u32 step;
+	int interp_reso;
+};
+
 /* One direction of a pass */
 struct axis {
 	int max;
 	int in;
 	int full;
 	int reduced;
+	/* 0 if there is no such image */
+	int reg;
+	struct ratio ratio;
+	const struct ipe_fw_scaler_rounding *rounding;
 	int al_full;
+	int al_reg;
 	/* The full image is smaller than the input */
 	bool reduce_full;
 	bool bayer;
@@ -77,11 +94,14 @@ struct axis {
 struct cursor {
 	int full;
 	int reduced;
+	int reg;
 	int full_width;
 	int reduced_width;
+	int reg_width;
 	/* Ends of the last stripe if it only fetches LAST_FETCH pixels */
 	int last_full;
 	int last_reduced;
+	int last_reg;
 };
 
 struct shading_start {
@@ -97,6 +117,10 @@ struct stripe {
 	bool right;
 	struct range full;
 	struct range reduced;
+	struct range reg;
+	/* Input and output of the scalers for luma and chroma */
+	struct range reg_in[2];
+	struct range reg_out[2];
 	struct range crop[BPS_NUM_CROPS];
 	int scaler_in;
 	int green;
@@ -211,6 +235,69 @@ static struct range twice(struct range r)
 	return (struct range){ 2 * r.a, 2 * r.e + 1 };
 }
 
+/* The scaler knows its position with a limited number of fractional bits */
+static int position(const struct ratio *f, u64 pos)
+{
+	return pos >> (FRAC_BITS - f->interp_reso);
+}
+
+static struct range ratio_back(const struct ratio *f, struct range r)
+{
+	u64 a = (u64)f->step * r.a, e = (u64)f->step * (r.e + 1);
+	int last = e >> FRAC_BITS;
+
+	if (f->step == ONE)
+		return r;
+	if (position(f, e) == last << f->interp_reso)
+		last--;
+	return (struct range){ a >> FRAC_BITS, last };
+}
+
+static struct range ratio_fwd(const struct ratio *f, struct range r)
+{
+	int a = div_u64((u64)r.a << FRAC_BITS, f->step);
+	int e = div_u64((u64)(r.e + 1) << FRAC_BITS, f->step);
+
+	if (f->step == ONE)
+		return r;
+	if (position(f, (u64)f->step * (a + 1)) <= r.a << f->interp_reso)
+		a++;
+	if (position(f, (u64)f->step * a) != r.a << f->interp_reso)
+		a++;
+	if (position(f, (u64)f->step * (e + 1)) <= (r.e + 1) << f->interp_reso)
+		e++;
+	return (struct range){ a, e - 1 };
+}
+
+/* Luma and chroma have to end up with the same pixels */
+static int reg_fwd(const struct axis *x, struct range r, int last,
+		   struct stripe *s)
+{
+	struct range luma = ratio_fwd(&x->ratio, r);
+	struct range chroma = twice(ratio_fwd(&x->ratio, half(r)));
+
+	luma.a = roundup(max(luma.a, chroma.a), 2);
+	luma.e = rounddown(min(luma.e, chroma.e) + 1, 2) - 1;
+	if (luma.e < luma.a)
+		return -EINVAL;
+
+	s->reg_in[0] = ratio_back(&x->ratio, luma);
+	s->reg_in[1] = ratio_back(&x->ratio, half(luma));
+	s->reg_out[0] = ratio_fwd(&x->ratio, s->reg_in[0]);
+	s->reg_out[1] = ratio_fwd(&x->ratio, s->reg_in[1]);
+	s->reg = align_range(twice(s->reg_out[1]), x->al_reg, last);
+
+	s->crop[BPS_CROP_PRE_REG_L].a = s->reg_in[0].a - r.a;
+	s->crop[BPS_CROP_PRE_REG_L].e = s->reg_in[0].e - r.a;
+	s->crop[BPS_CROP_PRE_REG_C].a = s->reg_in[1].a - r.a / 2;
+	s->crop[BPS_CROP_PRE_REG_C].e = s->reg_in[1].e - r.a / 2;
+	s->crop[BPS_CROP_REG_L].a = s->reg.a - s->reg_out[0].a;
+	s->crop[BPS_CROP_REG_L].e = s->reg.e - s->reg_out[0].a;
+	s->crop[BPS_CROP_REG_C].a = s->reg.a / 2 - s->reg_out[1].a;
+	s->crop[BPS_CROP_REG_C].e = s->reg.e / 2 - s->reg_out[1].a;
+	return 0;
+}
+
 static int stripe_back(const struct axis *x, const struct cursor *c,
 		       struct stripe *s)
 {
@@ -227,6 +314,18 @@ static int stripe_back(const struct axis *x, const struct cursor *c,
 	r = limit(r, x->max);
 	if (x->reduce_full)
 		r = limit(reduce_back(r), x->max);
+
+	if (x->reg) {
+		struct range reg, luma, chroma;
+
+		reg.e = c->reg;
+		reg.a = max(reg.e - c->reg_width + 1, 0);
+		luma = ratio_back(&x->ratio, reg);
+		chroma = twice(ratio_back(&x->ratio, half(reg)));
+		r.a = min3(r.a, luma.a, chroma.a);
+		r.e = max3(r.e, luma.e, chroma.e);
+		r = limit(r, x->max);
+	}
 
 	r = filter_back(r, x->k_noise);
 	if (x->bayer)
@@ -274,12 +373,12 @@ static int shading_start(int a, int size, const struct bps_fw_shading *sh,
 	return 2 * pos;
 }
 
-static void stripe_fwd(const struct axis *x, const struct bps_fw_settings *iq,
-		       const struct cursor *c, struct stripe *s)
+static int stripe_fwd(const struct axis *x, const struct bps_fw_settings *iq,
+		      const struct cursor *c, struct stripe *s)
 {
 	struct range r = s->fetch, reduced;
 	struct range *crop = s->crop;
-	int a0;
+	int a0, ret;
 
 	memset(crop, 0, sizeof(s->crop));
 	r = filter_fwd(r, x->k_defects, s);
@@ -316,6 +415,12 @@ static void stripe_fwd(const struct axis *x, const struct bps_fw_settings *iq,
 	r = filter_fwd(r, x->k_noise, s);
 	s->width = r.e - r.a + 1;
 
+	if (x->reg) {
+		ret = reg_fwd(x, r, c->reg, s);
+		if (ret)
+			return ret;
+	}
+
 	r = reduce_fwd(r, s, x->reduce_full, &crop[BPS_CROP_PRE_FULL_L],
 		       &crop[BPS_CROP_PRE_FULL_C]);
 	s->full = align_range(r, x->al_full, c->full);
@@ -342,17 +447,21 @@ static void stripe_fwd(const struct axis *x, const struct bps_fw_settings *iq,
 		crop[BPS_CROP_FULL_C] = half(crop[BPS_CROP_FULL_C]);
 		crop[BPS_CROP_REDUCED_C] = half(crop[BPS_CROP_REDUCED_C]);
 	}
+	return 0;
 }
 
-static void init_cursor(const struct axis *x, struct cursor *c)
+static int init_cursor(const struct axis *x, struct cursor *c)
 {
 	struct stripe s = { .left = true };
 	struct range r = { 0, LAST_FETCH - 1 }, unused;
+	int ret;
 
 	c->full = x->full - 1;
 	c->reduced = x->reduced - 1;
+	c->reg = x->reg - 1;
 	c->full_width = x->max;
 	c->reduced_width = x->max;
+	c->reg_width = x->max;
 
 	r = filter_fwd(r, x->k_defects, &s);
 	r = filter_fwd(r, x->k_green, &s);
@@ -360,10 +469,17 @@ static void init_cursor(const struct axis *x, struct cursor *c)
 	r = filter_fwd(r, x->k_demosaic, &s);
 	r.e = rounddown(r.e + 1, 2) - 1;
 	r = filter_fwd(r, x->k_noise, &s);
+	if (x->reg) {
+		ret = reg_fwd(x, r, c->reg, &s);
+		if (ret)
+			return ret;
+		c->last_reg = s.reg.e;
+	}
 	r = reduce_fwd(r, &s, x->reduce_full, &unused, &unused);
 	c->last_full = align_range(r, x->al_full, c->full).e;
 	r = reduce_fwd(r, &s, true, &unused, &unused);
 	c->last_reduced = align_range(r, align_out(IPE_FMT_PD10), c->reduced).e;
+	return 0;
 }
 
 static int next_stripe(const struct axis *x, const struct bps_fw_settings *iq,
@@ -376,20 +492,27 @@ static int next_stripe(const struct axis *x, const struct bps_fw_settings *iq,
 		ret = stripe_back(x, c, s);
 		if (ret)
 			return ret;
-		stripe_fwd(x, iq, c, s);
-		if ((!s->full.a && !s->reduced.a) ||
-		    s->full.a > c->last_full || s->reduced.a > c->last_reduced)
+		ret = stripe_fwd(x, iq, c, s);
+		if (ret)
+			return ret;
+		if ((!s->full.a && !s->reduced.a && !s->reg.a) ||
+		    s->full.a > c->last_full ||
+		    s->reduced.a > c->last_reduced ||
+		    (x->reg && s->reg.a > c->last_reg))
 			break;
 		c->full_width = clamp(c->full - c->last_full, 0, x->max);
 		c->reduced_width = max(c->reduced - c->last_reduced, 0);
+		c->reg_width = max(c->reg - c->last_reg, 0);
 	}
 	if (tries == MAX_TRIES)
 		return -EINVAL;
 
 	c->full = s->full.a - 1;
 	c->reduced = s->reduced.a - 1;
+	c->reg = s->reg.a - 1;
 	c->full_width = x->max;
 	c->reduced_width = x->max;
+	c->reg_width = x->max;
 	return 0;
 }
 
@@ -411,6 +534,26 @@ static u32 round_option(__le32 option, bool odd)
 	return odd && (v == 1 || v == 2) ? 3 - v : v;
 }
 
+static void put_ratio(struct ipe_fw_scaler *out, const struct ratio *f,
+		      struct range in, struct range wanted,
+		      const struct ipe_fw_scaler_rounding *rounding)
+{
+	bool odd = wanted.a % 2;
+
+	out->phase_init = cpu_to_le32((f->step * wanted.a) & (ONE - 1));
+	out->phase_step = cpu_to_le32(f->step);
+	out->enable = cpu_to_le16(1);
+	out->input = cpu_to_le16(in.e - in.a + 1);
+	out->output = cpu_to_le16(wanted.e - wanted.a + 1);
+	out->pixel_offset = cpu_to_le16((((u64)f->step * wanted.a) >> FRAC_BITS) -
+					in.a);
+	out->interp_reso = cpu_to_le16(f->interp_reso);
+	if (rounding) {
+		out->rounding_v = cpu_to_le16(round_option(rounding->v, odd));
+		out->rounding_h = cpu_to_le16(round_option(rounding->h, odd));
+	}
+}
+
 static void put_1d(struct bps_fw_1d *out, const struct axis *x,
 		   const struct stripe *s, const struct bps_fw_settings *iq)
 {
@@ -419,6 +562,13 @@ static void put_1d(struct bps_fw_1d *out, const struct axis *x,
 
 	for (i = 0; i < BPS_NUM_CROPS; i++)
 		put_range(&out->crop[i], s->crop[i].a, s->crop[i].e);
+
+	if (x->reg) {
+		put_ratio(&out->scaler[0], &x->ratio, s->reg_in[0],
+			  s->reg_out[0], NULL);
+		put_ratio(&out->scaler[1], &x->ratio, s->reg_in[1],
+			  s->reg_out[1], x->rounding);
+	}
 
 	/* Behind the demosaicing the chroma still has the size of the luma */
 	if (x->bayer) {
@@ -468,16 +618,17 @@ static void put_stripe(struct bps_fw_stripe *out, const struct axis *x,
 	put_range(&out->range[BPS_CLIENT_FETCH], h->fetch.a, h->fetch.e);
 	put_range(&out->range[BPS_CLIENT_REDUCED], h->reduced.a, h->reduced.e);
 	put_range(&out->range[BPS_CLIENT_FULL], h->full.a, h->full.e);
+	put_range(&out->range[BPS_CLIENT_REG], h->reg.a, h->reg.e);
 	out->left_edge = h->left;
 	out->right_edge = h->right;
 
 	put_1d(&out->h, x, h, iq);
 	for (i = 0; i < BPS_NUM_CROPS; i++)
 		out->crop_enable[i] = 1;
-	out->crop_enable[BPS_CROP_PRE_REG_L] = 0;
-	out->crop_enable[BPS_CROP_PRE_REG_C] = 0;
-	out->crop_enable[BPS_CROP_REG_L] = 0;
-	out->crop_enable[BPS_CROP_REG_C] = 0;
+	out->crop_enable[BPS_CROP_PRE_REG_L] = x->reg > 0;
+	out->crop_enable[BPS_CROP_PRE_REG_C] = x->reg > 0;
+	out->crop_enable[BPS_CROP_REG_L] = x->reg > 0;
+	out->crop_enable[BPS_CROP_REG_C] = x->reg > 0;
 	out->crop_enable[BPS_CROP_SHADING] = x->shading;
 
 	out->shading.cell_l = cpu_to_le16(h->shading.cell);
@@ -510,14 +661,17 @@ static void put_stripe(struct bps_fw_stripe *out, const struct axis *x,
 	out->qos_pixels = cpu_to_le32(h->width * v->width);
 }
 
-static void init_axis(struct axis *x, const struct bps_fw_config_io *io,
-		      const struct bps_fw_settings *iq, int pass, bool horizontal)
+static int init_axis(struct axis *x, const struct bps_fw_config_io *io,
+		     const struct bps_fw_settings *iq, int pass, bool horizontal)
 {
 	const struct ipe_fw_image *in = &io->images[pass ? BPS_OUT_DS4 : BPS_IN];
 	const struct ipe_fw_image *full =
 		&io->images[pass ? BPS_OUT_DS16 : BPS_OUT_FULL];
 	const struct ipe_fw_image *reduced =
 		&io->images[pass ? BPS_OUT_DS64 : BPS_OUT_DS4];
+	/* The second pass has no use for it, but the scaler stays on */
+	const struct ipe_fw_image *reg =
+		&io->images[pass ? BPS_OUT_DS16 : BPS_OUT_REG1];
 
 	memset(x, 0, sizeof(*x));
 	x->horizontal = horizontal;
@@ -527,10 +681,26 @@ static void init_axis(struct axis *x, const struct bps_fw_config_io *io,
 	x->reduced = val(horizontal ? reduced->width : reduced->height);
 	x->al_full = align_out(val(full->format));
 	x->reduce_full = pass;
-	x->bayer = !pass;
+	x->bayer = !pass && val(in->format) == BPS_FMT_BAYER_10P;
+	if (val(io->images[BPS_OUT_REG1].format) &&
+	    (!pass || val(io->images[BPS_IN].format) == BPS_FMT_BAYER_10P)) {
+		x->reg = val(horizontal ? reg->width : reg->height);
+		x->al_reg = align_out(val(io->images[BPS_OUT_REG1].format));
+		x->rounding = pass ? NULL : &iq->registration[0];
+		if (x->reg < 2 || x->reg > x->in ||
+		    x->in > MAX_RATIO * x->reg)
+			return -EINVAL;
+		x->ratio.step = div_u64((u64)x->in << FRAC_BITS, x->reg);
+		if (x->ratio.step <= 16 * ONE)
+			x->ratio.interp_reso = 3;
+		else if (x->ratio.step <= 32 * ONE)
+			x->ratio.interp_reso = 2;
+		else
+			x->ratio.interp_reso = 1;
+	}
 	/* All other blocks are only used in the first pass */
 	if (pass)
-		return;
+		return 0;
 
 	x->shading = val(iq->shading.enable);
 	if (val(iq->defects.enable) &&
@@ -553,6 +723,7 @@ static void init_axis(struct axis *x, const struct bps_fw_config_io *io,
 		else if (val(iq->noise.snr))
 			x->k_noise += 4 * val(iq->noise.skin_strength);
 	}
+	return 0;
 }
 
 static int do_pass(const struct bps_fw_config_io *io,
@@ -567,20 +738,31 @@ static int do_pass(const struct bps_fw_config_io *io,
 	struct cursor c;
 	int ret;
 
-	init_axis(&x, io, iq, pass, true);
-	init_axis(&y, io, iq, pass, false);
+	ret = init_axis(&x, io, iq, pass, true);
+	if (ret)
+		return ret;
+	ret = init_axis(&y, io, iq, pass, false);
+	if (ret)
+		return ret;
 
-	init_cursor(&y, &c);
+	ret = init_cursor(&y, &c);
+	if (ret)
+		return ret;
 	ret = stripe_back(&y, &c, &v);
 	if (ret)
 		return ret;
-	stripe_fwd(&y, iq, &c, &v);
+	ret = stripe_fwd(&y, iq, &c, &v);
+	if (ret)
+		return ret;
 	put_range(&p->lines[BPS_CLIENT_FETCH], v.fetch.a, v.fetch.e);
 	put_range(&p->lines[BPS_CLIENT_REDUCED], v.reduced.a, v.reduced.e);
 	put_range(&p->lines[BPS_CLIENT_FULL], v.full.a, v.full.e);
+	put_range(&p->lines[BPS_CLIENT_REG], v.reg.a, v.reg.e);
 	put_1d(&p->v, &y, &v, iq);
 
-	init_cursor(&x, &c);
+	ret = init_cursor(&x, &c);
+	if (ret)
+		return ret;
 	while (c.full >= 0 && c.reduced >= 0) {
 		if (n == max_stripes)
 			return -ENOSPC;
@@ -592,7 +774,7 @@ static int do_pass(const struct bps_fw_config_io *io,
 		pixels += h.width * v.width;
 	}
 	/* A part of the image would be missing */
-	if (c.full >= 0 || c.reduced >= 0)
+	if (c.full >= 0 || c.reduced >= 0 || c.reg >= 0)
 		return -EINVAL;
 
 	p->num_stripes = cpu_to_le16(n - first);
@@ -618,13 +800,19 @@ static unsigned int pass_max(const struct bps_fw_config_io *io, int pass)
 		&io->images[pass ? BPS_OUT_DS64 : BPS_OUT_DS4];
 	unsigned int width = pass ? 90 : 364;
 	unsigned int al = align_out(val(full->format));
-	unsigned int num;
+	unsigned int num, reg;
 
 	num = DIV_ROUND_UP(val(full->width), rounddown(width + 1 - al, al));
 	al = align_out(val(reduced->format));
 	width = rounddown((width + 3) / 4, 2);
-	return max(num, DIV_ROUND_UP(val(reduced->width),
-				     rounddown(width + 1 - al, al)));
+	num = max(num, DIV_ROUND_UP(val(reduced->width),
+				    rounddown(width + 1 - al, al)));
+	reg = val(io->images[BPS_OUT_REG1].width);
+	if (pass || !val(io->images[BPS_OUT_REG1].format))
+		return num;
+
+	width = rounddown(reg * 364 / val(io->images[BPS_IN].width) - 1, 2);
+	return max(num, DIV_ROUND_UP(reg, width));
 }
 
 /* Number of stripes that the output of bps_stripe_frame() needs room for */
