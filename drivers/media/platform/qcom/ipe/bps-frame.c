@@ -49,7 +49,7 @@ static void bps_frame_get_io(struct ipe_context *ctx, struct ipe_job *job,
 	bool yuv = in->pixelformat == V4L2_PIX_FMT_QCOM_PD10;
 	struct ipe_image_format images[BPS_NUM_IMAGES] = {
 		[BPS_IN] = {
-			.format = yuv ? IPE_FMT_PD10 : BPS_FMT_BAYER_10P,
+			.format = yuv ? (u32)IPE_FMT_PD10 : BPS_FMT_BAYER_10P,
 			.width = in->width,
 			.height = in->height,
 			.stride = in->plane_fmt[0].bytesperline,

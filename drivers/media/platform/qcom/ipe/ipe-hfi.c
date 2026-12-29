@@ -271,6 +271,7 @@ static void print_log(struct ipe_hfi *hfi)
 
 		buf.text[sizeof(buf.text) - 1] = 0;
 		strim(text);
+		hfi->ops->log(hfi->priv, text);
 		if (debug_firmware)
 			dev_info(hfi->dev, "firmware: %s\n", text);
 		else

@@ -475,6 +475,7 @@ static int run_job(struct ipe_context *ctx, struct ipe_job *job)
 	if (ret)
 		return ret;
 
+	ipe_record_frame(ctx, job);
 	job->start = ktime_get();
 	return ipe_hfi_frame(&ipe->hfi, context_info[ctx->id].stream,
 			     ctx->handle, job->packet_dma, job->cookie);
@@ -696,6 +697,7 @@ void ipe_video_frame_done(struct ipe *ipe, u32 cookie, int error)
 		dev_dbg(ipe->dev, "%s frame %u: %lld us, result %d\n",
 			context_info[ctx->id].name, cookie,
 			ktime_us_delta(ktime_get(), job->start), error);
+		ipe_record_done(ctx, job, error);
 		if (error)
 			WRITE_ONCE(ctx->reference_valid, false);
 		else if (request_next_pass(ipe, job, cookie))

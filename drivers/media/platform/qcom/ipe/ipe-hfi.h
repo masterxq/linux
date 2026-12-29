@@ -24,6 +24,8 @@ struct ipe_hfi_ops {
 	void (*frame_done)(void *priv, u32 cookie, int error);
 	/* The firmware has failed and has to be started again */
 	void (*crashed)(void *priv);
+	/* A line of its log. Called from the interrupt thread. */
+	void (*log)(void *priv, const char *text);
 };
 
 struct ipe_hfi {

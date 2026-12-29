@@ -255,9 +255,15 @@ static void hfi_crashed(void *priv)
 	ipe_video_failed(priv);
 }
 
+static void hfi_log(void *priv, const char *text)
+{
+	ipe_record_log(priv, text);
+}
+
 static const struct ipe_hfi_ops hfi_ops = {
 	.frame_done = hfi_frame_done,
 	.crashed = hfi_crashed,
+	.log = hfi_log,
 };
 
 static int ipe_runtime_resume(struct device *dev)
@@ -412,6 +418,7 @@ static int ipe_probe(struct platform_device *pdev)
 	ret = ipe_hfi_init(&ipe->hfi, dev, csr, irq, firmware, &hfi_ops, ipe);
 	if (ret)
 		return ret;
+	ipe_record_init(ipe);
 
 	pm_runtime_set_autosuspend_delay(dev, 500);
 	pm_runtime_use_autosuspend(dev);
@@ -425,6 +432,7 @@ static int ipe_probe(struct platform_device *pdev)
 err_pm:
 	pm_runtime_dont_use_autosuspend(dev);
 	pm_runtime_disable(dev);
+	ipe_record_cleanup(ipe);
 	ipe_hfi_cleanup(&ipe->hfi);
 	return ret;
 }
@@ -439,6 +447,7 @@ static void ipe_remove(struct platform_device *pdev)
 	if (!pm_runtime_status_suspended(ipe->dev))
 		ipe_power_off(ipe);
 	ipe_video_cleanup(ipe);
+	ipe_record_cleanup(ipe);
 	ipe_hfi_cleanup(&ipe->hfi);
 }
 

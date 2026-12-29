@@ -191,6 +191,41 @@ struct ipe_context {
 	bool reference_valid;
 };
 
+/* What ipe-record.c gives to user space for debugging, native byte order */
+#define IPE_RECORD_MAGIC	'K'
+
+enum ipe_record_type {
+	/* Followed by CONFIG_IO, the packet and the programs, as the firmware gets them */
+	IPE_RECORD_FRAME,
+	IPE_RECORD_DONE,
+	/* Followed by a line of the log of the firmware */
+	IPE_RECORD_LOG,
+};
+
+struct ipe_record_header {
+	u32 magic;
+	u32 sequence;
+	/* Bytes behind this field */
+	u32 size;
+
+	u32 type;
+	u32 context;
+	u32 cookie;
+	u32 pass;
+	s32 error;
+	/* Address of the packet, the programs follow it */
+	u32 packet_dma;
+	u32 io_size;
+	u32 packet_size;
+	/* Records since the start that there was no space for */
+	u32 lost;
+	u64 time;
+	/* Of the image in the input */
+	u64 timestamp;
+};
+
+struct ipe_record;
+
 struct ipe {
 	struct device *dev;
 	void __iomem *cpas;
@@ -231,6 +266,8 @@ struct ipe {
 	struct ipe_stripe_work *stripe_work;
 	/* The firmware has failed when it was told about these formats */
 	struct ipe_context *culprit;
+
+	struct ipe_record *record;
 };
 
 int ipe_video_init(struct ipe *ipe);
@@ -249,5 +286,11 @@ int ipe_set_load(struct ipe *ipe, const struct ipe_load *ipe_load,
 		 const struct ipe_load *bps_load);
 
 void ipe_frame_free(struct ipe_context *ctx);
+
+void ipe_record_init(struct ipe *ipe);
+void ipe_record_cleanup(struct ipe *ipe);
+void ipe_record_frame(struct ipe_context *ctx, const struct ipe_job *job);
+void ipe_record_done(struct ipe_context *ctx, const struct ipe_job *job, int error);
+void ipe_record_log(struct ipe *ipe, const char *text);
 
 #endif
