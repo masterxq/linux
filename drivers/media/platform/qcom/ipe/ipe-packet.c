@@ -74,6 +74,12 @@ static void set_warp(struct ipe_fw_warp *warp, const struct ipe_fw_image *in)
 
 	warp->zoom.full_width = in->width;
 	warp->zoom.full_height = in->height;
+	/*
+	 * The firmware also warps the smaller images if their size is rounded
+	 * up. Without this, the points that this adds get the colour below and
+	 * the noise reduction spreads it into the right and lower edge.
+	 */
+	warp->invalid_interpolate = cpu_to_le32(1);
 	warp->invalid_cb = cpu_to_le32(512);
 	warp->invalid_cr = cpu_to_le32(512);
 	warp->output_8bit = cpu_to_le32(1);
