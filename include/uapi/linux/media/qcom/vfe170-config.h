@@ -14,6 +14,9 @@
  *   white balance statistics are taken.
  * - white balance and histogram: behind the lens shading correction, in front
  *   of the white balance gains
+ * - shading, colour histogram and row sums: in front of the white balance
+ *   gains. Whether that is behind the lens shading correction as well is not
+ *   confirmed.
  * - focus: behind the noise reduction. Its settings have an influence on the
  *   sharpness and should not change while results are compared.
  *
@@ -69,6 +72,10 @@ enum vfe170_channel {
  * @VFE170_PARAMS_HIST_STATS: struct vfe170_params_hist_stats
  * @VFE170_PARAMS_FOCUS_STATS: struct vfe170_params_focus_stats
  * @VFE170_PARAMS_TONE_MAPPING: struct vfe170_params_tone_mapping
+ * @VFE170_PARAMS_SHADING_STATS: struct vfe170_params_grid_stats, up to
+ *	VFE170_SHADING_MAX_REGIONS
+ * @VFE170_PARAMS_COLOR_HIST_STATS: struct vfe170_params_color_hist_stats
+ * @VFE170_PARAMS_ROW_STATS: struct vfe170_params_row_stats
  *
  * A block stays in effect until another one of its type is queued. A block
  * with the V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag restores the state at stream
@@ -92,6 +99,9 @@ enum vfe170_params_block_type {
 	VFE170_PARAMS_HIST_STATS,
 	VFE170_PARAMS_FOCUS_STATS,
 	VFE170_PARAMS_TONE_MAPPING,
+	VFE170_PARAMS_SHADING_STATS,
+	VFE170_PARAMS_COLOR_HIST_STATS,
+	VFE170_PARAMS_ROW_STATS,
 };
 
 #define VFE170_LIN_KNEES	8
@@ -400,6 +410,7 @@ struct vfe170_params_color_conversion {
 } __attribute__((aligned(8)));
 
 #define VFE170_GRID_MAX_REGIONS		3072
+#define VFE170_SHADING_MAX_REGIONS	1024
 
 /*
  * Flag in the header of VFE170_PARAMS_AE_STATS: take the samples behind the
@@ -422,8 +433,9 @@ struct vfe170_params_color_conversion {
  *
  * The white balance statistics compare 14 bit samples and leave out all four
  * samples of a Bayer quad when one of them is outside of the limits. The
- * exposure statistics compare each sample on its own, 13 bits without and 14
- * bits with VFE170_GRID_FL_CORRECTED.
+ * shading statistics have 14 bit limits as well. The exposure statistics
+ * compare each sample on its own, 13 bits without and 14 bits with
+ * VFE170_GRID_FL_CORRECTED.
  */
 struct vfe170_grid {
 	__u16 left;
@@ -439,8 +451,10 @@ struct vfe170_grid {
 /**
  * struct vfe170_params_grid_stats - Setup of the grid statistics
  *
- * @header: Block header, type VFE170_PARAMS_AWB_STATS or VFE170_PARAMS_AE_STATS
- * @grid: Regions, not more than VFE170_GRID_MAX_REGIONS
+ * @header: Block header, type VFE170_PARAMS_AWB_STATS, VFE170_PARAMS_AE_STATS
+ *	or VFE170_PARAMS_SHADING_STATS
+ * @grid: Regions, not more than VFE170_GRID_MAX_REGIONS or
+ *	VFE170_SHADING_MAX_REGIONS
  */
 struct vfe170_params_grid_stats {
 	struct v4l2_isp_block_header header;
@@ -492,6 +506,88 @@ struct vfe170_hist_config {
 struct vfe170_params_hist_stats {
 	struct v4l2_isp_block_header header;
 	struct vfe170_hist_config config;
+} __attribute__((aligned(8)));
+
+/**
+ * enum vfe170_color_hist_green - Green pixels in the colour histogram
+ *
+ * @VFE170_COLOR_HIST_GR: Green in the lines with red
+ * @VFE170_COLOR_HIST_GB: Green in the lines with blue
+ */
+enum vfe170_color_hist_green {
+	VFE170_COLOR_HIST_GR,
+	VFE170_COLOR_HIST_GB,
+};
+
+/**
+ * struct vfe170_color_hist_config - Setup of the colour histogram
+ *
+ * @left: Left edge of the region, multiple of 4
+ * @top: Upper edge of the region, multiple of 4
+ * @width: Width of the region, even, at least 8
+ * @height: Height of the region, even, at least 4
+ * @green: Pixels to use for green, see enum vfe170_color_hist_green
+ * @reserved: Set to 0
+ */
+struct vfe170_color_hist_config {
+	__u16 left;
+	__u16 top;
+	__u16 width;
+	__u16 height;
+	__u16 green;
+	__u16 reserved[3];
+} __attribute__((aligned(8)));
+
+/**
+ * struct vfe170_params_color_hist_stats - Setup of the colour histogram
+ *
+ * @header: Block header, type VFE170_PARAMS_COLOR_HIST_STATS
+ * @config: Region and input
+ */
+struct vfe170_params_color_hist_stats {
+	struct v4l2_isp_block_header header;
+	struct vfe170_color_hist_config config;
+} __attribute__((aligned(8)));
+
+#define VFE170_ROW_MAX_COLUMNS		16
+#define VFE170_ROW_MAX_ROWS		1024
+
+/**
+ * struct vfe170_row_config - Setup of the row sums
+ *
+ * With a rolling shutter each line is exposed at another time. The sums show
+ * light that changes with the mains supply.
+ *
+ * @left: Offset of the regions in pixels, even
+ * @top: Offset of the regions in lines, even
+ * @columns: Number of regions in a row, 1 to VFE170_ROW_MAX_COLUMNS
+ * @rows: Number of regions in a column, 1 to VFE170_ROW_MAX_ROWS
+ * @width: Width of a region in pixels, even, up to 16384
+ * @height: Height of a region in lines, 1 to 16
+ * @shift: The sums are divided by 2^shift. Set by the driver to the smallest
+ *	value that keeps them from overflowing, ignored in the parameters.
+ * @reserved: Set to 0
+ */
+struct vfe170_row_config {
+	__u16 left;
+	__u16 top;
+	__u16 columns;
+	__u16 rows;
+	__u16 width;
+	__u16 height;
+	__u16 shift;
+	__u16 reserved;
+} __attribute__((aligned(8)));
+
+/**
+ * struct vfe170_params_row_stats - Setup of the row sums
+ *
+ * @header: Block header, type VFE170_PARAMS_ROW_STATS
+ * @config: Regions
+ */
+struct vfe170_params_row_stats {
+	struct v4l2_isp_block_header header;
+	struct vfe170_row_config config;
 } __attribute__((aligned(8)));
 
 #define VFE170_FOCUS_MAX_REGIONS	180
@@ -600,10 +696,12 @@ struct vfe170_params_focus_stats {
 	 sizeof(struct vfe170_params_color_correction) +	\
 	 sizeof(struct vfe170_params_gamma) +			\
 	 sizeof(struct vfe170_params_color_conversion) +	\
-	 sizeof(struct vfe170_params_grid_stats) * 2 +		\
+	 sizeof(struct vfe170_params_grid_stats) * 3 +		\
 	 sizeof(struct vfe170_params_hist_stats) +		\
 	 sizeof(struct vfe170_params_focus_stats) +		\
-	 sizeof(struct vfe170_params_tone_mapping))
+	 sizeof(struct vfe170_params_tone_mapping) +		\
+	 sizeof(struct vfe170_params_color_hist_stats) +	\
+	 sizeof(struct vfe170_params_row_stats))
 
 /* -----------------------------------------------------------------------------
  * Statistics
@@ -616,6 +714,9 @@ struct vfe170_params_focus_stats {
  * @VFE170_STATS_AE: struct vfe170_stats_grid, exposure
  * @VFE170_STATS_HIST: struct vfe170_stats_hist
  * @VFE170_STATS_FOCUS: struct vfe170_stats_focus
+ * @VFE170_STATS_SHADING: struct vfe170_stats_shading
+ * @VFE170_STATS_COLOR_HIST: struct vfe170_stats_color_hist
+ * @VFE170_STATS_ROW: struct vfe170_stats_row
  *
  * Every buffer contains one block of each type, with the setup it was taken
  * with.
@@ -625,6 +726,9 @@ enum vfe170_stats_block_type {
 	VFE170_STATS_AE,
 	VFE170_STATS_HIST,
 	VFE170_STATS_FOCUS,
+	VFE170_STATS_SHADING,
+	VFE170_STATS_COLOR_HIST,
+	VFE170_STATS_ROW,
 };
 
 /**
@@ -741,11 +845,62 @@ struct vfe170_stats_focus {
 } __attribute__((aligned(8)));
 
 /**
+ * struct vfe170_stats_shading - Statistics to check the lens shading correction
+ *
+ * @header: Block header, type VFE170_STATS_SHADING
+ * @grid: Regions
+ * @region: Results, row by row, sums of 14 bit samples
+ */
+struct vfe170_stats_shading {
+	struct v4l2_isp_block_header header;
+	struct vfe170_grid grid;
+	__u32 reserved[8];
+	struct vfe170_grid_region region[VFE170_SHADING_MAX_REGIONS];
+	__u32 reserved2[2];
+} __attribute__((aligned(8)));
+
+#define VFE170_COLOR_HIST_BINS	256
+
+/**
+ * struct vfe170_stats_color_hist - Colour histogram
+ *
+ * @header: Block header, type VFE170_STATS_COLOR_HIST
+ * @config: Region and input
+ * @bin: Number of samples of R, G, B per bin, 25 bit. The bins have the same
+ *	size.
+ */
+struct vfe170_stats_color_hist {
+	struct v4l2_isp_block_header header;
+	struct vfe170_color_hist_config config;
+	__u32 reserved[8];
+	__u32 bin[VFE170_COLOR_HIST_BINS][3];
+	__u32 reserved2[2];
+} __attribute__((aligned(8)));
+
+/**
+ * struct vfe170_stats_row - Row sums
+ *
+ * @header: Block header, type VFE170_STATS_ROW
+ * @config: Regions, with the shift that was used
+ * @sum: Sums, row by row with @config.columns values each
+ */
+struct vfe170_stats_row {
+	struct v4l2_isp_block_header header;
+	struct vfe170_row_config config;
+	__u32 reserved[8];
+	__u16 sum[VFE170_ROW_MAX_ROWS * VFE170_ROW_MAX_COLUMNS];
+	__u32 reserved2[2];
+} __attribute__((aligned(8)));
+
+/**
  * define VFE170_STATS_MAX_SIZE - Size of all statistics blocks
  */
 #define VFE170_STATS_MAX_SIZE				\
 	(sizeof(struct vfe170_stats_grid) * 2 +		\
 	 sizeof(struct vfe170_stats_hist) +		\
-	 sizeof(struct vfe170_stats_focus))
+	 sizeof(struct vfe170_stats_focus) +		\
+	 sizeof(struct vfe170_stats_shading) +		\
+	 sizeof(struct vfe170_stats_color_hist) +	\
+	 sizeof(struct vfe170_stats_row))
 
 #endif /* _UAPI_VFE170_CONFIG_H_ */

@@ -276,7 +276,8 @@
 /*
  * Inputs of the statistics. AWB_BG has none here, it is always behind the lens
  * shading correction. What STATS_INPUT_FIXED does is not known. The fields of
- * RS, CS, HDR_BHIST and IHIST are not tested, these blocks are not in use.
+ * CS and IHIST are not tested, these blocks are not in use. Those of RS and
+ * HDR_BHIST have not been checked on the device.
  */
 #define VFE_STATS_INPUT_CFG			(0xaac)
 #define		STATS_INPUT_HDR_BE_FIELD	GENMASK(1, 0)	/* not tested */
@@ -296,10 +297,13 @@
 #define VFE_STATS_HDR_BE			(0xab8)
 #define VFE_STATS_HDR_BE_Y_CFG			(0xc0c)
 #define VFE_STATS_HDR_BE_CFG			(0xc98)
+#define VFE_STATS_TINTLESS_BG			(0xbac)
+#define VFE_STATS_TINTLESS_BG_Y_CFG		(0xc10)
+#define VFE_STATS_TINTLESS_BG_CFG		(0xcac)
 #define VFE_STATS_AWB_BG			(0xbc8)
 #define VFE_STATS_AWB_BG_Y_CFG			(0xc14)
 #define VFE_STATS_AWB_BG_CFG			(0xcb0)
-/* Registers relative to VFE_STATS_HDR_BE and VFE_STATS_AWB_BG */
+/* Registers relative to those of the three grids above */
 #define GRID_STATS_OFFSET			(0x00)
 #define		GRID_STATS_OFFSET_X		GENMASK(12, 0)
 #define		GRID_STATS_OFFSET_Y		GENMASK(29, 16)
@@ -340,6 +344,27 @@
 /* Histogram */
 #define VFE_STATS_BHIST_OFFSET			(0xbe4)
 #define VFE_STATS_BHIST_COUNT			(0xbe8)
+
+/* Colour histogram */
+#define VFE_STATS_HDR_BHIST_OFFSET		(0xad4)
+#define		HDR_BHIST_OFFSET_X		GENMASK(12, 0)
+#define		HDR_BHIST_OFFSET_Y		GENMASK(29, 16)
+#define VFE_STATS_HDR_BHIST_COUNT		(0xad8)
+#define		HDR_BHIST_COUNT_X		GENMASK(11, 0)
+#define		HDR_BHIST_COUNT_Y		GENMASK(28, 16)
+
+/* Row sums, the horizontal values are in pixels of one Bayer channel */
+#define VFE_STATS_RS_OFFSET			(0xbec)
+#define		RS_OFFSET_X			GENMASK(12, 0)
+#define		RS_OFFSET_Y			GENMASK(29, 16)
+#define VFE_STATS_RS_COUNT			(0xbf0)
+#define		RS_COUNT_X			GENMASK(3, 0)
+#define		RS_COUNT_Y			GENMASK(25, 16)
+#define VFE_STATS_RS_SIZE			(0xbf4)
+#define		RS_SIZE_W			GENMASK(12, 0)
+#define		RS_SIZE_H			GENMASK(19, 16)
+#define RS_SAMPLE_BITS				12
+#define RS_SUM_BITS				16
 
 #define VFE_DMI_CFG				(0xc24)
 #define		VFE_DMI_CFG_AUTO_INC		BIT(8)
@@ -489,6 +514,7 @@
 #define VFE_BUS_WM_PACKER_CFG(n)		(0x2224 + (n) * 0x100)
 #define		PACKER_FMT_PLAIN_128		(0x0)
 #define		PACKER_FMT_PLAIN_16_10BPP	(0x2)
+#define		PACKER_FMT_PLAIN_16_16BPP	(0x5)
 #define		PACKER_FMT_PLAIN_8_LSB_MSB_10	(0xe)
 #define		PACKER_FMT_PLAIN_8_SWAP_EVEN_ODD (0xf)
 

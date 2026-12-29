@@ -53,6 +53,10 @@ It uses the same serialization as the parameters and contains one block of each
 type of enum :c:type:`vfe170_stats_block_type`. The sequence number is the one of
 the frame the statistics were taken from.
 
+New types are added at the end. Which of them a driver knows follows from the
+size of the metadata buffers that VIDIOC_G_FMT returns: it covers one block of
+each type, in the order of the enumerations.
+
 Qualcomm VFE 170 uAPI data types
 ================================
 

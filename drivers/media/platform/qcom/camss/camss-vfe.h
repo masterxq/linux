@@ -41,9 +41,12 @@
 /* Write masters that belong to a line */
 #define VFE_WM_NUM 9
 #define VFE_WM_STATS_HDR_BE 11
+#define VFE_WM_STATS_HDR_BHIST 12
+#define VFE_WM_STATS_TINTLESS_BG 13
 #define VFE_WM_STATS_BF 14
 #define VFE_WM_STATS_AWB_BG 15
 #define VFE_WM_STATS_BHIST 16
+#define VFE_WM_STATS_RS 17
 
 #define MSM_VFE_COMPOSITE_IRQ_NUM 4
 

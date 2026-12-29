@@ -74,7 +74,7 @@ enum isp_lut {
 	ISP_NUM_LUTS
 };
 
-#define ISP_NUM_BLOCKS			(VFE170_PARAMS_TONE_MAPPING + 1)
+#define ISP_NUM_BLOCKS			(VFE170_PARAMS_ROW_STATS + 1)
 
 /* The registers set by the parameters are all below this offset */
 #define ISP_NUM_REGS			(0x1000 / 4)
@@ -92,6 +92,9 @@ struct isp_stats_setup {
 	u16 ae_flags;
 	struct vfe170_hist_config hist;
 	u32 num_focus;
+	struct vfe170_grid shading;
+	struct vfe170_color_hist_config color_hist;
+	struct vfe170_row_config row;
 };
 
 struct isp_lsc_geometry {
@@ -743,6 +746,57 @@ static void isp_hist_stats(struct vfe170_isp *isp, const void *block)
 			FIELD_PREP(STATS_INPUT_BHIST_CHANNEL, hist->channel));
 }
 
+static void isp_shading_stats(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_grid_stats *cfg = block;
+
+	isp->new_setup.shading = cfg->grid;
+	isp_grid_stats(isp, &cfg->grid, VFE_STATS_TINTLESS_BG,
+		       VFE_STATS_TINTLESS_BG_CFG, VFE_STATS_TINTLESS_BG_Y_CFG);
+}
+
+static void isp_color_hist_stats(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_color_hist_stats *cfg = block;
+	const struct vfe170_color_hist_config *hist = &cfg->config;
+
+	isp->new_setup.color_hist = *hist;
+
+	isp_set(isp, VFE_STATS_HDR_BHIST_OFFSET,
+		FIELD_PREP(HDR_BHIST_OFFSET_X, hist->left) |
+		FIELD_PREP(HDR_BHIST_OFFSET_Y, hist->top));
+	isp_set(isp, VFE_STATS_HDR_BHIST_COUNT,
+		FIELD_PREP(HDR_BHIST_COUNT_X, hist->width / 2 - 1) |
+		FIELD_PREP(HDR_BHIST_COUNT_Y, hist->height / 2 - 1));
+	isp_stats_input(isp, STATS_INPUT_HDR_BHIST_FIELD |
+			STATS_INPUT_HDR_BHIST_CHANNEL,
+			FIELD_PREP(STATS_INPUT_HDR_BHIST_CHANNEL, hist->green));
+}
+
+static void isp_row_stats(struct vfe170_isp *isp, const void *block)
+{
+	const struct vfe170_params_row_stats *cfg = block;
+	struct vfe170_row_config *row = &isp->new_setup.row;
+	int shift;
+
+	*row = cfg->config;
+	shift = fls(row->width / 2 * row->height) + RS_SAMPLE_BITS - RS_SUM_BITS;
+	row->shift = max(shift, 0);
+
+	isp_set(isp, VFE_STATS_RS_OFFSET,
+		FIELD_PREP(RS_OFFSET_X, row->left / 2) |
+		FIELD_PREP(RS_OFFSET_Y, row->top));
+	isp_set(isp, VFE_STATS_RS_COUNT,
+		FIELD_PREP(RS_COUNT_X, row->columns - 1) |
+		FIELD_PREP(RS_COUNT_Y, row->rows - 1));
+	isp_set(isp, VFE_STATS_RS_SIZE,
+		FIELD_PREP(RS_SIZE_W, row->width / 2 - 1) |
+		FIELD_PREP(RS_SIZE_H, row->height - 1));
+	isp_stats_input(isp, STATS_INPUT_RS_CHANNEL | STATS_INPUT_RS_SHIFT,
+			STATS_INPUT_RS_CHANNEL |
+			FIELD_PREP(STATS_INPUT_RS_SHIFT, row->shift));
+}
+
 static u32 isp_iir_pair(s16 lo, s16 hi)
 {
 	return (u16)hi << 16 | (u16)lo;
@@ -934,13 +988,14 @@ static void isp_default_gamma(struct vfe170_isp *isp)
 	isp_gamma(isp, &cfg);
 }
 
-static struct vfe170_grid isp_default_grid(struct vfe170_isp *isp)
+static struct vfe170_grid isp_default_grid(struct vfe170_isp *isp,
+					   u32 columns, u32 rows)
 {
 	const struct v4l2_mbus_framefmt *input = isp_input(isp);
 	struct vfe170_grid grid = { .max_level = GENMASK(13, 0) };
 
-	grid.columns = min(input->width / 6, 64U);
-	grid.rows = min(input->height / 2, 48U);
+	grid.columns = min(input->width / 6, columns);
+	grid.rows = min(input->height / 2, rows);
 	grid.width = min((input->width / grid.columns) & ~1, 390U);
 	grid.height = min((input->height / grid.rows) & ~1, 512U);
 	grid.left = ((input->width - grid.columns * grid.width) / 2) & ~1;
@@ -951,14 +1006,18 @@ static struct vfe170_grid isp_default_grid(struct vfe170_isp *isp)
 
 static void isp_default_awb_stats(struct vfe170_isp *isp)
 {
-	struct vfe170_params_grid_stats cfg = { .grid = isp_default_grid(isp) };
+	struct vfe170_params_grid_stats cfg = {
+		.grid = isp_default_grid(isp, 64, 48),
+	};
 
 	isp_awb_stats(isp, &cfg);
 }
 
 static void isp_default_ae_stats(struct vfe170_isp *isp)
 {
-	struct vfe170_params_grid_stats cfg = { .grid = isp_default_grid(isp) };
+	struct vfe170_params_grid_stats cfg = {
+		.grid = isp_default_grid(isp, 64, 48),
+	};
 
 	isp_ae_stats(isp, &cfg);
 }
@@ -974,6 +1033,45 @@ static void isp_default_hist_stats(struct vfe170_isp *isp)
 	};
 
 	isp_hist_stats(isp, &cfg);
+}
+
+static void isp_default_shading_stats(struct vfe170_isp *isp)
+{
+	struct vfe170_params_grid_stats cfg = {
+		.grid = isp_default_grid(isp, 32, 24),
+	};
+
+	isp_shading_stats(isp, &cfg);
+}
+
+static void isp_default_color_hist_stats(struct vfe170_isp *isp)
+{
+	const struct v4l2_mbus_framefmt *input = isp_input(isp);
+	struct vfe170_params_color_hist_stats cfg = {
+		.config = {
+			.width = input->width & ~1,
+			.height = input->height & ~1,
+		},
+	};
+
+	isp_color_hist_stats(isp, &cfg);
+}
+
+static void isp_default_row_stats(struct vfe170_isp *isp)
+{
+	const struct v4l2_mbus_framefmt *input = isp_input(isp);
+	struct vfe170_params_row_stats cfg = {
+		.config = {
+			.columns = 8,
+			.width = (input->width / 8) & ~1,
+			.height = clamp(DIV_ROUND_UP(input->height,
+						     VFE170_ROW_MAX_ROWS), 1, 16),
+		},
+	};
+
+	cfg.config.rows = min(input->height / cfg.config.height,
+			      VFE170_ROW_MAX_ROWS);
+	isp_row_stats(isp, &cfg);
 }
 
 /* One region in the middle and the difference between neighbouring pixels */
@@ -1263,7 +1361,9 @@ static int isp_check_grid_stats(struct device *dev,
 	const struct vfe170_grid *g = &cfg->grid;
 
 	if (!g->columns || g->columns > 256 || !g->rows || g->rows > 128 ||
-	    g->columns * g->rows > VFE170_GRID_MAX_REGIONS)
+	    g->columns * g->rows > (block->type == VFE170_PARAMS_SHADING_STATS ?
+				    VFE170_SHADING_MAX_REGIONS :
+				    VFE170_GRID_MAX_REGIONS))
 		return isp_invalid(dev, "number of regions");
 
 	if (g->width < 6 || g->width > 390 || g->height < 2 || g->height > 512 ||
@@ -1290,6 +1390,39 @@ static int isp_check_hist_stats(struct device *dev,
 	if (!h->width || !h->height || h->channel > 4 ||
 	    (h->left | h->top | h->width | h->height) & 1)
 		return isp_invalid(dev, "histogram region");
+
+	return 0;
+}
+
+static int isp_check_color_hist_stats(struct device *dev,
+				      const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_color_hist_stats *cfg =
+		container_of(block, typeof(*cfg), header);
+	const struct vfe170_color_hist_config *h = &cfg->config;
+
+	if (h->width < 8 || h->height < 4 ||
+	    h->green > VFE170_COLOR_HIST_GB || (h->left | h->top) & 3 ||
+	    (h->width | h->height) & 1)
+		return isp_invalid(dev, "colour histogram region");
+
+	return 0;
+}
+
+static int isp_check_row_stats(struct device *dev,
+			       const struct v4l2_isp_block_header *block)
+{
+	const struct vfe170_params_row_stats *cfg =
+		container_of(block, typeof(*cfg), header);
+	const struct vfe170_row_config *r = &cfg->config;
+
+	if (!r->columns || r->columns > VFE170_ROW_MAX_COLUMNS ||
+	    !r->rows || r->rows > VFE170_ROW_MAX_ROWS)
+		return isp_invalid(dev, "number of row sums");
+
+	if (!r->width || r->width > 16384 || !r->height || r->height > 16 ||
+	    (r->left | r->top | r->width) & 1)
+		return isp_invalid(dev, "region of the row sums");
 
 	return 0;
 }
@@ -1386,6 +1519,26 @@ static bool isp_hist_stats_fits(const struct v4l2_mbus_framefmt *input,
 
 	return h->left + h->width <= input->width &&
 	       h->top + h->height <= input->height;
+}
+
+static bool isp_color_hist_stats_fits(const struct v4l2_mbus_framefmt *input,
+				      const void *block)
+{
+	const struct vfe170_params_color_hist_stats *cfg = block;
+	const struct vfe170_color_hist_config *h = &cfg->config;
+
+	return h->left + h->width <= input->width &&
+	       h->top + h->height <= input->height;
+}
+
+static bool isp_row_stats_fits(const struct v4l2_mbus_framefmt *input,
+			       const void *block)
+{
+	const struct vfe170_params_row_stats *cfg = block;
+	const struct vfe170_row_config *r = &cfg->config;
+
+	return r->left + r->columns * r->width <= input->width &&
+	       r->top + r->rows * r->height <= input->height;
 }
 
 static bool isp_focus_stats_fits(const struct v4l2_mbus_framefmt *input,
@@ -1501,6 +1654,24 @@ static const struct isp_block isp_blocks[] = {
 		.apply = isp_tone_mapping,
 		.apply_default = isp_no_tone_mapping,
 	},
+	[VFE170_PARAMS_SHADING_STATS] = {
+		.check = isp_check_grid_stats,
+		.fits = isp_grid_stats_fits,
+		.apply = isp_shading_stats,
+		.apply_default = isp_default_shading_stats,
+	},
+	[VFE170_PARAMS_COLOR_HIST_STATS] = {
+		.check = isp_check_color_hist_stats,
+		.fits = isp_color_hist_stats_fits,
+		.apply = isp_color_hist_stats,
+		.apply_default = isp_default_color_hist_stats,
+	},
+	[VFE170_PARAMS_ROW_STATS] = {
+		.check = isp_check_row_stats,
+		.fits = isp_row_stats_fits,
+		.apply = isp_row_stats,
+		.apply_default = isp_default_row_stats,
+	},
 };
 
 /* A block that is going to be disabled does not need any content */
@@ -1536,6 +1707,9 @@ static const struct v4l2_isp_params_block_type_info isp_params_info[] = {
 	ISP_PARAMS_INFO(HIST_STATS, hist_stats),
 	ISP_PARAMS_INFO(FOCUS_STATS, focus_stats),
 	ISP_PARAMS_INFO(TONE_MAPPING, tone_mapping),
+	ISP_PARAMS_INFO(SHADING_STATS, grid_stats),
+	ISP_PARAMS_INFO(COLOR_HIST_STATS, color_hist_stats),
+	ISP_PARAMS_INFO(ROW_STATS, row_stats),
 };
 
 static_assert(ARRAY_SIZE(isp_params_info) == ISP_NUM_BLOCKS);
@@ -1684,6 +1858,7 @@ unlock:
 
 struct isp_stats_output {
 	u8 wm;
+	u8 packer;
 	size_t offset;
 	size_t size;
 };
@@ -1698,6 +1873,9 @@ struct isp_stats_layout {
 	struct vfe170_stats_grid ae;
 	struct vfe170_stats_hist hist;
 	struct vfe170_stats_focus focus;
+	struct vfe170_stats_shading shading;
+	struct vfe170_stats_color_hist color_hist;
+	struct vfe170_stats_row row;
 };
 
 static_assert(sizeof(struct isp_stats_layout) == VFE170_STATS_MAX_SIZE);
@@ -1705,17 +1883,28 @@ static_assert(ISP_STATS_OFFSET(awb.region) % 64 == 0);
 static_assert(ISP_STATS_OFFSET(ae.region) % 64 == 0);
 static_assert(ISP_STATS_OFFSET(hist.bin) % 64 == 0);
 static_assert(ISP_STATS_OFFSET(focus.hw_header) % 64 == 0);
+static_assert(ISP_STATS_OFFSET(shading.region) % 64 == 0);
+static_assert(ISP_STATS_OFFSET(color_hist.bin) % 64 == 0);
+static_assert(ISP_STATS_OFFSET(row.sum) % 64 == 0);
 
 static const struct isp_stats_output isp_stats_outputs[] = {
-	{ VFE_WM_STATS_AWB_BG, ISP_STATS_OFFSET(awb.region),
+	{ VFE_WM_STATS_AWB_BG, PACKER_FMT_PLAIN_64, ISP_STATS_OFFSET(awb.region),
 	  sizeof_field(struct vfe170_stats_grid, region) },
-	{ VFE_WM_STATS_HDR_BE, ISP_STATS_OFFSET(ae.region),
+	{ VFE_WM_STATS_HDR_BE, PACKER_FMT_PLAIN_64, ISP_STATS_OFFSET(ae.region),
 	  sizeof_field(struct vfe170_stats_grid, region) },
-	{ VFE_WM_STATS_BHIST, ISP_STATS_OFFSET(hist.bin),
+	{ VFE_WM_STATS_BHIST, PACKER_FMT_PLAIN_64, ISP_STATS_OFFSET(hist.bin),
 	  sizeof_field(struct vfe170_stats_hist, bin) },
-	{ VFE_WM_STATS_BF, ISP_STATS_OFFSET(focus.hw_header),
+	{ VFE_WM_STATS_BF, PACKER_FMT_PLAIN_64, ISP_STATS_OFFSET(focus.hw_header),
 	  sizeof_field(struct vfe170_stats_focus, hw_header) +
 	  sizeof_field(struct vfe170_stats_focus, result) },
+	{ VFE_WM_STATS_TINTLESS_BG, PACKER_FMT_PLAIN_64,
+	  ISP_STATS_OFFSET(shading.region),
+	  sizeof_field(struct vfe170_stats_shading, region) },
+	{ VFE_WM_STATS_HDR_BHIST, PACKER_FMT_PLAIN_64,
+	  ISP_STATS_OFFSET(color_hist.bin),
+	  sizeof_field(struct vfe170_stats_color_hist, bin) },
+	{ VFE_WM_STATS_RS, PACKER_FMT_PLAIN_16_16BPP, ISP_STATS_OFFSET(row.sum),
+	  sizeof_field(struct vfe170_stats_row, sum) },
 };
 
 #define ISP_STATS_ALL		GENMASK(ARRAY_SIZE(isp_stats_outputs) - 1, 0)
@@ -1733,7 +1922,7 @@ static void isp_stats_wm_start(struct vfe170_isp *isp)
 		isp_write(isp, VFE_BUS_WM_BURST_LIMIT(out->wm), 0xf);
 		isp_write(isp, VFE_BUS_WM_BUFFER_WIDTH_CFG(out->wm), 0);
 		isp_write(isp, VFE_BUS_WM_BUFFER_HEIGHT_CFG(out->wm), 0);
-		isp_write(isp, VFE_BUS_WM_PACKER_CFG(out->wm), PACKER_FMT_PLAIN_64);
+		isp_write(isp, VFE_BUS_WM_PACKER_CFG(out->wm), out->packer);
 		isp_write(isp, VFE_BUS_WM_STRIDE(out->wm), 1);
 		isp_write(isp, VFE_BUS_WM_FRAME_INC(out->wm), out->size);
 		isp_write(isp, VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(out->wm), 0);
@@ -1781,6 +1970,9 @@ static void isp_stats_finish(struct vfe170_isp *isp, struct isp_stats_buffer *bu
 		[VFE170_STATS_AE] = { sizeof(struct vfe170_stats_grid) },
 		[VFE170_STATS_HIST] = { sizeof(struct vfe170_stats_hist) },
 		[VFE170_STATS_FOCUS] = { sizeof(struct vfe170_stats_focus) },
+		[VFE170_STATS_SHADING] = { sizeof(struct vfe170_stats_shading) },
+		[VFE170_STATS_COLOR_HIST] = { sizeof(struct vfe170_stats_color_hist) },
+		[VFE170_STATS_ROW] = { sizeof(struct vfe170_stats_row) },
 	};
 	struct v4l2_isp_buffer *data = buf->vaddr;
 	struct isp_stats_layout *layout = (void *)data->data;
@@ -1797,6 +1989,9 @@ static void isp_stats_finish(struct vfe170_isp *isp, struct isp_stats_buffer *bu
 	layout->ae.header.flags = buf->setup.ae_flags;
 	layout->hist.config = buf->setup.hist;
 	layout->focus.num_regions = buf->setup.num_focus;
+	layout->shading.grid = buf->setup.shading;
+	layout->color_hist.config = buf->setup.color_hist;
+	layout->row.config = buf->setup.row;
 }
 
 /* -----------------------------------------------------------------------------
@@ -2125,7 +2320,8 @@ static void isp_configure(struct vfe170_isp *isp, struct vfe_line *line)
 		       LENS_EN_BLACK_LEVEL;
 	isp_write(isp, VFE_MODULE_LENS_EN, isp->lens_en);
 	isp_write(isp, VFE_MODULE_STATS_EN, STATS_EN_AWB_BG | STATS_EN_HDR_BE |
-		  STATS_EN_BHIST | STATS_EN_BF);
+		  STATS_EN_BHIST | STATS_EN_BF | STATS_EN_TINTLESS_BG |
+		  STATS_EN_HDR_BHIST | STATS_EN_RS);
 	isp_write(isp, VFE_MODULE_COLOR_EN, isp->color_en);
 	isp->zoom_en = ZOOM_EN_CST | isp_output_enable_bits(isp, line);
 	isp_write(isp, VFE_MODULE_ZOOM_EN, isp->zoom_en);
@@ -2317,11 +2513,14 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 	struct vfe170_isp *isp = vfe->isp;
 	unsigned int timeout = wait ? vfe_drain_timeout(isp_running_line(isp)) : 0;
 	unsigned long flags;
+	u32 done = 0;
 	bool busy;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	isp->streaming = false;
 	busy = isp->active[0];
+	if (busy)
+		done = isp->active[0]->done;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	/* Without streaming it is not queued again */
@@ -2330,8 +2529,10 @@ void vfe170_isp_drain(struct vfe_device *vfe, bool wait)
 	if (wait && busy &&
 	    !wait_for_completion_timeout(&isp->drained,
 					 msecs_to_jiffies(timeout))) {
-		dev_warn(vfe->camss->dev, "VFE%u: statistics did not complete\n",
-			 vfe->id);
+		/* A block that never completes was missing before as well */
+		dev_warn(vfe->camss->dev,
+			 "VFE%u: statistics did not complete, got %#x of %#lx\n",
+			 vfe->id, done, ISP_STATS_ALL);
 		vfe_abort(vfe);
 	}
 }
