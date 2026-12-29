@@ -12,6 +12,11 @@
 
 #define TITAN_PYRAMID_ALIGN		64
 #define TITAN_PYRAMID_REDUCED		2
+/*
+ * The IPE reads further than the last line of an image. There has to be memory
+ * up to a multiple of 4 lines in a reduced image and of 16 lines of chroma.
+ */
+#define TITAN_READ_AHEAD_LINES		16
 
 /**
  * struct titan_reduced_image - Reduced image
@@ -37,7 +42,7 @@ struct titan_reduced_image {
  * @stride: Bytes from one line of the image to the next
  * @reduced: Reduced images, larger one first
  *
- * Return: Size of the buffer
+ * Return: Size of the buffer, with room for the IPE to read ahead
  */
 static inline u32 titan_pyramid_layout(u32 width, u32 height, u32 stride,
 				       struct titan_reduced_image *reduced)
@@ -55,7 +60,7 @@ static inline u32 titan_pyramid_layout(u32 width, u32 height, u32 stride,
 		offset += reduced[i].stride * height / 2;
 	}
 
-	return offset;
+	return offset + TITAN_READ_AHEAD_LINES * reduced[i - 1].stride;
 }
 
 #endif

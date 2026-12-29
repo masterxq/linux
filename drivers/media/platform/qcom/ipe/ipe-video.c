@@ -358,7 +358,9 @@ static int configure(struct ipe *ipe, const struct ipe_fw_config_io *io)
 	if (!ret) {
 		dev_dbg(ipe->dev, "firmware needs %u bytes per frame\n",
 			scratch_size);
-		ret = alloc_scratch(ipe, scratch_size);
+		/* It keeps images in there as well */
+		ret = alloc_scratch(ipe, scratch_size + TITAN_READ_AHEAD_LINES *
+				    le32_to_cpu(io->images[IPE_IN_FULL].plane[0].stride));
 	}
 	if (!ret)
 		ret = alloc_references(ipe, io->images[IPE_IN_REF_FULL].format ?
@@ -868,6 +870,9 @@ static void adjust_format(const struct ipe_node *node, struct v4l2_format *f)
 		plane->sizeimage = titan_pyramid_layout(pix->width, pix->height,
 							plane->bytesperline,
 							reduced);
+	} else if (node_info[node->id].output) {
+		plane->sizeimage += TITAN_READ_AHEAD_LINES *
+			plane->bytesperline;
 	}
 	memset(plane->reserved, 0, sizeof(plane->reserved));
 	memset(pix->reserved, 0, sizeof(pix->reserved));
