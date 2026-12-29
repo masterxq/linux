@@ -118,7 +118,7 @@
 #define DASH_IDLE_POLL_MS		30000
 #define DASH_NO_POLL			UINT_MAX	/* wait for an event */
 
-static bool enable;
+static bool enable = true;
 
 static bool detect_only;
 module_param(detect_only, bool, 0644);
@@ -315,7 +315,7 @@ static const struct kernel_param_ops dash_enable_ops = {
 };
 
 module_param_cb(enable, &dash_enable_ops, &enable, 0644);
-MODULE_PARM_DESC(enable, "Use Dash charging (default: off)");
+MODULE_PARM_DESC(enable, "Use Dash charging (default: on)");
 
 static int dash_get(struct power_supply *psy, enum power_supply_property psp,
 		    int *val)

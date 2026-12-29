@@ -921,8 +921,8 @@ config CHARGER_ONEPLUS_DASH
 	help
 	  Say Y to enable support for Dash charging of the OnePlus 6: an adapter
 	  charges the battery directly, supervised by a microcontroller in the
-	  phone and by this driver. It is off until the module parameter
-	  "enable" is set.
+	  phone and by this driver. The module parameter "enable" switches it
+	  off.
 
 config CHARGER_ONEPLUS_DASH_KUNIT_TEST
 	bool "KUnit tests for OnePlus Dash charging" if !KUNIT_ALL_TESTS
