@@ -104,7 +104,7 @@
  * Pairs of pixels all over the array see the scene through opposite sides of the
  * lens. The shift between what the two see tells how far the image is out of
  * focus and in which direction. The sensor can work it out for an area of the
- * output image.
+ * output image, also if that is flipped.
  *
  * The results leave the sensor behind each frame, on the virtual channel of the
  * image with a data type of their own. They are packed like RAW10, each pixel
@@ -1751,13 +1751,26 @@ static void imx519_release_reset(struct imx519 *imx519)
 		     IMX519_XCLR_MIN_DELAY_US + IMX519_XCLR_DELAY_RANGE_US);
 }
 
+/*
+ * With both flips set the sensor still sends results of high confidence, but the
+ * phase does not follow the lens. The weights for binning are only known for the
+ * image without flips.
+ */
+static bool imx519_has_phase_detection(struct imx519 *imx519)
+{
+	lockdep_assert_held(&imx519->mutex);
+
+	return imx519->mode->phase_detection && !imx519->hflip->val &&
+	       !imx519->vflip->val;
+}
+
 static int imx519_setup_phase_detection(struct imx519 *imx519)
 {
 	const struct imx519_mode *mode = imx519->mode;
 	int ret = 0;
 
-	/* The sensor may still have the setup of another mode */
-	if (!mode->phase_detection)
+	/* The sensor may still have the setup of another stream */
+	if (!imx519_has_phase_detection(imx519))
 		return cci_write(imx519->regmap, IMX519_REG_PD_OUT_EN, 0, NULL);
 
 	cci_multi_reg_write(imx519->regmap, imx519_phase_regs,
@@ -2012,7 +2025,7 @@ static int imx519_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	image->pixelcode = imx519_get_format_code(imx519);
 	image->bus.csi2.dt = MIPI_CSI2_DT_RAW10;
 
-	if (!imx519->mode->phase_detection)
+	if (!imx519_has_phase_detection(imx519))
 		return 0;
 
 	desc->num_entries = 2;
