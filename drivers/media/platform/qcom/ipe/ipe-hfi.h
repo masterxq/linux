@@ -22,6 +22,7 @@ struct ipe_hfi_ops {
 struct ipe_hfi {
 	struct device *dev;
 	void __iomem *csr;
+	int irq;
 	const struct ipe_hfi_ops *ops;
 	void *priv;
 

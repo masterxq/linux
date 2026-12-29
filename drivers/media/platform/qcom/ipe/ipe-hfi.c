@@ -583,6 +583,11 @@ void ipe_hfi_stop(struct ipe_hfi *hfi)
 
 	writel(0, hfi->csr + CSR_INT_ENABLE);
 	WRITE_ONCE(hfi->running, false);
+	/*
+	 * The registers can't be read any more without the clocks, and the
+	 * thread uses the shared memory. It never waits for the caller.
+	 */
+	synchronize_irq(hfi->irq);
 	value = readl(hfi->csr + CSR_CONTROL);
 	writel(value & ~(CSR_CONTROL_ENABLE | CSR_CONTROL_WAKE_UP),
 	       hfi->csr + CSR_CONTROL);
@@ -600,6 +605,7 @@ int ipe_hfi_init(struct ipe_hfi *hfi, struct device *dev, void __iomem *csr,
 
 	hfi->dev = dev;
 	hfi->csr = csr;
+	hfi->irq = irq;
 	hfi->ops = ops;
 	hfi->priv = priv;
 	spin_lock_init(&hfi->cmd_lock);
