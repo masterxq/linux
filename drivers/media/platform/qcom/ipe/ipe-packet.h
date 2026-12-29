@@ -12,7 +12,8 @@ struct ipe_stripe_work;
 
 /* Format of an image, not used if the format is 0 */
 struct ipe_image_format {
-	enum ipe_format format;
+	/* enum ipe_format, or enum bps_format for the input of the BPS */
+	unsigned int format;
 	unsigned int width;
 	unsigned int height;
 	unsigned int stride;
@@ -57,6 +58,10 @@ struct ipe_packet_memory {
 	u32 images[IPE_NUM_IMAGES];
 };
 
+void ipe_packet_image(struct ipe_fw_image *image,
+		      const struct ipe_image_format *format);
+void ipe_packet_buffer(struct ipe_fw_buffer *buffer,
+		       const struct ipe_fw_image *image, u32 addr);
 void ipe_packet_config_io(struct ipe_fw_config_io *io,
 			  const struct ipe_image_format *images);
 size_t ipe_packet_size(const struct ipe_fw_config_io *io);

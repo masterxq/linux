@@ -18,183 +18,19 @@
 
 #include "ipe-packet.h"
 #include "ipe-params.h"
+#include "ipe-program.h"
 #include "ipe-stripe.h"
 
-/* -----------------------------------------------------------------------------
- * Commands of the command DMA
- */
-
-#define CDM_CMD			GENMASK(31, 24)
-#define CDM_CMD_DMI		0x1
-#define CDM_CMD_REGISTERS	0x3
-/* Number of registers, or of bytes minus one */
-#define CDM_COUNT		GENMASK(15, 0)
-#define CDM_OFFSET		GENMASK(23, 0)
-#define CDM_DMI_SELECT		GENMASK(31, 24)
-
-/* Commands and tables in the packet */
 struct writer {
 	struct ipe_packet *p;
-	u32 packet;
-	unsigned int commands;
-	unsigned int tables;
+	struct ipe_program_writer program;
 };
 
-static void put_registers(struct writer *w, u32 offset, const u32 *values,
-			  unsigned int count)
-{
-	__le32 *cmd = &w->p->commands[w->commands];
-	unsigned int i;
-
-	if (WARN_ON_ONCE(w->commands + count + 2 > IPE_PACKET_COMMANDS))
-		return;
-	*cmd++ = cpu_to_le32(FIELD_PREP(CDM_CMD, CDM_CMD_REGISTERS) |
-			     FIELD_PREP(CDM_COUNT, count));
-	*cmd++ = cpu_to_le32(FIELD_PREP(CDM_OFFSET, offset));
-	for (i = 0; i < count; i++)
-		*cmd++ = cpu_to_le32(values[i]);
-	w->commands += count + 2;
-}
-
-/* Returns the memory of the table, it is cleared */
-static __le32 *put_table(struct writer *w, u32 offset, unsigned int select,
-			 unsigned int count)
-{
-	__le32 *cmd = &w->p->commands[w->commands];
-	__le32 *table = &w->p->tables[w->tables];
-
-	if (WARN_ON_ONCE(w->commands + 3 > IPE_PACKET_COMMANDS ||
-			 w->tables + count > IPE_PACKET_TABLES))
-		return w->p->tables;
-	cmd[0] = cpu_to_le32(FIELD_PREP(CDM_CMD, CDM_CMD_DMI) |
-			     FIELD_PREP(CDM_COUNT, count * 4 - 1));
-	cmd[1] = cpu_to_le32(w->packet + offsetof(struct ipe_packet, tables) +
-			     w->tables * 4);
-	cmd[2] = cpu_to_le32(FIELD_PREP(CDM_OFFSET, offset) |
-			     FIELD_PREP(CDM_DMI_SELECT, select));
-	w->commands += 3;
-	w->tables += count;
-	memset(table, 0, count * 4);
-	return table;
-}
-
-/* Make a program of the commands since @start */
 static void end_program(struct writer *w, struct ipe_packet_list *list,
 			enum ipe_program_type type, unsigned int start)
 {
-	unsigned int num = le32_to_cpu(list->head.num);
-	struct ipe_fw_program *program = &list->programs[num];
-
-	if (w->commands == start ||
-	    WARN_ON_ONCE(num >= ARRAY_SIZE(list->programs)))
-		return;
-	program->addr = cpu_to_le32(w->packet +
-				    offsetof(struct ipe_packet, commands) +
-				    start * 4);
-	program->len = cpu_to_le32(IPE_FW_PROGRAM_LEN((w->commands - start) * 4));
-	program->type = cpu_to_le32(type);
-	list->head.num = cpu_to_le32(num + 1);
-}
-
-/* -----------------------------------------------------------------------------
- * Values in registers
- */
-
-/* An array of values in consecutive bit fields and registers */
-struct field {
-	u16 offset;
-	u8 size;
-	bool is_signed;
-	u8 count;
-	/* Index into the registers of the block */
-	u16 reg;
-	u8 shift;
-	u8 width;
-	u8 per_reg;
-	u8 step;
-};
-
-#define ARRAY(type, member, _count, _reg, _shift, _width, _per_reg, _step)	\
-	{									\
-		.offset = offsetof(struct type, member),			\
-		.size = sizeof(((struct type *)NULL)->member),			\
-		.is_signed = is_signed_type(typeof(((struct type *)NULL)->member)), \
-		.count = _count,						\
-		.reg = _reg,							\
-		.shift = _shift,						\
-		.width = _width,						\
-		.per_reg = _per_reg,						\
-		.step = _step,							\
-	}
-#define FIELD(type, member, reg, shift, width)				\
-	ARRAY(type, member, 1, reg, shift, width, 1, 0)
-
-static s64 field_value(const struct field *f, const void *block, unsigned int i)
-{
-	const void *value = block + f->offset + i * f->size;
-
-	switch (f->size) {
-	case 1:
-		return *(const u8 *)value;
-	case 2:
-		return f->is_signed ? *(const s16 *)value : *(const u16 *)value;
-	default:
-		return f->is_signed ? (s64)*(const s32 *)value : *(const u32 *)value;
-	}
-}
-
-static int check_fields(const struct field *f, unsigned int num,
-			const void *block)
-{
-	unsigned int i;
-
-	for (; num; num--, f++) {
-		s64 min = f->is_signed ? -BIT_ULL(f->width - 1) : 0;
-		s64 max = BIT_ULL(f->width - f->is_signed) - 1;
-
-		for (i = 0; i < f->count; i++) {
-			s64 value = field_value(f, block, i);
-
-			if (value < min || value > max)
-				return -EINVAL;
-		}
-	}
-	return 0;
-}
-
-static void set_fields(const struct field *f, unsigned int num,
-		       const void *block, u32 *regs)
-{
-	unsigned int i;
-
-	for (; num; num--, f++)
-		for (i = 0; i < f->count; i++) {
-			unsigned int shift = f->shift + i % f->per_reg * f->step;
-			u32 value = field_value(f, block, i);
-
-			regs[f->reg + i / f->per_reg] |=
-				(value & GENMASK(f->width - 1, 0)) << shift;
-		}
-}
-
-static int check_max(const u16 *values, unsigned int count, u16 max)
-{
-	unsigned int i;
-
-	for (i = 0; i < count; i++)
-		if (values[i] > max)
-			return -EINVAL;
-	return 0;
-}
-
-static int check_signed(const s16 *values, unsigned int count, s16 limit)
-{
-	unsigned int i;
-
-	for (i = 0; i < count; i++)
-		if (values[i] < -limit || values[i] >= limit)
-			return -EINVAL;
-	return 0;
+	ipe_program_end(&w->program, &list->head, ARRAY_SIZE(list->programs),
+			type, start);
 }
 
 /* -----------------------------------------------------------------------------
@@ -213,8 +49,8 @@ static const struct {
 
 #define NR_NUM_REGS		327
 
-#define NR(member, ...)	ARRAY(ipe170_params_noise_reduction, member, __VA_ARGS__)
-#define NR1(member, ...) FIELD(ipe170_params_noise_reduction, member, __VA_ARGS__)
+#define NR(member, ...)	IPE_ARRAY(ipe170_params_noise_reduction, member, __VA_ARGS__)
+#define NR1(member, ...) IPE_FIELD(ipe170_params_noise_reduction, member, __VA_ARGS__)
 
 /* A curve with 10 bit thresholds and one with 8 bit */
 #define NR_CURVE10(curve, reg)						\
@@ -241,7 +77,7 @@ static const struct {
 #define NR_CHROMA_REFERENCE(row, reg)					\
 	NR(chroma_reference[row][0], 4, reg, 0, 6, 4, 6)
 
-static const struct field nr_fields[] = {
+static const struct ipe_field nr_fields[] = {
 	/* Indications */
 	NR(indications.luma_size[0], 2, 4, 0, 1, 2, 1),
 	NR1(indications.luma_mode, 4, 2, 3),
@@ -455,7 +291,7 @@ static int check_noise_reduction(const void *block)
 	    nr->radial.x_step != sign_extend32(nr->radial.x_step, 16) ||
 	    nr->radial.y_step != sign_extend32(nr->radial.y_step, 16))
 		return -EINVAL;
-	return check_fields(nr_fields, ARRAY_SIZE(nr_fields), nr);
+	return ipe_check_fields(nr_fields, ARRAY_SIZE(nr_fields), nr);
 }
 
 static void apply_noise_reduction(struct writer *w,
@@ -463,7 +299,7 @@ static void apply_noise_reduction(struct writer *w,
 				  enum ipe_stage stage, bool last, u32 request)
 {
 	struct ipe_fw_anr *s = &w->p->settings.anr[stage];
-	unsigned int start = w->commands, index = 0, i;
+	unsigned int start = w->program.num_commands, index = 0, i;
 	u32 regs[NR_NUM_REGS] = {};
 	u32 flags = nr->flags;
 
@@ -485,7 +321,7 @@ static void apply_noise_reduction(struct writer *w,
 	for (i = 0; i < ARRAY_SIZE(nr_switches); i++)
 		regs[nr_switches[i].reg] |= flags & nr_switches[i].flag ?
 			nr_switches[i].on : nr_switches[i].off;
-	set_fields(nr_fields, ARRAY_SIZE(nr_fields), nr, regs);
+	ipe_set_fields(nr_fields, ARRAY_SIZE(nr_fields), nr, regs);
 
 	/* Input from the next smaller stage */
 	regs[0] |= last;
@@ -498,7 +334,7 @@ static void apply_noise_reduction(struct writer *w,
 		regs[68] |= BIT(0);
 
 	for (i = 0; i < ARRAY_SIZE(nr_ranges); i++) {
-		put_registers(w, nr_ranges[i].offset, &regs[index],
+		ipe_program_registers(&w->program, nr_ranges[i].offset, &regs[index],
 			      nr_ranges[i].count);
 		index += nr_ranges[i].count;
 	}
@@ -522,9 +358,9 @@ static void apply_noise_reduction(struct writer *w,
  */
 
 #define CAC(member, ...)						\
-	FIELD(ipe170_params_chromatic_aberration, member, __VA_ARGS__)
+	IPE_FIELD(ipe170_params_chromatic_aberration, member, __VA_ARGS__)
 
-static const struct field cac_fields[] = {
+static const struct ipe_field cac_fields[] = {
 	CAC(luma, 0, 0, 6),
 	CAC(chroma, 0, 16, 10),
 	CAC(flatness, 1, 0, 10),
@@ -537,7 +373,7 @@ static int check_chromatic_aberration(const void *block)
 
 	if (cac->second > 1)
 		return -EINVAL;
-	return check_fields(cac_fields, ARRAY_SIZE(cac_fields), cac);
+	return ipe_check_fields(cac_fields, ARRAY_SIZE(cac_fields), cac);
 }
 
 static void apply_chromatic_aberration(struct writer *w,
@@ -546,16 +382,16 @@ static void apply_chromatic_aberration(struct writer *w,
 	struct ipe_fw_settings *s = &w->p->settings;
 	u32 regs[2] = {};
 
-	set_fields(cac_fields, ARRAY_SIZE(cac_fields), cac, regs);
-	put_registers(w, 0x5268, regs, ARRAY_SIZE(regs));
+	ipe_set_fields(cac_fields, ARRAY_SIZE(cac_fields), cac, regs);
+	ipe_program_registers(&w->program, 0x5268, regs, ARRAY_SIZE(regs));
 	s->cac_enable = cpu_to_le32(1);
 	s->cac_second = cpu_to_le32(cac->second);
 	s->cac_noise = cpu_to_le32(1);
 }
 
-#define CST(member, ...) ARRAY(ipe170_params_yuv_to_rgb, member, __VA_ARGS__)
+#define CST(member, ...) IPE_ARRAY(ipe170_params_yuv_to_rgb, member, __VA_ARGS__)
 
-static const struct field yuv_to_rgb_fields[] = {
+static const struct ipe_field yuv_to_rgb_fields[] = {
 	CST(coeff[0][0], 3, 0, 0, 13, 2, 16),
 	CST(coeff[1][0], 3, 4, 0, 13, 2, 16),
 	CST(coeff[2][0], 3, 8, 0, 13, 2, 16),
@@ -575,7 +411,7 @@ static const struct field yuv_to_rgb_fields[] = {
 
 static int check_yuv_to_rgb(const void *block)
 {
-	return check_fields(yuv_to_rgb_fields, ARRAY_SIZE(yuv_to_rgb_fields),
+	return ipe_check_fields(yuv_to_rgb_fields, ARRAY_SIZE(yuv_to_rgb_fields),
 			    block);
 }
 
@@ -584,15 +420,15 @@ static void apply_yuv_to_rgb(struct writer *w,
 {
 	u32 regs[12] = {};
 
-	set_fields(yuv_to_rgb_fields, ARRAY_SIZE(yuv_to_rgb_fields), cst, regs);
-	put_registers(w, 0x5a68, regs, ARRAY_SIZE(regs));
+	ipe_set_fields(yuv_to_rgb_fields, ARRAY_SIZE(yuv_to_rgb_fields), cst, regs);
+	ipe_program_registers(&w->program, 0x5a68, regs, ARRAY_SIZE(regs));
 	w->p->settings.color_conversion = cpu_to_le32(1);
 }
 
-#define CC(member, ...)	FIELD(ipe170_params_color_correction, member, __VA_ARGS__)
+#define CC(member, ...)	IPE_FIELD(ipe170_params_color_correction, member, __VA_ARGS__)
 
 /* The hardware counts green, blue, red */
-static const struct field color_correction_fields[] = {
+static const struct ipe_field color_correction_fields[] = {
 	CC(coeff[1][1], 0, 0, 12),
 	CC(coeff[2][1], 0, 16, 12),
 	CC(coeff[0][1], 1, 0, 12),
@@ -610,7 +446,7 @@ static const struct field color_correction_fields[] = {
 
 static int check_color_correction(const void *block)
 {
-	return check_fields(color_correction_fields,
+	return ipe_check_fields(color_correction_fields,
 			    ARRAY_SIZE(color_correction_fields), block);
 }
 
@@ -619,9 +455,9 @@ static void apply_color_correction(struct writer *w,
 {
 	u32 regs[9] = {};
 
-	set_fields(color_correction_fields, ARRAY_SIZE(color_correction_fields),
+	ipe_set_fields(color_correction_fields, ARRAY_SIZE(color_correction_fields),
 		   cc, regs);
-	put_registers(w, 0x5e68, regs, ARRAY_SIZE(regs));
+	ipe_program_registers(&w->program, 0x5e68, regs, ARRAY_SIZE(regs));
 	w->p->settings.color_correction = cpu_to_le32(1);
 }
 
@@ -631,8 +467,8 @@ static int check_gamma(const void *block)
 	int c, i;
 
 	for (c = 0; c < 3; c++) {
-		if (check_max(gamma->lut[c], IPE170_GAMMA_POINTS - 1, 1023) ||
-		    check_max(&gamma->lut[c][IPE170_GAMMA_POINTS - 1], 1, 1024))
+		if (ipe_check_max(gamma->lut[c], IPE170_GAMMA_POINTS - 1, 1023) ||
+		    ipe_check_max(&gamma->lut[c][IPE170_GAMMA_POINTS - 1], 1, 1024))
 			return -EINVAL;
 		for (i = 0; i < IPE170_GAMMA_POINTS - 1; i++) {
 			int delta = gamma->lut[c][i + 1] - gamma->lut[c][i];
@@ -649,12 +485,12 @@ static void apply_gamma(struct writer *w,
 {
 	/* The hardware counts green, blue, red */
 	static const u8 channels[] = { 1, 2, 0 };
-	unsigned int start = w->commands;
+	unsigned int start = w->program.num_commands;
 	int c, i;
 
 	for (c = 0; c < 3; c++) {
 		const u16 *lut = gamma->lut[channels[c]];
-		__le32 *table = put_table(w, 0x6008, c + 1,
+		__le32 *table = ipe_program_table(&w->program, 0x6008, c + 1,
 					  IPE170_GAMMA_POINTS - 1);
 
 		for (i = 0; i < IPE170_GAMMA_POINTS - 1; i++)
@@ -665,9 +501,9 @@ static void apply_gamma(struct writer *w,
 	w->p->settings.gamma = cpu_to_le32(1);
 }
 
-#define TABLE(member, ...) ARRAY(ipe170_params_color_table, member, __VA_ARGS__)
+#define TABLE(member, ...) IPE_ARRAY(ipe170_params_color_table, member, __VA_ARGS__)
 
-static const struct field color_table_fields[] = {
+static const struct ipe_field color_table_fields[] = {
 	TABLE(hue_shift, 1, 0, 0, 3, 1, 0),
 	TABLE(saturation_shift, 1, 1, 0, 2, 1, 0),
 	TABLE(ramp[0], 4, 2, 0, 11, 1, 0),
@@ -680,17 +516,17 @@ static int check_color_table(const void *block)
 {
 	const struct ipe170_params_color_table *lut = block;
 
-	if (check_max(lut->hue_knee, IPE170_TABLE_HUES, 0x3fff) ||
-	    check_max(lut->saturation_knee, IPE170_TABLE_SATURATIONS, 0xfff) ||
-	    check_max(lut->hue_inverse, IPE170_TABLE_HUES - 1, 0x3fff) ||
-	    check_max(lut->saturation_inverse, IPE170_TABLE_SATURATIONS - 1,
+	if (ipe_check_max(lut->hue_knee, IPE170_TABLE_HUES, 0x3fff) ||
+	    ipe_check_max(lut->saturation_knee, IPE170_TABLE_SATURATIONS, 0xfff) ||
+	    ipe_check_max(lut->hue_inverse, IPE170_TABLE_HUES - 1, 0x3fff) ||
+	    ipe_check_max(lut->saturation_inverse, IPE170_TABLE_SATURATIONS - 1,
 		      0x7ff) ||
-	    check_signed(lut->hue[0], IPE170_TABLE_HUES *
+	    ipe_check_signed(lut->hue[0], IPE170_TABLE_HUES *
 			 IPE170_TABLE_SATURATIONS, 512) ||
-	    check_signed(lut->saturation[0], IPE170_TABLE_HUES *
+	    ipe_check_signed(lut->saturation[0], IPE170_TABLE_HUES *
 			 IPE170_TABLE_SATURATIONS, 512))
 		return -EINVAL;
-	return check_fields(color_table_fields, ARRAY_SIZE(color_table_fields),
+	return ipe_check_fields(color_table_fields, ARRAY_SIZE(color_table_fields),
 			    lut);
 }
 
@@ -701,7 +537,7 @@ static void put_color_table(struct writer *w, unsigned int select,
 	int odd, i, j;
 
 	for (odd = 0; odd < 4; odd++) {
-		__le32 *table = put_table(w, 0x6208, select + odd, 112);
+		__le32 *table = ipe_program_table(&w->program, 0x6208, select + odd, 112);
 
 		for (i = odd >> 1; i < IPE170_TABLE_HUES; i += 2)
 			for (j = odd & 1; j < IPE170_TABLE_SATURATIONS; j += 2)
@@ -712,7 +548,7 @@ static void put_color_table(struct writer *w, unsigned int select,
 static void put_values(struct writer *w, unsigned int select, const u16 *values,
 		       unsigned int count)
 {
-	__le32 *table = put_table(w, 0x6208, select, count);
+	__le32 *table = ipe_program_table(&w->program, 0x6208, select, count);
 	unsigned int i;
 
 	for (i = 0; i < count; i++)
@@ -722,7 +558,7 @@ static void put_values(struct writer *w, unsigned int select, const u16 *values,
 static void apply_color_table(struct writer *w,
 			      const struct ipe170_params_color_table *lut)
 {
-	unsigned int start = w->commands;
+	unsigned int start = w->program.num_commands;
 
 	put_color_table(w, 1, lut->hue);
 	put_color_table(w, 5, lut->saturation);
@@ -740,13 +576,13 @@ static void put_color_table_registers(struct writer *w,
 {
 	u32 regs[11] = {};
 
-	set_fields(color_table_fields, ARRAY_SIZE(color_table_fields), lut, regs);
-	put_registers(w, 0x6268, regs, ARRAY_SIZE(regs));
+	ipe_set_fields(color_table_fields, ARRAY_SIZE(color_table_fields), lut, regs);
+	ipe_program_registers(&w->program, 0x6268, regs, ARRAY_SIZE(regs));
 }
 
-#define CV(member, ...)	ARRAY(ipe170_params_rgb_to_yuv, member, __VA_ARGS__)
+#define CV(member, ...)	IPE_ARRAY(ipe170_params_rgb_to_yuv, member, __VA_ARGS__)
 
-static const struct field rgb_to_yuv_fields[] = {
+static const struct ipe_field rgb_to_yuv_fields[] = {
 	CV(luma[0], 3, 0, 0, 12, 2, 16),
 	CV(luma_offset, 1, 1, 16, 11, 1, 0),
 	CV(chroma[0], 8, 2, 0, 12, 2, 16),
@@ -756,7 +592,7 @@ static const struct field rgb_to_yuv_fields[] = {
 
 static int check_rgb_to_yuv(const void *block)
 {
-	return check_fields(rgb_to_yuv_fields, ARRAY_SIZE(rgb_to_yuv_fields),
+	return ipe_check_fields(rgb_to_yuv_fields, ARRAY_SIZE(rgb_to_yuv_fields),
 			    block);
 }
 
@@ -765,11 +601,11 @@ static void apply_rgb_to_yuv(struct writer *w,
 {
 	u32 regs[8] = {};
 
-	set_fields(rgb_to_yuv_fields, ARRAY_SIZE(rgb_to_yuv_fields), cv, regs);
+	ipe_set_fields(rgb_to_yuv_fields, ARRAY_SIZE(rgb_to_yuv_fields), cv, regs);
 	/* The offsets are signed in 13 bit */
 	regs[6] = sign_extend32(regs[6], 10) & GENMASK(12, 0);
 	regs[7] = sign_extend32(regs[7], 10) & GENMASK(12, 0);
-	put_registers(w, 0x6468, regs, ARRAY_SIZE(regs));
+	ipe_program_registers(&w->program, 0x6468, regs, ARRAY_SIZE(regs));
 	w->p->settings.chroma_enhancement = cpu_to_le32(1);
 }
 
@@ -788,13 +624,13 @@ static int check_local_tone_mapping(const void *block)
 			return -EINVAL;
 	if (!ltm->mask[0] || ltm->mask_enable > 1 || ltm->local_contrast > 1 ||
 	    ltm->contrast_threshold > 1023 || ltm->max_ratio > 1023 ||
-	    check_max(ltm->luma, 3, 63) || ltm->luma[3] > 127 ||
-	    check_max(ltm->level, IPE170_LTM_POINTS, 4095) ||
-	    check_max(ltm->average, IPE170_LTM_POINTS, 4095) ||
-	    check_max(ltm->average_scale, IPE170_LTM_POINTS, 4095) ||
-	    check_max(ltm->inverse_gamma, IPE170_LTM_POINTS, 16383) ||
-	    check_signed(ltm->contrast, IPE170_LTM_POINTS, 2048) ||
-	    check_signed(ltm->contrast_scale[0], 2 * IPE170_LTM_SCALE_POINTS,
+	    ipe_check_max(ltm->luma, 3, 63) || ltm->luma[3] > 127 ||
+	    ipe_check_max(ltm->level, IPE170_LTM_POINTS, 4095) ||
+	    ipe_check_max(ltm->average, IPE170_LTM_POINTS, 4095) ||
+	    ipe_check_max(ltm->average_scale, IPE170_LTM_POINTS, 4095) ||
+	    ipe_check_max(ltm->inverse_gamma, IPE170_LTM_POINTS, 16383) ||
+	    ipe_check_signed(ltm->contrast, IPE170_LTM_POINTS, 2048) ||
+	    ipe_check_signed(ltm->contrast_scale[0], 2 * IPE170_LTM_SCALE_POINTS,
 			 2048))
 		return -EINVAL;
 	return 0;
@@ -804,7 +640,7 @@ static int check_local_tone_mapping(const void *block)
 static void put_curve(struct writer *w, unsigned int select, const void *values,
 		      unsigned int count, unsigned int bits)
 {
-	__le32 *table = put_table(w, 0x5c08, select, count);
+	__le32 *table = ipe_program_table(&w->program, 0x5c08, select, count);
 	const u16 *v = values;
 	u32 mask = GENMASK(bits - 1, 0);
 	unsigned int i;
@@ -820,12 +656,12 @@ static void apply_local_tone_mapping(struct writer *w,
 	/* Number of pixels of the filter with the same weight */
 	static const u8 pixels[IPE170_LTM_MASK_COEFFS] = { 1, 4, 4, 4, 8, 4 };
 	struct ipe_fw_ltm *s = &w->p->settings.ltm;
-	unsigned int start = w->commands;
+	unsigned int start = w->program.num_commands;
 	unsigned int sum = 0, shift = 16;
 	__le32 *table;
 	int i;
 
-	table = put_table(w, 0x5c08, 1, IPE170_LTM_WEIGHTS);
+	table = ipe_program_table(&w->program, 0x5c08, 1, IPE170_LTM_WEIGHTS);
 	for (i = 0; i < IPE170_LTM_WEIGHTS; i++)
 		table[i] = cpu_to_le32(ltm->weight[i][0] | ltm->weight[i][1] << 8);
 	put_curve(w, 2, ltm->level, 64, 12);
@@ -876,8 +712,8 @@ static const struct {
 
 #define SHARP_NUM_REGS		65
 
-#define SHARP(member, ...) ARRAY(ipe170_params_sharpening, member, __VA_ARGS__)
-#define SHARP1(member, ...) FIELD(ipe170_params_sharpening, member, __VA_ARGS__)
+#define SHARP(member, ...) IPE_ARRAY(ipe170_params_sharpening, member, __VA_ARGS__)
+#define SHARP1(member, ...) IPE_FIELD(ipe170_params_sharpening, member, __VA_ARGS__)
 
 #define SHARP_FILTER10(filter, reg)					\
 	SHARP(filter[0], 8, reg, 0, 10, 2, 16),				\
@@ -892,7 +728,7 @@ static const struct {
 	SHARP(radial.slope[0], 3, reg + 3, 0, 12, 1, 0),		\
 	SHARP(radial.shift[0], 3, reg + 6, 0, 5, 1, 0)
 
-static const struct field sharp_fields[] = {
+static const struct ipe_field sharp_fields[] = {
 	SHARP1(layer[0].clamp_max, 0, 12, 9),
 	SHARP1(layer[0].clamp_min, 0, 0, 9),
 	SHARP1(layer[0].clamp_scale, 0, 23, 8),
@@ -944,7 +780,7 @@ static int check_sharpening(const void *block)
 	if (sharp->flags & ~SHARP_ALL_FLAGS || sharp->smooth_shift > 8 ||
 	    sharp->normalization > 16)
 		return -EINVAL;
-	return check_fields(sharp_fields, ARRAY_SIZE(sharp_fields), sharp);
+	return ipe_check_fields(sharp_fields, ARRAY_SIZE(sharp_fields), sharp);
 }
 
 static void put_sharp_registers(struct writer *w,
@@ -955,9 +791,9 @@ static void put_sharp_registers(struct writer *w,
 
 	/* Same weight for all directions */
 	regs[4] = 0x5555;
-	set_fields(sharp_fields, ARRAY_SIZE(sharp_fields), sharp, regs);
+	ipe_set_fields(sharp_fields, ARRAY_SIZE(sharp_fields), sharp, regs);
 	for (i = 0; i < ARRAY_SIZE(sharp_ranges); i++) {
-		put_registers(w, sharp_ranges[i].offset, &regs[index],
+		ipe_program_registers(&w->program, sharp_ranges[i].offset, &regs[index],
 			      sharp_ranges[i].count);
 		index += sharp_ranges[i].count;
 	}
@@ -967,7 +803,7 @@ static void put_sharp_table(struct writer *w, unsigned int select,
 			    const u8 *b0, const u8 *b1, const u8 *b2,
 			    const u8 *b3, unsigned int count)
 {
-	__le32 *table = put_table(w, 0x6a08, select, count);
+	__le32 *table = ipe_program_table(&w->program, 0x6a08, select, count);
 	unsigned int i;
 
 	for (i = 0; i < count; i++)
@@ -980,7 +816,7 @@ static void apply_sharpening(struct writer *w,
 			     const struct ipe170_params_sharpening *sharp)
 {
 	struct ipe_fw_asf *s = &w->p->settings.asf;
-	unsigned int start = w->commands;
+	unsigned int start = w->program.num_commands;
 	int i;
 
 	for (i = 0; i < 2; i++) {
@@ -1083,8 +919,8 @@ static void apply_sharpening(struct writer *w,
 #define TF_BLOCKS_NUM_Y		GENMASK(18, 14)
 #define TF_BLOCKS_HEIGHT	GENMASK(27, 19)
 
-#define TF(member, ...)	ARRAY(ipe170_params_temporal_filter, member, __VA_ARGS__)
-#define TF1(member, ...) FIELD(ipe170_params_temporal_filter, member, __VA_ARGS__)
+#define TF(member, ...)	IPE_ARRAY(ipe170_params_temporal_filter, member, __VA_ARGS__)
+#define TF1(member, ...) IPE_FIELD(ipe170_params_temporal_filter, member, __VA_ARGS__)
 
 #define TF_SIMILARITY(member, reg, outside)				\
 	TF(member.low_offset[0], 9, reg, 0, 5, 1, 0),			\
@@ -1096,7 +932,7 @@ static void apply_sharpening(struct writer *w,
 	TF1(member.high_offset[9], outside, 15, 6),			\
 	TF1(member.high_scale[9], outside, 21, 11)
 
-static const struct field tf_fields[] = {
+static const struct ipe_field tf_fields[] = {
 	TF(radial.x_step, 1, 16, 0, 16, 1, 0),
 	TF(radial.y_step, 1, 16, 16, 16, 1, 0),
 	TF(noise.value[0][0], 17, 19, 0, 12, 1, 0),
@@ -1129,7 +965,7 @@ static const struct field tf_fields[] = {
 };
 
 /* Values that share a register with others */
-static const struct field tf_checks[] = {
+static const struct ipe_field tf_checks[] = {
 	TF1(radial.x_start, 0, 0, 21),
 	TF1(radial.y_start, 0, 0, 21),
 	TF1(radial.luma_shift, 0, 0, 1),
@@ -1189,8 +1025,8 @@ static int check_temporal_filter(const void *block)
 	if (tf->blocks.num_x && (tf->blocks.num_x > 10 ||
 				 !tf->blocks.num_y || tf->blocks.num_y > 8))
 		return -EINVAL;
-	return check_fields(tf_checks, ARRAY_SIZE(tf_checks), tf) ?:
-	       check_fields(tf_fields, ARRAY_SIZE(tf_fields), tf);
+	return ipe_check_fields(tf_checks, ARRAY_SIZE(tf_checks), tf) ?:
+	       ipe_check_fields(tf_fields, ARRAY_SIZE(tf_fields), tf);
 }
 
 static u32 tf_mask(u8 size)
@@ -1347,10 +1183,10 @@ static void finish_temporal_filter(struct writer *w,
 		const struct ipe170_params_temporal_filter *tf,
 		enum ipe_stage stage, u32 request, u32 *regs)
 {
-	unsigned int start = w->commands;
+	unsigned int start = w->program.num_commands;
 
 	regs[9] = (request * 2 + 1) & TF_SEED;
-	put_registers(w, TF_REGISTERS, regs, TF_NUM_REGS);
+	ipe_program_registers(&w->program, TF_REGISTERS, regs, TF_NUM_REGS);
 	end_program(w, &w->p->lists.tf[stage], IPE_PROG_TF, start);
 	set_tf_settings(&w->p->settings.tf[stage], regs, tf);
 	/* The firmware counts a reference that does not move, too */
@@ -1422,7 +1258,7 @@ static void apply_temporal_filter(struct writer *w,
 	regs[15] = tf->radial.y_start & GENMASK(20, 0);
 	regs[82] = tf_reduced(tf, &tf->luma_weights, starting) |
 		   tf_reduced(tf, &tf->chroma_weights, starting) << 16;
-	set_fields(tf_fields, ARRAY_SIZE(tf_fields), tf, regs);
+	ipe_set_fields(tf_fields, ARRAY_SIZE(tf_fields), tf, regs);
 	if (!(flags & (IPE170_TF_GHOST_LUMA | IPE170_TF_GHOST_CHROMA)))
 		disable_ghosts(regs);
 	finish_temporal_filter(w, tf, stage, request, regs);
@@ -1537,7 +1373,17 @@ void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
 		      u32 packet, const struct ipe_fw_config_io *io, u32 request,
 		      bool reference)
 {
-	struct writer w = { .p = p, .packet = packet };
+	struct writer w = {
+		.p = p,
+		.program = {
+			.commands = p->commands,
+			.commands_addr = packet + offsetof(struct ipe_packet, commands),
+			.max_commands = ARRAY_SIZE(p->commands),
+			.tables = p->tables,
+			.tables_addr = packet + offsetof(struct ipe_packet, tables),
+			.max_tables = ARRAY_SIZE(p->tables),
+		},
+	};
 	unsigned long enabled = params->enabled;
 	unsigned int start, stages = 0, i;
 
@@ -1573,7 +1419,7 @@ void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
 		__clear_bit(IPE170_PARAMS_LOCAL_TONE_MAPPING, &enabled);
 
 	/* The registers of each list come first */
-	start = w.commands;
+	start = w.program.num_commands;
 	if (test_bit(IPE170_PARAMS_CHROMATIC_ABERRATION, &enabled))
 		apply_chromatic_aberration(&w, &params->chromatic_aberration);
 	if (test_bit(IPE170_PARAMS_YUV_TO_RGB, &enabled))
@@ -1582,7 +1428,7 @@ void ipe_params_apply(const struct ipe_params *params, struct ipe_packet *p,
 	if (test_bit(IPE170_PARAMS_LOCAL_TONE_MAPPING, &enabled))
 		apply_local_tone_mapping(&w, &params->local_tone_mapping);
 
-	start = w.commands;
+	start = w.program.num_commands;
 	if (test_bit(IPE170_PARAMS_COLOR_CORRECTION, &enabled))
 		apply_color_correction(&w, &params->color_correction);
 	if (test_bit(IPE170_PARAMS_COLOR_TABLE, &enabled))

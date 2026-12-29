@@ -21,27 +21,40 @@ static bool is_10bit(u32 format)
 	       format == IPE_FMT_UBWC_TP10 || format == IPE_FMT_UBWC_P010;
 }
 
-/* Fill in the images. Unused ones have the format 0. */
+/* Unused images have the format 0 */
+void ipe_packet_image(struct ipe_fw_image *image,
+		      const struct ipe_image_format *format)
+{
+	int i;
+
+	if (!format->format)
+		return;
+	image->format = cpu_to_le32(format->format);
+	image->width = cpu_to_le32(format->width);
+	image->height = cpu_to_le32(format->height);
+	for (i = 0; i < IPE_NUM_PLANES; i++) {
+		image->plane[i].stride = cpu_to_le32(format->stride);
+		image->plane[i].lines = cpu_to_le32(format->lines >> i);
+	}
+}
+
+void ipe_packet_buffer(struct ipe_fw_buffer *buffer,
+		       const struct ipe_fw_image *image, u32 addr)
+{
+	buffer->plane[0] = cpu_to_le32(addr);
+	buffer->plane[1] = cpu_to_le32(addr +
+				       le32_to_cpu(image->plane[0].stride) *
+				       le32_to_cpu(image->plane[0].lines));
+}
+
 void ipe_packet_config_io(struct ipe_fw_config_io *io,
 			  const struct ipe_image_format *images)
 {
-	int i, j;
+	int i;
 
 	memset(io, 0, sizeof(*io));
-	for (i = 0; i < IPE_NUM_IMAGES; i++) {
-		struct ipe_fw_image *image = &io->images[i];
-
-		if (!images[i].format)
-			continue;
-		image->format = cpu_to_le32(images[i].format);
-		image->width = cpu_to_le32(images[i].width);
-		image->height = cpu_to_le32(images[i].height);
-		for (j = 0; j < IPE_NUM_PLANES; j++) {
-			image->plane[j].stride = cpu_to_le32(images[i].stride);
-			image->plane[j].lines =
-				cpu_to_le32(images[i].lines >> j);
-		}
-	}
+	for (i = 0; i < IPE_NUM_IMAGES; i++)
+		ipe_packet_image(&io->images[i], &images[i]);
 	/* A single frame is a batch of one. 0 makes the firmware's buffers
 	 * too small.
 	 */
@@ -171,16 +184,9 @@ int ipe_packet_finish(struct ipe_packet *p, struct ipe_stripe_work *work,
 	f->request = cpu_to_le32(request);
 	f->num_frame_sets = cpu_to_le32(1);
 
-	for (i = 0; i < IPE_NUM_IMAGES; i++) {
-		const struct ipe_fw_image *image = &io->images[i];
-		struct ipe_fw_buffer *buf = &f->sets[0].buffers[i];
-
-		if (!image->format)
-			continue;
-		buf->plane[0] = cpu_to_le32(mem->images[i]);
-		buf->plane[1] = cpu_to_le32(mem->images[i] +
-			le32_to_cpu(image->plane[0].stride) *
-			le32_to_cpu(image->plane[0].lines));
-	}
+	for (i = 0; i < IPE_NUM_IMAGES; i++)
+		if (io->images[i].format)
+			ipe_packet_buffer(&f->sets[0].buffers[i],
+					  &io->images[i], mem->images[i]);
 	return 0;
 }
