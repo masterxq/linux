@@ -38,6 +38,7 @@
 #include "camss-vfe.h"
 #include "camss-vfe-17x.h"
 #include "camss-vfe-17x-isp.h"
+#include "../titan-lsc.h"
 #include "../titan-pyramid.h"
 
 /* Statistics buffers handed to the hardware in advance */
@@ -50,8 +51,6 @@
 
 #define LIN_LUT_LEN			(VFE170_LIN_SEGMENTS * VFE170_NUM_CH)
 #define LSC_LUT_LEN			(VFE170_LSC_ROWS * VFE170_LSC_COLUMNS)
-#define LSC_CELLS_X			(VFE170_LSC_COLUMNS - 1)
-#define LSC_CELLS_Y			(VFE170_LSC_ROWS - 1)
 /* Line in which the registers written before are in use for sure */
 #define ISP_EPOCH_LINE			20
 
@@ -95,14 +94,6 @@ struct isp_stats_setup {
 	struct vfe170_grid shading;
 	struct vfe170_color_hist_config color_hist;
 	struct vfe170_row_config row;
-};
-
-struct isp_lsc_geometry {
-	u32 cell_w;
-	u32 cell_h;
-	u32 subdiv;
-	u32 delta_x;
-	u32 delta_y;
 };
 
 struct isp_params_buffer {
@@ -477,58 +468,17 @@ static void isp_channel_gain(struct vfe170_isp *isp, const void *block)
 	isp_set(isp, VFE_DEMUX_RIGHT_GAIN_1, blue_red);
 }
 
-/*
- * isp_lsc_geometry - Find the mesh for an image size
- *
- * The mesh has 16 x 12 cells centred on the image, in pixels of one Bayer
- * channel. The hardware interpolates bicubically between the nodes of cells
- * divided by 2^subdiv and linearly in between; the finest division that keeps
- * the parts large enough gives the best result.
- */
-static bool isp_lsc_geometry(u32 width, u32 height, struct isp_lsc_geometry *g)
-{
-	u32 w = width / 2;
-	u32 h = height / 2;
-	int subdiv;
-
-	for (subdiv = 3; subdiv >= 0; subdiv--) {
-		u32 sub_w, sub_h, rest;
-
-		sub_w = DIV_ROUND_UP(DIV_ROUND_UP(w, LSC_CELLS_X), 1 << subdiv);
-		sub_h = DIV_ROUND_UP(DIV_ROUND_UP(h, LSC_CELLS_Y), 1 << subdiv);
-		g->subdiv = subdiv;
-		g->cell_w = sub_w << subdiv;
-		g->cell_h = sub_h << subdiv;
-		g->delta_x = LSC_CELLS_X * g->cell_w - w;
-		g->delta_y = LSC_CELLS_Y * g->cell_h - h;
-		rest = (g->delta_x + 1) / 2;
-
-		if (sub_w >= 9 && sub_h >= 9 && g->cell_w >= 18 &&
-		    g->delta_x < g->cell_w && g->delta_y < g->cell_h &&
-		    g->cell_w - rest >= 18 && sub_w - rest % sub_w >= 9)
-			return true;
-	}
-
-	return false;
-}
-
 static void isp_lens_shading(struct vfe170_isp *isp, const void *block)
 {
 	const struct vfe170_params_lens_shading *cfg = block;
-	u32 off_x, off_y, sub_w, sub_h, delta_x, delta_y, val;
-	struct isp_lsc_geometry g;
+	struct titan_lsc_mesh m;
 	unsigned int i;
+	u32 val;
 	u8 bank;
 
-	isp_lsc_geometry(isp_input(isp)->width, isp_input(isp)->height, &g);
+	titan_lsc_mesh_init(isp_input(isp)->width, isp_input(isp)->height, &m);
 
 	bank = isp_next_bank(isp, ISP_LUT_LENS_SHADING);
-	sub_w = g.cell_w >> g.subdiv;
-	sub_h = g.cell_h >> g.subdiv;
-	off_x = (g.delta_x + 1) / 2;
-	off_y = (g.delta_y + 1) / 2;
-	delta_x = clamp_t(u32, BIT(20) / sub_w, 0x200, 0x1c71c);
-	delta_y = clamp_t(u32, BIT(20) / sub_h, 0x400, 0x1c71c);
 
 	isp_dmi_start(isp, DMI_ROLLOFF_GR_R(bank));
 	for (i = 0; i < LSC_LUT_LEN; i++)
@@ -540,39 +490,37 @@ static void isp_lens_shading(struct vfe170_isp *isp, const void *block)
 			      cfg->gain[VFE170_CH_B][0][i]);
 	isp_dmi_end(isp);
 
-	val = FIELD_PREP(ROLLOFF_CFG_LAST_COLUMN, LSC_CELLS_X - 1) |
-	      FIELD_PREP(ROLLOFF_CFG_LAST_ROW, LSC_CELLS_Y - 1) |
+	val = FIELD_PREP(ROLLOFF_CFG_LAST_COLUMN, TITAN_LSC_CELLS_X - 1) |
+	      FIELD_PREP(ROLLOFF_CFG_LAST_ROW, TITAN_LSC_CELLS_Y - 1) |
 	      FIELD_PREP(ROLLOFF_CFG_BANK, bank);
 	isp_set(isp, VFE_ROLLOFF_CFG, val);
 
-	val = FIELD_PREP(ROLLOFF_GRID_0_CELL_W, g.cell_w - 1) |
-	      FIELD_PREP(ROLLOFF_GRID_0_CELL_H, g.cell_h - 1);
+	val = FIELD_PREP(ROLLOFF_GRID_0_CELL_W, m.cell_w - 1) |
+	      FIELD_PREP(ROLLOFF_GRID_0_CELL_H, m.cell_h - 1);
 	isp_set(isp, VFE_ROLLOFF_GRID_CFG_0, val);
 	isp_set(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_0, val);
 
-	val = FIELD_PREP(ROLLOFF_GRID_1_SUBDIV, g.subdiv) |
-	      FIELD_PREP(ROLLOFF_GRID_1_DELTA_Y, delta_y) |
-	      FIELD_PREP(ROLLOFF_GRID_1_SUB_H, sub_h - 1);
+	val = FIELD_PREP(ROLLOFF_GRID_1_SUBDIV, m.subdiv) |
+	      FIELD_PREP(ROLLOFF_GRID_1_DELTA_Y, m.delta_y) |
+	      FIELD_PREP(ROLLOFF_GRID_1_SUB_H, m.sub_h - 1);
 	isp_set(isp, VFE_ROLLOFF_GRID_CFG_1, val);
 	isp_set(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_1, val);
 
-	val = FIELD_PREP(ROLLOFF_GRID_2_DELTA_X, delta_x) |
-	      FIELD_PREP(ROLLOFF_GRID_2_SUB_W, sub_w - 1);
+	val = FIELD_PREP(ROLLOFF_GRID_2_DELTA_X, m.delta_x) |
+	      FIELD_PREP(ROLLOFF_GRID_2_SUB_W, m.sub_w - 1);
 	isp_set(isp, VFE_ROLLOFF_GRID_CFG_2, val);
 	isp_set(isp, VFE_ROLLOFF_RIGHT_GRID_CFG_2, val);
 
-	val = FIELD_PREP(ROLLOFF_STRIPE_0_COLUMN, off_x / g.cell_w) |
-	      FIELD_PREP(ROLLOFF_STRIPE_0_ROW, off_y / g.cell_h) |
-	      FIELD_PREP(ROLLOFF_STRIPE_0_Y_DELTA, delta_y * (off_y % sub_h));
+	val = FIELD_PREP(ROLLOFF_STRIPE_0_COLUMN, m.column) |
+	      FIELD_PREP(ROLLOFF_STRIPE_0_ROW, m.row) |
+	      FIELD_PREP(ROLLOFF_STRIPE_0_Y_DELTA, m.delta_y * m.y);
 	isp_set(isp, VFE_ROLLOFF_STRIPE_CFG_0, val);
 	isp_set(isp, VFE_ROLLOFF_RIGHT_STRIPE_CFG_0, val);
 
-	val = FIELD_PREP(ROLLOFF_STRIPE_1_X, off_x % sub_w) |
-	      FIELD_PREP(ROLLOFF_STRIPE_1_Y, off_y % sub_h) |
-	      FIELD_PREP(ROLLOFF_STRIPE_1_SUB_X,
-			 (off_x / sub_w) & (BIT(g.subdiv) - 1)) |
-	      FIELD_PREP(ROLLOFF_STRIPE_1_SUB_Y,
-			 (off_y / sub_h) & (BIT(g.subdiv) - 1));
+	val = FIELD_PREP(ROLLOFF_STRIPE_1_X, m.x) |
+	      FIELD_PREP(ROLLOFF_STRIPE_1_Y, m.y) |
+	      FIELD_PREP(ROLLOFF_STRIPE_1_SUB_X, m.sub_column) |
+	      FIELD_PREP(ROLLOFF_STRIPE_1_SUB_Y, m.sub_row);
 	isp_set(isp, VFE_ROLLOFF_STRIPE_CFG_1, val);
 	isp_set(isp, VFE_ROLLOFF_RIGHT_STRIPE_CFG_1, val);
 
@@ -1495,10 +1443,10 @@ static bool isp_lens_shading_fits(const struct v4l2_mbus_framefmt *input,
 				  const void *block)
 {
 	const struct vfe170_params_lens_shading *cfg = block;
-	struct isp_lsc_geometry g;
+	struct titan_lsc_mesh m;
 
-	return isp_lsc_geometry(input->width, input->height, &g) &&
-	       cfg->cell_width == g.cell_w && cfg->cell_height == g.cell_h;
+	return titan_lsc_mesh_init(input->width, input->height, &m) &&
+	       cfg->cell_width == m.cell_w && cfg->cell_height == m.cell_h;
 }
 
 static bool isp_grid_stats_fits(const struct v4l2_mbus_framefmt *input,
