@@ -46,8 +46,8 @@
 #define     CAMNOC_URGENCY_READ		GENMASK(2, 0)
 #define     CAMNOC_URGENCY_WRITE	GENMASK(6, 4)
 
-/* A frame should not take longer than this */
-#define FRAME_TIME_US			16000
+/* So many frames in time until the clock goes down a step again */
+#define FRAMES_BEFORE_SLOWER		15
 
 #define BPS_CLOCK_RATE			404000000
 
@@ -110,7 +110,8 @@ int ipe_power_on(struct ipe *ipe)
 			goto err_domains;
 	}
 	/* The slowest rate of the cores until there is a frame */
-	ret = ipe_set_load(ipe, &(struct ipe_load) {}, &(struct ipe_load) {});
+	ipe->rate = 0;
+	ret = ipe_set_rate(ipe, 0, false);
 	if (ret)
 		goto err_domains;
 	ret = clk_bulk_prepare_enable(ipe->num_clks, ipe->clks);
@@ -213,21 +214,10 @@ int ipe_power_off(struct ipe *ipe)
 	return 0;
 }
 
-/* What an engine moves while it works on a frame, in kB/s */
-static u32 bandwidth(const struct ipe_load *load, unsigned long rate)
+/* The next rate that the cores have got from @rate on, or the highest one */
+static unsigned long find_rate(struct ipe *ipe, unsigned long rate)
 {
-	return load->cycles ? div64_u64(load->bytes * (rate / 1000), load->cycles) : 0;
-}
-
-/* Select the clock rate and bandwidth for the frames in both engines */
-int ipe_set_load(struct ipe *ipe, const struct ipe_load *ipe_load,
-		 const struct ipe_load *bps_load)
-{
-	unsigned long rate = div_u64(ipe_load->cycles, FRAME_TIME_US) *
-			     USEC_PER_SEC;
 	struct dev_pm_opp *opp;
-	u32 bw;
-	int ret;
 
 	opp = dev_pm_opp_find_freq_ceil_indexed(ipe->dev, &rate, 0);
 	if (IS_ERR(opp)) {
@@ -235,13 +225,75 @@ int ipe_set_load(struct ipe *ipe, const struct ipe_load *ipe_load,
 		opp = dev_pm_opp_find_freq_floor_indexed(ipe->dev, &rate, 0);
 	}
 	if (IS_ERR(opp))
+		return 0;
+	dev_pm_opp_put(opp);
+	return rate;
+}
+
+static unsigned long find_slower_rate(struct ipe *ipe, unsigned long rate)
+{
+	struct dev_pm_opp *opp;
+
+	rate--;
+	opp = dev_pm_opp_find_freq_floor_indexed(ipe->dev, &rate, 0);
+	if (IS_ERR(opp))
+		return ipe->rate;
+	dev_pm_opp_put(opp);
+	return rate;
+}
+
+/*
+ * Select the clock rate for the next frame in the IPE. All frames together need
+ * @needed by the pixels that the filters process. That leaves out the start of a
+ * frame and waiting for the memory. So go up a step with each frame that is @late,
+ * and down again after a number of frames in time.
+ */
+int ipe_set_rate(struct ipe *ipe, unsigned long needed, bool late)
+{
+	unsigned long rate = find_rate(ipe, needed);
+	struct dev_pm_opp *opp;
+	int ret;
+
+	if (late) {
+		rate = max(rate, find_rate(ipe, ipe->rate + 1));
+		ipe->frames_in_time = 0;
+	} else if (rate >= ipe->rate) {
+		ipe->frames_in_time = 0;
+	} else if (ipe->frames_in_time++ < FRAMES_BEFORE_SLOWER) {
+		rate = ipe->rate;
+	} else {
+		rate = find_slower_rate(ipe, ipe->rate);
+		ipe->frames_in_time = 0;
+	}
+	if (rate && rate == ipe->rate)
+		return 0;
+
+	opp = dev_pm_opp_find_freq_exact_indexed(ipe->dev, rate, 0, true);
+	if (IS_ERR(opp))
 		return PTR_ERR(opp);
 	ret = dev_pm_opp_set_opp(ipe->dev, opp);
 	dev_pm_opp_put(opp);
 	if (ret)
 		return ret;
+	dev_dbg(ipe->dev, "%lu Hz, %lu needed%s\n", rate, needed,
+		late ? ", late" : "");
+	ipe->rate = rate;
+	return 0;
+}
 
-	bw = bandwidth(ipe_load, rate) + bandwidth(bps_load, BPS_CLOCK_RATE);
+/* What an engine moves while it works on a frame, in kB/s */
+static u32 bandwidth(const struct ipe_load *load, unsigned long rate)
+{
+	return load->cycles ? div64_u64(load->bytes * (rate / 1000), load->cycles) : 0;
+}
+
+/* Select the bandwidth for the frames in both engines */
+int ipe_set_bandwidth(struct ipe *ipe, const struct ipe_load *ipe_load,
+		      const struct ipe_load *bps_load)
+{
+	u32 bw = bandwidth(ipe_load, ipe->rate) +
+		 bandwidth(bps_load, BPS_CLOCK_RATE);
+
 	return !bw ? 0 : icc_set_bw(ipe->icc_mem, bw, bw);
 }
 

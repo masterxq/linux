@@ -85,6 +85,8 @@ struct ipe_job {
 	struct ipe_load load;
 	/* It needs the result of the job before */
 	bool ordered;
+	/* More frames of the context are in the engine or wait */
+	bool late;
 };
 
 /* Address of an image for the hardware */
@@ -169,6 +171,9 @@ struct ipe_context {
 
 	/* All below is only used by the worker and while it can't run */
 	bool configured;
+	/* Clock rate that its frames need, and when it has had the last one */
+	unsigned long rate;
+	ktime_t last_frame;
 	u32 handle;
 	union ipe_config_io io;
 	size_t scratch_size;
@@ -231,6 +236,9 @@ struct ipe {
 	void __iomem *cpas;
 	void __iomem *camnoc;
 	struct clk_bulk_data *clks;
+	/* Of the cores, and the frames in time since the last late one */
+	unsigned long rate;
+	unsigned int frames_in_time;
 	int num_clks;
 	struct dev_pm_domain_list *gdscs;
 	struct dev_pm_domain_list *opp_domains;
@@ -282,8 +290,9 @@ void ipe_video_resume(struct ipe *ipe, bool failed);
 int ipe_power_on(struct ipe *ipe);
 int ipe_power_off(struct ipe *ipe);
 int ipe_restart(struct ipe *ipe);
-int ipe_set_load(struct ipe *ipe, const struct ipe_load *ipe_load,
-		 const struct ipe_load *bps_load);
+int ipe_set_rate(struct ipe *ipe, unsigned long needed, bool late);
+int ipe_set_bandwidth(struct ipe *ipe, const struct ipe_load *ipe_load,
+		      const struct ipe_load *bps_load);
 
 void ipe_frame_free(struct ipe_context *ctx);
 

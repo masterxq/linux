@@ -32,6 +32,9 @@
 /* The firmware gives up after 1 s */
 #define WATCHDOG_MS		2000
 
+/* A context without a frame for this time does not count for the clock */
+#define IDLE_MS			200
+
 /* With a second failure in this time a context is not used any more */
 #define RESTART_INTERVAL_MS	10000
 
@@ -120,6 +123,8 @@ static const struct {
 	enum ipe_hfi_stream stream;
 	/* Jobs that may be in the engine at the same time */
 	unsigned int max_jobs;
+	/* Frames a second to select the clock for, only for the IPE */
+	unsigned int frame_rate;
 	/* The parameters tell the position in a sequence of frames, only the last
 	 * one has got an output
 	 */
@@ -127,15 +132,15 @@ static const struct {
 } context_info[IPE_NUM_CONTEXTS] = {
 	[IPE_CONTEXT_LIVE] = {
 		IPE_NAME, ipe_nodes, &ipe_engine, IPE_HFI_IPE_REALTIME,
-		IPE_NUM_JOBS,
+		IPE_NUM_JOBS, 60,
 	},
 	[IPE_CONTEXT_OFFLINE] = {
 		IPE_NAME "-offline", ipe_nodes, &ipe_engine,
-		IPE_HFI_IPE_OFFLINE, 1,
+		IPE_HFI_IPE_OFFLINE, 1, 30,
 	},
 	[IPE_CONTEXT_BLEND] = {
 		IPE_NAME "-blend", blend_nodes, &ipe_blend_engine,
-		IPE_HFI_IPE_OFFLINE, 1, true,
+		IPE_HFI_IPE_OFFLINE, 1, 30, true,
 	},
 	[IPE_CONTEXT_BPS] = {
 		"qcom-bps", bps_nodes, &bps_engine, IPE_HFI_BPS, 1,
@@ -277,10 +282,33 @@ static bool needs_buffer(struct ipe_node *node)
 	       IPE170_SEQUENCE_LAST;
 }
 
+/* Find the buffers for the next frame. Returns false if one is missing. */
+static bool find_buffers(struct ipe_context *ctx, struct ipe_buffer **buffers)
+{
+	int i;
+
+	lockdep_assert_held(&ctx->ipe->lock);
+
+	for (i = 0; i < IPE_NUM_NODES; i++) {
+		struct ipe_node *node = &ctx->nodes[i];
+		bool needed = needs_buffer(node);
+
+		buffers[i] = NULL;
+		if (!needed && !(node->streaming && node_info(node)->optional))
+			continue;
+		if (!list_empty(&node->buffers))
+			buffers[i] = list_first_entry(&node->buffers,
+						      struct ipe_buffer, list);
+		else if (needed)
+			return false;
+	}
+	return true;
+}
+
 /* Collect the buffers for a job. Returns NULL if there is nothing to do. */
 static struct ipe_job *take_job(struct ipe_context *ctx)
 {
-	struct ipe_buffer *buffers[IPE_NUM_NODES] = {};
+	struct ipe_buffer *buffers[IPE_NUM_NODES];
 	struct ipe *ipe = ctx->ipe;
 	struct ipe_job *job;
 	int i;
@@ -298,24 +326,15 @@ static struct ipe_job *take_job(struct ipe_context *ctx)
 	if (context_info[ctx->id].sequences &&
 	    !ctx->nodes[IPE_NODE_PARAMS].streaming)
 		return NULL;
-	for (i = 0; i < IPE_NUM_NODES; i++) {
-		struct ipe_node *node = &ctx->nodes[i];
-		bool needed = needs_buffer(node);
-
-		if (!needed && !(node->streaming && node_info(node)->optional))
-			continue;
-		if (!list_empty(&node->buffers))
-			buffers[i] = list_first_entry(&node->buffers,
-						      struct ipe_buffer, list);
-		else if (needed)
-			return NULL;
-	}
+	if (!find_buffers(ctx, buffers))
+		return NULL;
 
 	for (i = 0; i < IPE_NUM_NODES; i++)
 		if (buffers[i])
 			list_del(&buffers[i]->list);
 	memcpy(job->buffers, buffers, sizeof(buffers));
 	job->buffers[IPE_NODE_INPUT]->vb.sequence = ctx->sequence++;
+	job->late = num_busy(ctx) || find_buffers(ctx, buffers);
 	job->busy = true;
 	job->waiting = false;
 	job->num_passes = 1;
@@ -345,6 +364,7 @@ static struct ipe_job *next_pass(struct ipe_context *ctx)
 		if (!job->busy || !job->waiting)
 			continue;
 		job->waiting = false;
+		job->late = false;
 		job->pass++;
 		job->start = ktime_get();
 		job->load = (struct ipe_load) {};
@@ -433,8 +453,25 @@ static void update_params(struct ipe_context *ctx,
 	}
 }
 
+/* Select the clock for a frame in the IPE, together with the other contexts */
+static int set_rate(struct ipe_context *ctx, const struct ipe_job *job)
+{
+	struct ipe *ipe = ctx->ipe;
+	ktime_t now = ktime_get();
+	unsigned long rate = 0;
+	int i;
+
+	ctx->rate = job->load.cycles * context_info[ctx->id].frame_rate;
+	ctx->last_frame = now;
+	for (i = 0; i < IPE_NUM_CONTEXTS; i++)
+		if (!uses_bps(i) && ipe->contexts[i].rate &&
+		    ktime_ms_delta(now, ipe->contexts[i].last_frame) < IDLE_MS)
+			rate += ipe->contexts[i].rate;
+	return ipe_set_rate(ipe, rate, job->late);
+}
+
 /* The frames that an engine has got share its time */
-static int set_load(struct ipe *ipe)
+static int set_bandwidth(struct ipe *ipe)
 {
 	struct ipe_load ipe_load = {}, bps_load = {};
 	int i, j;
@@ -455,7 +492,7 @@ static int set_load(struct ipe *ipe)
 			}
 		}
 	}
-	return ipe_set_load(ipe, &ipe_load, &bps_load);
+	return ipe_set_bandwidth(ipe, &ipe_load, &bps_load);
 }
 
 static int run_job(struct ipe_context *ctx, struct ipe_job *job)
@@ -471,7 +508,9 @@ static int run_job(struct ipe_context *ctx, struct ipe_job *job)
 		if (job->buffers[i])
 			job->load.bytes +=
 				vb2_plane_size(&job->buffers[i]->vb.vb2_buf, 0);
-	ret = set_load(ipe);
+	ret = uses_bps(ctx->id) ? 0 : set_rate(ctx, job);
+	if (!ret)
+		ret = set_bandwidth(ipe);
 	if (ret)
 		return ret;
 
