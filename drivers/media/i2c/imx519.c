@@ -15,6 +15,7 @@
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -89,6 +90,46 @@
 #define IMX519_REG_BINNING_MODE		CCI_REG8(0x0900)
 #define IMX519_REG_BINNING_TYPE		CCI_REG8(0x0901)
 #define IMX519_REG_BINNING_WEIGHTING	CCI_REG8(0x0902)
+
+/*
+ * Phase detection
+ *
+ * Pairs of pixels all over the array see the scene through opposite sides of the
+ * lens. The shift between what the two see tells how far the image is out of
+ * focus and in which direction. The sensor can work it out for an area of the
+ * output image.
+ *
+ * The results leave the sensor behind each frame, on the virtual channel of the
+ * image with a data type of their own. They are packed like RAW10, each pixel
+ * carries one byte in its upper 8 bits. After 8 bytes of header come 4 bytes
+ * for the area, most significant bit first:
+ *
+ *	11 bits	confidence
+ *	11 bits	phase difference in 1/16 pixel, signed
+ *	10 bits	not known
+ */
+#define IMX519_REG_PD_AREA_MODE		CCI_REG8(0x38a3)
+#define IMX519_PD_AREA_MODE_FREE	2
+/* Cells the pixel array is divided into, for the modes without free areas */
+#define IMX519_REG_PD_GRID_X_OFFSET	CCI_REG16(0x38a4)
+#define IMX519_REG_PD_GRID_Y_OFFSET	CCI_REG16(0x38a6)
+#define IMX519_REG_PD_GRID_WIDTH	CCI_REG16(0x38a8)
+#define IMX519_REG_PD_GRID_HEIGHT	CCI_REG16(0x38aa)
+/* The first byte turns the first area on */
+#define IMX519_REG_PD_AREA_EN		CCI_REG64(0x38ac)
+#define IMX519_PD_AREA_EN_FIRST		BIT_ULL(56)
+/* First column, first line, last column and last line, 16 bits each */
+#define IMX519_REG_PD_AREA		CCI_REG64(0x38b4)
+#define IMX519_REG_PD_CTRL		CCI_REG8(0x3e20)
+#define IMX519_PD_CTRL_PHASE		BIT(0)
+#define IMX519_REG_PD_OUT_EN		CCI_REG8(0x3e37)
+/* Weights of the pixels that are binned, for the phase detection */
+#define IMX519_REG_PD_BINNING_H		CCI_REG8(0x3f4c)
+#define IMX519_REG_PD_BINNING_V		CCI_REG8(0x3f4d)
+
+#define IMX519_PD_DATA_TYPE		MIPI_CSI2_DT_USER_DEFINED(6)
+/* Room for the results, in lines of the image */
+#define IMX519_PD_LINES			2
 
 #define IMX519_XCLK_FREQ		24000000
 
@@ -190,6 +231,7 @@ struct imx519_mode {
 	struct v4l2_fract timeperframe_min;
 	struct v4l2_fract timeperframe_default;
 	struct imx519_reg_list reg_list;
+	bool phase_detection;
 };
 
 /* PHY-specific configuration (link rate, PLL, signaling) */
@@ -203,6 +245,32 @@ struct imx519_phy_config {
 	unsigned int num_modes;
 };
 
+
+/* Around the middle of the pixel array, a third of its width and height */
+static const struct v4l2_rect imx519_phase_area = {
+	.left = 1559,
+	.top = 1171,
+	.width = 1538,
+	.height = 1154,
+};
+
+/* One free area. The cells are an eighth by a sixth of the pixel array. */
+static const struct cci_reg_sequence imx519_phase_regs[] = {
+	{ IMX519_REG_PD_CTRL, IMX519_PD_CTRL_PHASE },
+	{ IMX519_REG_PD_OUT_EN, 1 },
+	{ IMX519_REG_PD_AREA_MODE, IMX519_PD_AREA_MODE_FREE },
+	{ IMX519_REG_PD_AREA_EN, IMX519_PD_AREA_EN_FIRST },
+	{ IMX519_REG_PD_GRID_X_OFFSET, 90 },
+	{ IMX519_REG_PD_GRID_Y_OFFSET, 80 },
+	{ IMX519_REG_PD_GRID_WIDTH, 560 },
+	{ IMX519_REG_PD_GRID_HEIGHT, 552 },
+};
+
+/* With the equal weights of the modes the phase hardly depends on the focus */
+static const struct cci_reg_sequence imx519_phase_binning_regs[] = {
+	{ IMX519_REG_PD_BINNING_H, 5 },
+	{ IMX519_REG_PD_BINNING_V, 3 },
+};
 
 static const struct cci_reg_sequence mode_common_regs[] = {
 	{ CCI_REG8(0x0136), 0x18 },
@@ -775,7 +843,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_4656x3496_cphy_regs),
 			.regs = mode_4656x3496_cphy_regs,
-		}
+		},
+		.phase_detection = true,
 	},
 	{
 		/* 4K 21fps */
@@ -799,7 +868,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_3840x2160_cphy_regs),
 			.regs = mode_3840x2160_cphy_regs,
-		}
+		},
+		.phase_detection = true,
 	},
 	{
 		/* 2x2 binned 30fps */
@@ -823,7 +893,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_2328x1748_cphy_regs),
 			.regs = mode_2328x1748_cphy_regs,
-		}
+		},
+		.phase_detection = true,
 	},
 	{
 		/* 1080p, up to 60fps */
@@ -847,7 +918,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_1920x1080_cphy_regs),
 			.regs = mode_1920x1080_cphy_regs,
-		}
+		},
+		.phase_detection = true,
 	},
 	{
 		/* 720p, up to 120fps */
@@ -1448,6 +1520,61 @@ static void imx519_release_reset(struct imx519 *imx519)
 		     IMX519_XCLR_MIN_DELAY_US + IMX519_XCLR_DELAY_RANGE_US);
 }
 
+/*
+ * Place of the area in the image of @mode, whole pixels of the image that cover
+ * it even when binned
+ */
+static struct v4l2_rect imx519_default_phase_area(const struct imx519_mode *mode)
+{
+	const struct v4l2_rect *area = &imx519_phase_area;
+	const unsigned int binning = mode->crop.width / mode->width;
+	const unsigned int x = area->left + IMX519_PIXEL_ARRAY_LEFT - mode->crop.left;
+	const unsigned int y = area->top + IMX519_PIXEL_ARRAY_TOP - mode->crop.top;
+	struct v4l2_rect r = {
+		.left = x / binning,
+		.top = y / binning,
+	};
+
+	r.width = DIV_ROUND_UP(x + area->width, binning) - r.left;
+	r.height = DIV_ROUND_UP(y + area->height, binning) - r.top;
+
+	return r;
+}
+
+static int imx519_set_phase_area(struct imx519 *imx519,
+				 const struct v4l2_rect *area)
+{
+	const u64 right = area->left + area->width - 1;
+	const u64 bottom = area->top + area->height - 1;
+
+	return cci_write(imx519->regmap, IMX519_REG_PD_AREA,
+			 (u64)area->left << 48 | (u64)area->top << 32 |
+			 right << 16 | bottom, NULL);
+}
+
+static int imx519_setup_phase_detection(struct imx519 *imx519)
+{
+	const struct imx519_mode *mode = imx519->mode;
+	struct v4l2_rect area;
+	int ret = 0;
+
+	/* The sensor may still have the setup of another mode */
+	if (!mode->phase_detection)
+		return cci_write(imx519->regmap, IMX519_REG_PD_OUT_EN, 0, NULL);
+
+	cci_multi_reg_write(imx519->regmap, imx519_phase_regs,
+			    ARRAY_SIZE(imx519_phase_regs), &ret);
+	if (mode->crop.width > mode->width)
+		cci_multi_reg_write(imx519->regmap, imx519_phase_binning_regs,
+				    ARRAY_SIZE(imx519_phase_binning_regs), &ret);
+	if (ret)
+		return ret;
+
+	area = imx519_default_phase_area(mode);
+
+	return imx519_set_phase_area(imx519, &area);
+}
+
 /* Start streaming */
 static int imx519_start_streaming(struct imx519 *imx519)
 {
@@ -1482,6 +1609,13 @@ static int imx519_start_streaming(struct imx519 *imx519)
 				  reg_list->num_of_regs, NULL);
 	if (ret) {
 		dev_err(&client->dev, "%s failed to set mode\n", __func__);
+		return ret;
+	}
+
+	ret = imx519_setup_phase_detection(imx519);
+	if (ret) {
+		dev_err(&client->dev, "%s failed to set up phase detection\n",
+			__func__);
 		return ret;
 	}
 
@@ -1697,12 +1831,44 @@ static const struct v4l2_subdev_video_ops imx519_video_ops = {
 	.s_stream = imx519_set_stream,
 };
 
+/* The image, and the results of the phase detection as stream 1 */
+static int imx519_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *desc)
+{
+	struct v4l2_mbus_frame_desc_entry *image = &desc->entry[0];
+	struct v4l2_mbus_frame_desc_entry *phase = &desc->entry[1];
+	struct imx519 *imx519 = to_imx519(sd);
+
+	if (pad != IMAGE_PAD)
+		return -EINVAL;
+
+	guard(mutex)(&imx519->mutex);
+
+	desc->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	desc->num_entries = 1;
+	image->pixelcode = imx519_get_format_code(imx519);
+	image->bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+
+	if (!imx519->mode->phase_detection)
+		return 0;
+
+	desc->num_entries = 2;
+	phase->stream = 1;
+	phase->flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+	phase->length = imx519->mode->width * 10 / 8 * IMX519_PD_LINES;
+	phase->pixelcode = MEDIA_BUS_FMT_META_10;
+	phase->bus.csi2.dt = IMX519_PD_DATA_TYPE;
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops imx519_pad_ops = {
 	.enum_mbus_code = imx519_enum_mbus_code,
 	.get_fmt = imx519_get_pad_format,
 	.set_fmt = imx519_set_pad_format,
 	.get_selection = imx519_get_selection,
 	.enum_frame_size = imx519_enum_frame_size,
+	.get_frame_desc = imx519_get_frame_desc,
 };
 
 static const struct v4l2_subdev_ops imx519_subdev_ops = {
