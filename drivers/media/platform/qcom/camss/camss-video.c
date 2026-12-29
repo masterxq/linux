@@ -402,9 +402,17 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	mutex_lock(&video->camss->stream_lock);
 	video->sequence = 0;
-	ret = video->camss->shutdown ? -ESHUTDOWN : video_start_subdevs(video);
-	if (!ret)
+	if (video->camss->shutdown) {
+		ret = -ESHUTDOWN;
+	} else {
 		list_add_tail(&video->stream, &video->camss->streams);
+		camss_update_bandwidth(video->camss);
+		ret = video_start_subdevs(video);
+		if (ret < 0) {
+			list_del(&video->stream);
+			camss_update_bandwidth(video->camss);
+		}
+	}
 	mutex_unlock(&video->camss->stream_lock);
 	if (ret < 0)
 		goto error;
@@ -428,6 +436,7 @@ static void video_stop_streaming(struct vb2_queue *q)
 	if (!video->suspended) {
 		video_stop_subdevs(video, NULL);
 		list_del(&video->stream);
+		camss_update_bandwidth(video->camss);
 	}
 	mutex_unlock(&video->camss->stream_lock);
 
@@ -507,6 +516,9 @@ static int video_resume(struct camss_video *video)
 	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
 	if (ret < 0)
 		return ret;
+
+	/* The vote is gone with the power */
+	camss_update_bandwidth(video->camss);
 
 	ret = video_start_subdevs(video);
 	if (ret < 0)

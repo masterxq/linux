@@ -166,6 +166,8 @@ struct vfe_isr_ops {
 struct vfe_subdev_resources {
 	bool is_lite;
 	u8 line_num;
+	/* Interconnect path of the write masters, 0 if there is a fixed vote */
+	u8 icc_path;
 	bool has_pd;
 	char *pd_name;
 	bool has_vbif;
@@ -265,6 +267,15 @@ int vfe_reset(struct vfe_device *vfe);
  * Return the time in milliseconds
  */
 unsigned int vfe_drain_timeout(struct vfe_line *line);
+
+/*
+ * msm_vfe_video_bandwidth - Get the data rate of a video node
+ * @video: Video node
+ * @rate: Highest rate in kilobytes per second, 0 when it is not known
+ *
+ * Return the index of the interconnect path, 0 if there is a fixed vote
+ */
+unsigned int msm_vfe_video_bandwidth(struct camss_video *video, u64 *rate);
 
 /*
  * vfe_abort - Reset a VFE that does not give its buffers back

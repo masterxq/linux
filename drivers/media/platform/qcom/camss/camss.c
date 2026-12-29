@@ -1464,6 +1464,7 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 		.interrupt = { "vfe0" },
 		.vfe = {
 			.line_num = 5,
+			.icc_path = 1,
 			.pd_name = "ife0",
 			.has_pd = true,
 			.hw_ops = &vfe_ops_170,
@@ -1493,6 +1494,7 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 		.interrupt = { "vfe1" },
 		.vfe = {
 			.line_num = 5,
+			.icc_path = 2,
 			.pd_name = "ife1",
 			.has_pd = true,
 			.hw_ops = &vfe_ops_170,
@@ -1522,6 +1524,7 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 		.vfe = {
 			.is_lite = true,
 			.line_num = 4,
+			.icc_path = 2,
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
 			.formats_pix = &vfe_formats_pix_845
@@ -5812,6 +5815,45 @@ static const struct of_device_id camss_dt_match[] = {
 };
 
 MODULE_DEVICE_TABLE(of, camss_dt_match);
+
+/*
+ * camss_update_bandwidth - Vote for the bandwidth the running streams need
+ * @camss: CAMSS device
+ *
+ * The table has the lowest vote. Called with the stream lock held and the
+ * device powered.
+ */
+void camss_update_bandwidth(struct camss *camss)
+{
+	const struct resources_icc *icc_res = camss->res->icc_res;
+	u64 rate[ARRAY_SIZE(camss->icc_path)] = { 0 };
+	struct camss_video *video;
+	unsigned int i;
+	u64 need;
+
+	lockdep_assert_held(&camss->stream_lock);
+
+	list_for_each_entry(video, &camss->streams, stream) {
+		i = msm_vfe_video_bandwidth(video, &need);
+		rate[i] += need;
+	}
+
+	/* The first path is the one of the registers */
+	for (i = 1; i < camss->res->icc_path_num; i++) {
+		u32 avg = max_t(u64, rate[i], icc_res[i].icc_bw_tbl.avg);
+		u32 peak = max_t(u64, rate[i], icc_res[i].icc_bw_tbl.peak);
+
+		if (!rate[i] && !camss->icc_raised[i])
+			continue;
+
+		dev_dbg(camss->dev, "%s: %llu kB/s, voting for %u\n",
+			icc_res[i].name, rate[i], avg);
+		camss->icc_raised[i] = rate[i];
+		if (icc_set_bw(camss->icc_path[i], avg, peak))
+			dev_warn(camss->dev, "Failed to vote for %s\n",
+				 icc_res[i].name);
+	}
+}
 
 static int __maybe_unused camss_runtime_suspend(struct device *dev)
 {

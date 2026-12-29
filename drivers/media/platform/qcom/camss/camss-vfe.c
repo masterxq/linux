@@ -810,7 +810,14 @@ int vfe_reset(struct vfe_device *vfe)
 	return 0;
 }
 
-unsigned int vfe_drain_timeout(struct vfe_line *line)
+/*
+ * vfe_frame_time - Get the duration of a frame of the sensor
+ * @line: VFE line
+ * @shortest: At the highest frame rate instead of the current one
+ *
+ * Return the time in microseconds, 0 when it is not known
+ */
+static u64 vfe_frame_time(struct vfe_line *line, bool shortest)
 {
 	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
 	struct v4l2_ctrl *hblank, *vblank;
@@ -823,7 +830,7 @@ unsigned int vfe_drain_timeout(struct vfe_line *line)
 	if (!sensor_pad ||
 	    camss_get_pixel_clock(&line->subdev.entity, &pixel_clock) ||
 	    !pixel_clock)
-		return VFE_DRAIN_TIMEOUT_MS;
+		return 0;
 
 	sensor = media_entity_to_v4l2_subdev(sensor_pad->entity);
 	hblank = v4l2_ctrl_find(sensor->ctrl_handler, V4L2_CID_HBLANK);
@@ -831,14 +838,38 @@ unsigned int vfe_drain_timeout(struct vfe_line *line)
 	fmt.pad = sensor_pad->index;
 	if (!hblank || !vblank ||
 	    v4l2_subdev_call_state_active(sensor, pad, get_fmt, &fmt))
-		return VFE_DRAIN_TIMEOUT_MS;
+		return 0;
 
+	pixels = (u64)(fmt.format.width +
+		       (shortest ? hblank->minimum : v4l2_ctrl_g_ctrl(hblank))) *
+		 (fmt.format.height +
+		  (shortest ? vblank->minimum : v4l2_ctrl_g_ctrl(vblank)));
+
+	return div64_u64(pixels * USEC_PER_SEC, pixel_clock);
+}
+
+unsigned int vfe_drain_timeout(struct vfe_line *line)
+{
 	/* The frame in progress and two buffers, with a reserve */
-	pixels = (u64)(fmt.format.width + v4l2_ctrl_g_ctrl(hblank)) *
-		 (fmt.format.height + v4l2_ctrl_g_ctrl(vblank));
-
-	return clamp_t(u64, div64_u64(4 * pixels * MSEC_PER_SEC, pixel_clock),
+	return clamp_t(u64, div_u64(4 * vfe_frame_time(line, false), USEC_PER_MSEC),
 		       VFE_DRAIN_TIMEOUT_MS, VFE_DRAIN_TIMEOUT_MAX_MS);
+}
+
+unsigned int msm_vfe_video_bandwidth(struct camss_video *video, u64 *rate)
+{
+	struct vfe_line *line = container_of(video, struct vfe_line, video_out);
+	const struct v4l2_pix_format_mplane *pix = &video->active_fmt.fmt.pix_mp;
+	u64 time = vfe_frame_time(line, true);
+	u64 size = 0;
+	unsigned int i;
+
+	for (i = 0; i < pix->num_planes; i++)
+		size += pix->plane_fmt[i].sizeimage;
+
+	/* Bytes in a millisecond are kilobytes in a second, plus 10 percent */
+	*rate = time ? div64_u64(size * 1100, time) : 0;
+
+	return to_vfe(line)->res->icc_path;
 }
 
 void vfe_abort(struct vfe_device *vfe)
