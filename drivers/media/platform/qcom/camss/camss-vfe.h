@@ -172,6 +172,8 @@ struct vfe_isr_ops {
 
 struct vfe_subdev_resources {
 	bool is_lite;
+	/* The image processing pipeline is supported */
+	bool has_isp;
 	u8 line_num;
 	/* Interconnect path of the write masters, 0 if there is a fixed vote */
 	u8 icc_path;

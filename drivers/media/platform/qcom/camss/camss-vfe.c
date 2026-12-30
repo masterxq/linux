@@ -2730,5 +2730,5 @@ bool vfe_is_lite(struct vfe_device *vfe)
 
 bool vfe_has_isp(struct vfe_device *vfe)
 {
-	return vfe->camss->res->version == CAMSS_845 && !vfe_is_lite(vfe);
+	return vfe->camss->res->vfe_res[vfe->id].vfe.has_isp;
 }

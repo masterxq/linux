@@ -977,10 +977,17 @@ __csid_get_format(struct csid_device *csid,
 	return &csid->fmt[pad];
 }
 
+/* Whether the VFE behind the PIX port has a pipeline that is supported */
+static bool csid_feeds_isp(struct csid_device *csid)
+{
+	const struct camss_resources *res = csid->camss->res;
+
+	return csid->id < res->vfe_num && res->vfe_res[csid->id].vfe.has_isp;
+}
+
 static bool csid_has_ipp_crop(struct csid_device *csid, unsigned int pad)
 {
-	return !csid_is_lite(csid) &&
-	       csid->res->hw_ops == &csid_ops_gen2 &&
+	return csid_feeds_isp(csid) &&
 	       pad == MSM_CSID_PAD_FIRST_SRC + VFE_LINE_PIX;
 }
 
@@ -1246,7 +1253,7 @@ static int csid_set_format(struct v4l2_subdev *sd,
 
 	/* Propagate the format from sink to source pads */
 	if (fmt->pad == MSM_CSID_PAD_SINK) {
-		if (!csid_is_lite(csid) && csid->res->hw_ops == &csid_ops_gen2) {
+		if (csid_feeds_isp(csid)) {
 			struct v4l2_rect *crop = __csid_get_crop(csid, sd_state, fmt->which);
 
 			if (crop) {
