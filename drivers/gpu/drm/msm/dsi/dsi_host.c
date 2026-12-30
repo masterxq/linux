@@ -2529,7 +2529,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	if (ret) {
 		pr_err("%s: failed to enable link clocks. ret=%d\n",
 		       __func__, ret);
-		goto fail_disable_reg;
+		goto fail_put_pm;
 	}
 
 	ret = pinctrl_pm_select_default_state(&msm_host->pdev->dev);
@@ -2552,8 +2552,13 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 
 fail_disable_clk:
 	cfg_hnd->ops->link_clk_disable(msm_host);
+fail_put_pm:
+	/*
+	 * The link clocks may be left at a wrong rate. Forget the current OPP,
+	 * or dev_pm_opp_set_rate() skips setting the same rate at the next try.
+	 */
+	dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
 	pm_runtime_put(&msm_host->pdev->dev);
-fail_disable_reg:
 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
 			       msm_host->supplies);
 unlock_ret:
