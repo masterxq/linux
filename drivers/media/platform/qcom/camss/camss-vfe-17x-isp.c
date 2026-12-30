@@ -2304,6 +2304,13 @@ void vfe170_isp_isr_epoch(struct vfe_device *vfe)
 		vfe_fill_output(&vfe->line[VFE_LINE_VIEW]);
 		if (isp->streaming)
 			isp_stats_fill(isp);
+		/*
+		 * Not only with something new: a composite group does not report
+		 * the end of a frame that started without a register update if
+		 * there is none until then. If the next frame starts without one
+		 * as well, all later reports of the group come a frame late.
+		 */
+		vfe->res->hw_ops->reg_update(vfe, VFE_LINE_PIX);
 	}
 	if (isp->streaming && (isp->params_ready || isp_first_params(isp)))
 		kthread_queue_work(isp->worker, &isp->params_work);
