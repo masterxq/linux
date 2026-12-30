@@ -257,7 +257,7 @@ static void __csid_ctrl_ipp(struct csid_device *csid, int enable)
 	writel_relaxed(val, csid->base + CSID_IPP_CTRL);
 }
 
-static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 vc)
+static struct csid_ipp_setup csid_ipp_setup(struct csid_device *csid, u8 vc)
 {
 	struct v4l2_mbus_framefmt *sink_fmt = &csid->fmt[MSM_CSID_PAD_SINK];
 	struct v4l2_mbus_framefmt *src_fmt =
@@ -267,10 +267,14 @@ static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 
 				   csid->res->formats->nformats,
 				   src_fmt->code);
 	struct v4l2_rect *crop = &csid->ipp_crop;
-	bool crop_en = false;
-	u32 hcrop = 0;
-	u32 vcrop = 0;
-	u32 val;
+	struct csid_ipp_setup setup = { };
+
+	setup.cfg0 = 1 << IPP_CFG0_FORMAT_MEASURE_EN |
+		     1 << IPP_CFG0_TIMESTAMP_EN |
+		     1 << IPP_CFG0_PIX_STORE_EN |
+		     format->decode_format << IPP_CFG0_DECODE_FORMAT |
+		     format->data_type << IPP_CFG0_DATA_TYPE |
+		     vc << IPP_CFG0_VIRTUAL_CHANNEL;
 
 	if (!csid->testgen.enabled && crop->width && crop->height &&
 	    (crop->left > 0 || crop->top > 0 ||
@@ -279,23 +283,32 @@ static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 
 		u32 end_x = crop->left + crop->width - 1;
 		u32 end_y = crop->top + crop->height - 1;
 
-		crop_en = true;
-		hcrop = ((end_x & 0xffff) << 16) | (crop->left & 0xffff);
-		vcrop = ((end_y & 0xffff) << 16) | (crop->top & 0xffff);
+		setup.cfg0 |= 1 << IPP_CFG0_CROP_H_EN |
+			      1 << IPP_CFG0_CROP_V_EN |
+			      1 << IPP_CFG0_EARLY_EOF_EN;
+		setup.hcrop = ((end_x & 0xffff) << 16) | (crop->left & 0xffff);
+		setup.vcrop = ((end_y & 0xffff) << 16) | (crop->top & 0xffff);
 	}
 
-	val = 1 << IPP_CFG0_FORMAT_MEASURE_EN;
-	val |= 1 << IPP_CFG0_TIMESTAMP_EN;
-	val |= 1 << IPP_CFG0_PIX_STORE_EN;
-	if (crop_en) {
-		val |= 1 << IPP_CFG0_CROP_H_EN;
-		val |= 1 << IPP_CFG0_CROP_V_EN;
-		val |= 1 << IPP_CFG0_EARLY_EOF_EN;
-	}
-	val |= format->decode_format << IPP_CFG0_DECODE_FORMAT;
-	val |= format->data_type << IPP_CFG0_DATA_TYPE;
-	val |= vc << IPP_CFG0_VIRTUAL_CHANNEL;
-	writel_relaxed(val, csid->base + CSID_IPP_CFG0);
+	return setup;
+}
+
+static bool csid_ipp_changed(struct csid_device *csid, u8 vc)
+{
+	struct csid_ipp_setup setup = csid_ipp_setup(csid, vc);
+
+	return setup.cfg0 != csid->ipp_setup.cfg0 ||
+	       setup.hcrop != csid->ipp_setup.hcrop ||
+	       setup.vcrop != csid->ipp_setup.vcrop;
+}
+
+static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 vc)
+{
+	struct csid_ipp_setup setup = csid_ipp_setup(csid, vc);
+	u32 val;
+
+	csid->ipp_setup = setup;
+	writel_relaxed(setup.cfg0, csid->base + CSID_IPP_CFG0);
 
 	/* CSID_TIMESTAMP_STB_POST_IRQ */
 	writel_relaxed(2 << IPP_CFG1_TIMESTAMP_STB_SEL,
@@ -307,8 +320,8 @@ static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 
 	writel_relaxed(1, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PERIOD);
 	writel_relaxed(0, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PATTERN);
 
-	writel_relaxed(hcrop, csid->base + CSID_IPP_H_CROP_CFG);
-	writel_relaxed(vcrop, csid->base + CSID_IPP_V_CROP_CFG);
+	writel_relaxed(setup.hcrop, csid->base + CSID_IPP_H_CROP_CFG);
+	writel_relaxed(setup.vcrop, csid->base + CSID_IPP_V_CROP_CFG);
 
 	writel_relaxed(1, csid->base + CSID_IPP_PIX_DROP_PERIOD);
 	writel_relaxed(0, csid->base + CSID_IPP_PIX_DROP_PATTERN);
@@ -476,10 +489,11 @@ static void csid_configure_port(struct csid_device *csid, u8 port,
 		/*
 		 * A port that was halted while another one kept running is
 		 * still enabled and only has to be resumed, unless it changes
-		 * between image and metadata.
+		 * between image and metadata, or to another crop.
 		 */
 		val = readl_relaxed(csid->base + cfg0);
 		if (only || !(val & port_en) ||
+		    (ipp && csid_ipp_changed(csid, 0)) ||
 		    (!ipp && ((val >> RDI_CFG0_DATA_TYPE) & 0x3f) !=
 			     csid_rdi_data_type(csid, port))) {
 			if (ipp)

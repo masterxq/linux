@@ -196,6 +196,12 @@ struct csid_device {
 	struct csid_phy_config phy;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
 	struct v4l2_rect ipp_crop;
+	/* What the PIX port has been set up with */
+	struct csid_ipp_setup {
+		u32 cfg0;
+		u32 hcrop;
+		u32 vcrop;
+	} ipp_setup;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;
 	const struct csid_subdev_resources *res;
