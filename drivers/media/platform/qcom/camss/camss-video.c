@@ -305,26 +305,31 @@ static struct v4l2_subdev *video_next_subdev(struct media_entity *entity,
 
 /*
  * video_set_subdev_stream - Start or stop one subdevice of the pipeline
+ * @video: Video node
  * @sd: Subdevice
  * @port: Source pad of the subdevice
  * @enable: Start or stop
  *
- * The CSID and the CSIPHY can feed more than one video node at a time.
+ * The CSID and the CSIPHY can feed more than one video node at a time. The
+ * sensor goes on when one of them stops, so its line of the VFE has to stop in
+ * order before the buffers are returned.
  *
  * Return 1 when the subdevices further up keep the state they have because of
  * another stream, 0 on success or a negative error code otherwise
  */
-static int video_set_subdev_stream(struct v4l2_subdev *sd, unsigned int port,
+static int video_set_subdev_stream(struct camss_video *video,
+				   struct v4l2_subdev *sd, unsigned int port,
 				   int enable)
 {
+	bool shared = msm_vfe_drains(video);
 	bool transitioned;
 	int ret;
 
-	if (msm_csid_has_ports(sd))
+	if (shared && msm_csid_has_ports(sd))
 		return msm_csid_set_stream_port(sd, port - MSM_CSID_PAD_FIRST_SRC,
 						enable);
 
-	if (msm_csiphy_is_entity(&sd->entity)) {
+	if (shared && msm_csiphy_is_entity(&sd->entity)) {
 		ret = msm_csiphy_set_stream_ref(sd, enable, &transitioned);
 		if (ret < 0)
 			return ret;
@@ -351,7 +356,7 @@ static void video_stop_subdevs(struct camss_video *video,
 	int ret;
 
 	while ((subdev = video_next_subdev(entity, &port)) && subdev != last) {
-		ret = video_set_subdev_stream(subdev, port, 0);
+		ret = video_set_subdev_stream(video, subdev, port, 0);
 		if (ret > 0)
 			break;
 		if (ret < 0)
@@ -370,7 +375,7 @@ static int video_start_subdevs(struct camss_video *video)
 	int ret;
 
 	while ((subdev = video_next_subdev(entity, &port))) {
-		ret = video_set_subdev_stream(subdev, port, 1);
+		ret = video_set_subdev_stream(video, subdev, port, 1);
 		if (ret > 0)
 			break;
 		if (ret < 0) {

@@ -138,6 +138,8 @@ struct vfe_device;
 struct vfe170_isp;
 
 struct vfe_hw_ops {
+	/* A line can stop while others go on, see vfe_disable_output() */
+	bool drains;
 	void (*enable_irq)(struct vfe_device *vfe);
 	void (*global_reset)(struct vfe_device *vfe);
 	u32 (*hw_version)(struct vfe_device *vfe);
@@ -270,6 +272,12 @@ int vfe_reserve_wm(struct vfe_device *vfe, enum vfe_line_id line_id);
  * Return 0 on success or a negative error code otherwise
  */
 int vfe_reset(struct vfe_device *vfe);
+
+/*
+ * msm_vfe_drains - Check for a VFE whose lines can stop one by one
+ * @video: Video node of the VFE
+ */
+bool msm_vfe_drains(struct camss_video *video);
 
 /*
  * vfe_drain_timeout - Time to wait for the hardware to fill its buffers

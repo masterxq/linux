@@ -1103,7 +1103,7 @@ static void vfe_disable_output(struct vfe_line *line)
 	 * the stop has to be latched before the buffers are given back. For a
 	 * system sleep all lines stop and the driver keeps the buffers.
 	 */
-	drain = vfe->stream_count > 1 && ops == &vfe_ops_170 && !vfe->failed &&
+	drain = vfe->stream_count > 1 && ops->drains && !vfe->failed &&
 		!line->video_out.suspended;
 	if (drain) {
 		reinit_completion(&output->reg_update);
@@ -2729,6 +2729,13 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
 bool vfe_is_lite(struct vfe_device *vfe)
 {
 	return vfe->camss->res->vfe_res[vfe->id].vfe.is_lite;
+}
+
+bool msm_vfe_drains(struct camss_video *video)
+{
+	struct vfe_line *line = container_of(video, struct vfe_line, video_out);
+
+	return to_vfe(line)->res->hw_ops->drains;
 }
 
 bool vfe_has_isp(struct vfe_device *vfe)
