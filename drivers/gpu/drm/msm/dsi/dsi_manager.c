@@ -352,6 +352,10 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		goto disable_phy;
 
+	/* Nothing to undo if dsi_mgr_bridge_pre_enable() failed */
+	if (!msm_dsi->phy_enabled)
+		return;
+
 	ret = msm_dsi_host_disable(host);
 	if (ret)
 		pr_err("%s: host %d disable failed, %d\n", __func__, id, ret);
