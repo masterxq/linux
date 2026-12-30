@@ -1371,8 +1371,8 @@ static const struct camss_subdev_resources csid_res_845[] = {
 				{ 384000000 },
 				{ 80000000 },
 				{ 0 },
-				{ 19200000, 100000000, 320000000, 404000000, 480000000, 600000000 },
-				{ 320000000 },
+				{ 0 },
+				{ 0 },
 				{ 0 },
 				{ 19200000, 75000000, 384000000, 538666667 },
 				{ 384000000 } },
@@ -1399,8 +1399,8 @@ static const struct camss_subdev_resources csid_res_845[] = {
 				{ 384000000 },
 				{ 80000000 },
 				{ 0 },
-				{ 19200000, 100000000, 320000000, 404000000, 480000000, 600000000 },
-				{ 320000000 },
+				{ 0 },
+				{ 0 },
 				{ 0 },
 				{ 19200000, 75000000, 384000000, 538666667 },
 				{ 384000000 } },
@@ -1427,8 +1427,8 @@ static const struct camss_subdev_resources csid_res_845[] = {
 				{ 384000000 },
 				{ 80000000 },
 				{ 0 },
-				{ 19200000, 100000000, 320000000, 404000000, 480000000, 600000000 },
-				{ 320000000 },
+				{ 0 },
+				{ 0 },
 				{ 0 },
 				{ 19200000, 75000000, 384000000, 538666667 },
 				{ 384000000 } },
@@ -1463,12 +1463,15 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 		.reg = { "vfe0" },
 		.interrupt = { "vfe0" },
 		.vfe = {
-			.line_num = 4,
+			.has_isp = true,
+			.line_num = 5,
+			.icc_path = 1,
 			.pd_name = "ife0",
 			.has_pd = true,
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_845
+			.formats_pix = &vfe_formats_pix_170,
+			.formats_view = &vfe_formats_view_170
 		}
 	},
 
@@ -1491,12 +1494,15 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 		.reg = { "vfe1" },
 		.interrupt = { "vfe1" },
 		.vfe = {
-			.line_num = 4,
+			.has_isp = true,
+			.line_num = 5,
+			.icc_path = 2,
 			.pd_name = "ife1",
 			.has_pd = true,
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
-			.formats_pix = &vfe_formats_pix_845
+			.formats_pix = &vfe_formats_pix_170,
+			.formats_view = &vfe_formats_view_170
 		}
 	},
 
@@ -1520,6 +1526,7 @@ static const struct camss_subdev_resources vfe_res_845[] = {
 		.vfe = {
 			.is_lite = true,
 			.line_num = 4,
+			.icc_path = 2,
 			.hw_ops = &vfe_ops_170,
 			.formats_rdi = &vfe_formats_rdi_845,
 			.formats_pix = &vfe_formats_pix_845
@@ -5046,9 +5053,11 @@ static int camss_link_entities(struct camss *camss)
 				for (j = 0; j < camss->vfe[k].res->line_num; j++) {
 					struct v4l2_subdev *csid = &camss->csid[i].subdev;
 					struct v4l2_subdev *vfe = &camss->vfe[k].line[j].subdev;
+					/* Two outputs of one image */
+					int port = j == VFE_LINE_VIEW ? VFE_LINE_PIX : j;
 
 					ret = media_create_pad_link(&csid->entity,
-								    MSM_CSID_PAD_FIRST_SRC + j,
+								    MSM_CSID_PAD_FIRST_SRC + port,
 								    &vfe->entity,
 								    MSM_VFE_PAD_SINK,
 								    0);
@@ -5407,6 +5416,8 @@ static int camss_probe(struct platform_device *pdev)
 	camss->res = of_device_get_match_data(dev);
 
 	atomic_set(&camss->ref_count, 0);
+	mutex_init(&camss->stream_lock);
+	INIT_LIST_HEAD(&camss->streams);
 	camss->dev = dev;
 	platform_set_drvdata(pdev, camss);
 
@@ -5807,6 +5818,45 @@ static const struct of_device_id camss_dt_match[] = {
 
 MODULE_DEVICE_TABLE(of, camss_dt_match);
 
+/*
+ * camss_update_bandwidth - Vote for the bandwidth the running streams need
+ * @camss: CAMSS device
+ *
+ * The table has the lowest vote. Called with the stream lock held and the
+ * device powered.
+ */
+void camss_update_bandwidth(struct camss *camss)
+{
+	const struct resources_icc *icc_res = camss->res->icc_res;
+	u64 rate[ARRAY_SIZE(camss->icc_path)] = { 0 };
+	struct camss_video *video;
+	unsigned int i;
+	u64 need;
+
+	lockdep_assert_held(&camss->stream_lock);
+
+	list_for_each_entry(video, &camss->streams, stream) {
+		i = msm_vfe_video_bandwidth(video, &need);
+		rate[i] += need;
+	}
+
+	/* The first path is the one of the registers */
+	for (i = 1; i < camss->res->icc_path_num; i++) {
+		u32 avg = max_t(u64, rate[i], icc_res[i].icc_bw_tbl.avg);
+		u32 peak = max_t(u64, rate[i], icc_res[i].icc_bw_tbl.peak);
+
+		if (!rate[i] && !camss->icc_raised[i])
+			continue;
+
+		dev_dbg(camss->dev, "%s: %llu kB/s, voting for %u\n",
+			icc_res[i].name, rate[i], avg);
+		camss->icc_raised[i] = rate[i];
+		if (icc_set_bw(camss->icc_path[i], avg, peak))
+			dev_warn(camss->dev, "Failed to vote for %s\n",
+				 icc_res[i].name);
+	}
+}
+
 static int __maybe_unused camss_runtime_suspend(struct device *dev)
 {
 	struct camss *camss = dev_get_drvdata(dev);
@@ -5840,7 +5890,34 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * The IOMMU stops to translate when it is shut down. Nothing may write to memory
+ * any more by then, the accesses would go to physical addresses.
+ */
+static void camss_shutdown(struct platform_device *pdev)
+{
+	msm_video_shutdown(platform_get_drvdata(pdev));
+}
+
+/*
+ * The sensors and their bus may be suspended before and resumed after this
+ * device. Stop and start the streams while all devices are functional.
+ */
+static int camss_pm_prepare(struct device *dev)
+{
+	msm_video_suspend(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+static void camss_pm_complete(struct device *dev)
+{
+	msm_video_resume(dev_get_drvdata(dev));
+}
+
 static const struct dev_pm_ops camss_pm_ops = {
+	.prepare = pm_sleep_ptr(camss_pm_prepare),
+	.complete = pm_sleep_ptr(camss_pm_complete),
 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(camss_runtime_suspend, camss_runtime_resume, NULL)
@@ -5849,6 +5926,7 @@ static const struct dev_pm_ops camss_pm_ops = {
 static struct platform_driver qcom_camss_driver = {
 	.probe = camss_probe,
 	.remove = camss_remove,
+	.shutdown = camss_shutdown,
 	.driver = {
 		.name = "qcom-camss",
 		.of_match_table = camss_dt_match,

@@ -1488,6 +1488,11 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 	case V4L2_META_FMT_MALI_C55_STATS:	descr = "ARM Mali-C55 ISP 3A Statistics"; break;
 	case V4L2_META_FMT_RPPX1_PARAMS:	descr = "Dreamchip RPP-X1 ISP Parameters"; break;
 	case V4L2_META_FMT_RPPX1_STATS:	descr = "Dreamchip RPP-X1 ISP Statistics"; break;
+	case V4L2_META_FMT_QCOM_VFE170_PARAMS:	descr = "Qualcomm VFE 170 ISP Parameters"; break;
+	case V4L2_META_FMT_QCOM_VFE170_STATS:	descr = "Qualcomm VFE 170 ISP Statistics"; break;
+	case V4L2_META_FMT_QCOM_IPE170_PARAMS:	descr = "Qualcomm IPE 170 Parameters"; break;
+	case V4L2_META_FMT_QCOM_LRME_VECTORS:	descr = "Qualcomm LRME Motion Vectors"; break;
+	case V4L2_META_FMT_QCOM_BPS170_PARAMS:	descr = "Qualcomm BPS 170 Parameters"; break;
 	case V4L2_PIX_FMT_NV12_8L128:	descr = "NV12 (8x128 Linear)"; break;
 	case V4L2_PIX_FMT_NV12M_8L128:	descr = "NV12M (8x128 Linear)"; break;
 	case V4L2_PIX_FMT_NV12_10BE_8L128:	descr = "10-bit NV12 (8x128 Linear, BE)"; break;
@@ -1559,6 +1564,9 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 		case V4L2_PIX_FMT_MT21C:	descr = "Mediatek Compressed Format"; break;
 		case V4L2_PIX_FMT_QC08C:	descr = "QCOM Compressed 8-bit Format"; break;
 		case V4L2_PIX_FMT_QC10C:	descr = "QCOM Compressed 10-bit Format"; break;
+		case V4L2_PIX_FMT_QCOM_P010_DS:	descr = "QCOM P010 with Reduced Images"; break;
+		case V4L2_PIX_FMT_QCOM_P010_DS64: descr = "QCOM P010 with 3 Reduced Images"; break;
+		case V4L2_PIX_FMT_QCOM_PD10: descr = "QCOM PD10 YUV 4:2:0"; break;
 		case V4L2_PIX_FMT_AJPG:		descr = "Aspeed JPEG"; break;
 		case V4L2_PIX_FMT_AV1_FRAME:	descr = "AV1 Frame"; break;
 		case V4L2_PIX_FMT_AV1:		descr = "AV1 OBU Stream"; break;

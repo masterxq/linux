@@ -67,6 +67,8 @@ struct csid_testgen_config {
 	const char * const*modes;
 	u8 nmodes;
 	u8 enabled;
+	/* Format of the frames, the same for all ports */
+	struct v4l2_mbus_framefmt fmt;
 };
 
 struct csid_phy_config {
@@ -86,6 +88,16 @@ struct csid_hw_ops {
 	 * @csid: CSID device
 	 */
 	void (*configure_stream)(struct csid_device *csid, u8 enable);
+
+	/*
+	 * configure_port - Configures and starts or halts a single output port
+	 * @csid: CSID device
+	 * @port: Output port
+	 * @enable: Start or halt
+	 * @only: No other port is streaming
+	 */
+	void (*configure_port)(struct csid_device *csid, u8 port, u8 enable,
+			       bool only);
 
 	/*
 	 * configure_testgen_pattern - Validates and configures output pattern mode
@@ -143,6 +155,17 @@ struct csid_hw_ops {
 	 * @is_clear: Indicate if it is clearing reg update or setting reg update
 	 */
 	void (*reg_update)(struct csid_device *csid, int port_id, bool is_clear);
+
+	/*
+	 * pix_frame_starts - Read when the last two frames of the PIX port began
+	 * @csid: CSID device
+	 * @last: Time of the last one
+	 * @previous: Time of the one before
+	 *
+	 * Low half of the time stamps of the hardware
+	 */
+	void (*pix_frame_starts)(struct csid_device *csid, u32 *last,
+				 u32 *previous);
 };
 
 struct csid_subdev_resources {
@@ -168,8 +191,19 @@ struct csid_device {
 	struct completion reset_complete;
 	struct csid_testgen_config testgen;
 	bool tpg_linked;
+	u32 active_ports;
+	u8 port_users[MSM_CSID_MAX_SRC_STREAMS];
+	/* Where the sensor puts the metadata for each output port */
+	struct v4l2_mbus_frame_desc_entry_csi2 meta[MSM_CSID_MAX_SRC_STREAMS];
 	struct csid_phy_config phy;
 	struct v4l2_mbus_framefmt fmt[MSM_CSID_PADS_NUM];
+	struct v4l2_rect ipp_crop;
+	/* What the PIX port has been set up with */
+	struct csid_ipp_setup {
+		u32 cfg0;
+		u32 hcrop;
+		u32 vcrop;
+	} ipp_setup;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *testgen_mode;
 	const struct csid_subdev_resources *res;
@@ -211,6 +245,12 @@ int msm_csid_register_entity(struct csid_device *csid,
 void msm_csid_unregister_entity(struct csid_device *csid);
 
 void msm_csid_get_csid_id(struct media_entity *entity, u8 *id);
+
+bool msm_csid_has_ports(struct v4l2_subdev *sd);
+
+int msm_csid_check_output(struct media_pad *pad);
+
+int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable);
 
 extern const char * const csid_testgen_modes[];
 

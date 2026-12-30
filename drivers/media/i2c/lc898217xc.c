@@ -3,6 +3,7 @@
 
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
@@ -22,6 +23,9 @@
 #define LC898217XC_MIN_FOCUS_POS 0
 #define LC898217XC_FOCUS_STEPS 1
 #define LC898217XC_DAC_ADDR CCI_REG16(0x84)
+/* Not zero while the actuator does not take a position yet */
+#define LC898217XC_BUSY_ADDR CCI_REG8(0xb3)
+#define LC898217XC_READY_TIMEOUT_US (100 * USEC_PER_MSEC)
 
 static const char *const lc898217xc_supply_names[] = {
 	"vdd",
@@ -51,6 +55,19 @@ static int lc898217xc_set_dac(struct lc898217xc *lc898217xc, u16 val)
 		dev_err(&client->dev, "failed to set DAC: %d\n", ret);
 
 	return ret;
+}
+
+static int lc898217xc_wait_ready(struct lc898217xc *lc898217xc)
+{
+	int ret, err;
+	u64 busy;
+
+	ret = read_poll_timeout(cci_read, err, err || !busy, 2000,
+				LC898217XC_READY_TIMEOUT_US, false,
+				lc898217xc->regmap, LC898217XC_BUSY_ADDR,
+				&busy, NULL);
+
+	return ret ?: err;
 }
 
 static int lc898217xc_power_on(struct lc898217xc *lc898217xc) {
@@ -94,8 +111,13 @@ static int __maybe_unused lc898217xc_runtime_resume(struct device *dev)
 	/*
 	 * The actuator powers up with the lens at rest. Move it to the
 	 * position of the control, which s_ctrl only stores while the device
-	 * is not active (it is not yet during this callback).
+	 * is not active (it is not yet during this callback). A position
+	 * written before the actuator has finished its own start is lost.
 	 */
+	ret = lc898217xc_wait_ready(lc898217xc);
+	if (ret)
+		dev_warn(dev, "not ready after power on: %d\n", ret);
+
 	ret = lc898217xc_set_dac(lc898217xc, v4l2_ctrl_g_ctrl(lc898217xc->focus));
 	if (ret)
 		lc898217xc_power_off(lc898217xc);
@@ -112,9 +134,11 @@ static int lc898217xc_set_ctrl(struct v4l2_ctrl *ctrl)
 
 	/*
 	 * While powered off the value is only kept in the control; runtime
-	 * resume writes it.
+	 * resume writes it. Without a user the actuator stays powered until
+	 * the autosuspend delay is over, and there is no resume if a user
+	 * comes back before that.
 	 */
-	if (!pm_runtime_get_if_in_use(dev))
+	if (pm_runtime_get_if_active(dev) <= 0)
 		return 0;
 
 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)

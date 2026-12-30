@@ -536,8 +536,9 @@ static int __sync_device_with_v4l2_controls(struct v4l2_flash *v4l2_flash)
 		if (WARN_ON_ONCE(!fled_cdev))
 			return -EINVAL;
 
+		/* A read may have replaced val with the current that is possible */
 		ret = led_set_flash_brightness(fled_cdev,
-					ctrls[FLASH_INTENSITY]->val);
+					ctrls[FLASH_INTENSITY]->cur.val);
 		if (ret < 0)
 			return ret;
 	}

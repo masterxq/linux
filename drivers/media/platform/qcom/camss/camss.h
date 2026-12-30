@@ -133,10 +133,14 @@ struct camss {
 	struct vfe_device *vfe;
 	void __iomem *csid_wrapper_base;
 	atomic_t ref_count;
+	struct mutex stream_lock; /* start and stop of the pipelines */
+	struct list_head streams; /* running streams, in the order of their start */
+	bool shutdown; /* no stream may start any more */
 	int genpd_num;
 	struct device *genpd;
 	struct device_link *genpd_link;
 	struct icc_path *icc_path[ICC_SM8250_COUNT];
+	bool icc_raised[ICC_SM8250_COUNT]; /* the vote depends on the streams */
 	const struct camss_resources *res;
 };
 
@@ -176,6 +180,7 @@ void camss_pm_domain_off(struct camss *camss, int id);
 int camss_vfe_get(struct camss *camss, int id);
 void camss_vfe_put(struct camss *camss, int id);
 void camss_delete(struct camss *camss);
+void camss_update_bandwidth(struct camss *camss);
 void camss_buf_done(struct camss *camss, int hw_id, int port_id);
 void camss_reg_update(struct camss *camss, int hw_id,
 		      int port_id, bool is_clear);

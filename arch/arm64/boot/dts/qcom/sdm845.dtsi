@@ -828,6 +828,7 @@
 
 		camera_mem: camera-mem@8bf00000 {
 			reg = <0 0x8bf00000 0 0x500000>;
+			iommu-addresses = <&ipe 0x0 0x0 0x0 0x500000>;
 			no-map;
 		};
 
@@ -4654,6 +4655,188 @@
 				#address-cells = <1>;
 				#size-cells = <0>;
 			};
+		};
+
+		ipe: video-processor@ac10000 {
+			compatible = "qcom,sdm845-ipe";
+			reg = <0 0x0ac10000 0 0x8000>,
+			      <0 0x0ac40000 0 0x1000>,
+			      <0 0x0ac42000 0 0x5000>;
+			reg-names = "icp",
+				    "cpas",
+				    "camnoc";
+
+			interrupts = <GIC_SPI 463 IRQ_TYPE_EDGE_RISING>;
+
+			clocks = <&gcc GCC_CAMERA_AHB_CLK>,
+				 <&gcc GCC_CAMERA_AXI_CLK>,
+				 <&clock_camcc CAM_CC_SLOW_AHB_CLK_SRC>,
+				 <&clock_camcc CAM_CC_FAST_AHB_CLK_SRC>,
+				 <&clock_camcc CAM_CC_SOC_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&clock_camcc CAM_CC_ICP_CLK>,
+				 <&clock_camcc CAM_CC_IPE_0_AHB_CLK>,
+				 <&clock_camcc CAM_CC_IPE_0_AREG_CLK>,
+				 <&clock_camcc CAM_CC_IPE_0_AXI_CLK>,
+				 <&clock_camcc CAM_CC_IPE_0_CLK>,
+				 <&clock_camcc CAM_CC_IPE_1_AHB_CLK>,
+				 <&clock_camcc CAM_CC_IPE_1_AREG_CLK>,
+				 <&clock_camcc CAM_CC_IPE_1_AXI_CLK>,
+				 <&clock_camcc CAM_CC_IPE_1_CLK>,
+				 <&clock_camcc CAM_CC_BPS_AHB_CLK>,
+				 <&clock_camcc CAM_CC_BPS_AREG_CLK>,
+				 <&clock_camcc CAM_CC_BPS_AXI_CLK>,
+				 <&clock_camcc CAM_CC_BPS_CLK>;
+			clock-names = "gcc_ahb",
+				      "gcc_axi",
+				      "slow_ahb",
+				      "fast_ahb",
+				      "soc_ahb",
+				      "cpas_ahb",
+				      "camnoc_axi",
+				      "icp",
+				      "ipe0_ahb",
+				      "ipe0_areg",
+				      "ipe0_axi",
+				      "ipe0",
+				      "ipe1_ahb",
+				      "ipe1_areg",
+				      "ipe1_axi",
+				      "ipe1",
+				      "bps_ahb",
+				      "bps_areg",
+				      "bps_axi",
+				      "bps";
+
+			interconnects = <&gladiator_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+					 &mem_noc SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "config",
+					     "memory";
+
+			iommus = <&apps_smmu 0x1020 0x8>,
+				 <&apps_smmu 0x1030 0x0>,
+				 <&apps_smmu 0x1040 0x8>,
+				 <&apps_smmu 0x1050 0x0>,
+				 <&apps_smmu 0x1078 0x2>;
+
+			memory-region = <&camera_mem>;
+
+			operating-points-v2 = <&ipe_opp_table>;
+
+			power-domains = <&clock_camcc TITAN_TOP_GDSC>,
+					<&clock_camcc IPE_0_GDSC>,
+					<&clock_camcc IPE_1_GDSC>,
+					<&clock_camcc BPS_GDSC>,
+					<&rpmhpd SDM845_CX>;
+			power-domain-names = "top",
+					     "ipe0",
+					     "ipe1",
+					     "bps",
+					     "cx";
+
+			status = "disabled";
+
+			ipe_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-404000000 {
+					opp-hz = /bits/ 64 <404000000 404000000>;
+					required-opps = <&rpmhpd_opp_svs>;
+				};
+
+				opp-480000000 {
+					opp-hz = /bits/ 64 <480000000 480000000>;
+					required-opps = <&rpmhpd_opp_svs_l1>;
+				};
+
+				opp-538666667 {
+					opp-hz = /bits/ 64 <538666667 538666667>;
+					required-opps = <&rpmhpd_opp_nom>;
+				};
+
+				opp-600000000 {
+					opp-hz = /bits/ 64 <600000000 600000000>;
+					required-opps = <&rpmhpd_opp_turbo>;
+				};
+			};
+		};
+
+		jpeg_enc: jpeg-encoder@ac4e000 {
+			compatible = "qcom,sdm845-jpeg-enc";
+			reg = <0 0x0ac4e000 0 0x4000>;
+
+			interrupts = <GIC_SPI 474 IRQ_TYPE_EDGE_RISING>;
+
+			clocks = <&gcc GCC_CAMERA_AHB_CLK>,
+				 <&gcc GCC_CAMERA_AXI_CLK>,
+				 <&clock_camcc CAM_CC_SOC_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&clock_camcc CAM_CC_JPEG_CLK>;
+			clock-names = "gcc_ahb",
+				      "gcc_axi",
+				      "soc_ahb",
+				      "cpas_ahb",
+				      "camnoc_axi",
+				      "jpeg";
+
+			interconnects = <&gladiator_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+					 &mem_noc SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "config",
+					     "memory";
+
+			iommus = <&apps_smmu 0x1060 0x8>;
+
+			power-domains = <&rpmhpd SDM845_CX>,
+					<&clock_camcc TITAN_TOP_GDSC>;
+			power-domain-names = "cx",
+					     "top";
+			required-opps = <&rpmhpd_opp_nom>;
+
+			status = "disabled";
+		};
+
+		lrme: motion-estimation@ac6b000 {
+			compatible = "qcom,sdm845-lrme";
+			reg = <0 0x0ac6b000 0 0xa00>;
+
+			interrupts = <GIC_SPI 476 IRQ_TYPE_EDGE_RISING>;
+
+			clocks = <&gcc GCC_CAMERA_AHB_CLK>,
+				 <&gcc GCC_CAMERA_AXI_CLK>,
+				 <&clock_camcc CAM_CC_SOC_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CPAS_AHB_CLK>,
+				 <&clock_camcc CAM_CC_CAMNOC_AXI_CLK>,
+				 <&clock_camcc CAM_CC_LRME_CLK>;
+			clock-names = "gcc_ahb",
+				      "gcc_axi",
+				      "soc_ahb",
+				      "cpas_ahb",
+				      "camnoc_axi",
+				      "lrme";
+
+			interconnects = <&gladiator_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+					 &mem_noc SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "config",
+					     "memory";
+
+			iommus = <&apps_smmu 0x1038 0x0>,
+				 <&apps_smmu 0x1058 0x0>;
+
+			power-domains = <&rpmhpd SDM845_CX>,
+					<&clock_camcc TITAN_TOP_GDSC>;
+			power-domain-names = "cx",
+					     "top";
+			required-opps = <&rpmhpd_opp_svs>;
+
+			status = "disabled";
 		};
 
 		clock_camcc: clock-controller@ad00000 {

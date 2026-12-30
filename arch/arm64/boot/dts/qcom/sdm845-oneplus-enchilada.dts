@@ -20,6 +20,15 @@
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4400000>;
 
+		/*
+		 * Measured at 26 degC and 71 % between loads of 0.1 and 1.7 A
+		 * that lasted for 10 to 20 s, with the battery of a used phone.
+		 * The rise in the cold is an approximation, taken from the data
+		 * of the battery of another phone.
+		 */
+		factory-internal-resistance-micro-ohms = <235000>;
+		resistance-temp-table = <25 100>, <10 151>, <0 243>, <(-10) 547>;
+
 		/* Limit of the switching charger, Dash Charge bypasses it */
 		constant-charge-current-max-microamp = <1950000>;
 	};
@@ -47,14 +56,14 @@
 		compatible = "regulator-fixed";
 		regulator-name = "main_cam_ois";
 
-		regulator-min-microvolt = <2864000>;
-		regulator-max-microvolt = <2864000>;
+		regulator-min-microvolt = <2856000>;
+		regulator-max-microvolt = <2856000>;
 		regulator-enable-ramp-delay = <100>;
 
 		gpio = <&tlmm 40 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 
-		vin-supply = <&vreg_l22a_3p3>;
+		vin-supply = <&vreg_l21a_2p95>;
 	};
 };
 
@@ -88,6 +97,23 @@
 	monitored-battery = <&battery>;
 };
 
+&cci_i2c0 {
+	rear_cam_ois: ois@3e {
+		compatible = "rohm,bu24218";
+		reg = <0x3e>;
+
+		vdd-supply = <&main_cam_ois>;
+		vio-supply = <&cam_vio_1p8>;
+
+		nvmem-cells = <&rear_cam_ois_calibration>;
+		nvmem-cell-names = "calibration";
+
+		firmware-name = "qcom/sdm845/OnePlus/enchilada/bu24218.bin";
+
+		rohm,camera-sensor = <&rear_cam>;
+	};
+};
+
 &display_panel {
 	compatible = "samsung,sofef00-ams628nw01", "samsung,sofef00";
 
@@ -118,6 +144,12 @@
 	};
 };
 
+&ipe {
+	firmware-name = "qcom/sdm845/OnePlus/enchilada/camera_icp.elf";
+
+	status = "okay";
+};
+
 &i2c10 {
 	charging-controller@26 {
 		compatible = "oneplus,enchilada-dash";
@@ -136,6 +168,14 @@
 		oneplus,charger = <&pmi8998_charger>;
 		oneplus,usb-c-port = <&pmi8998_typec>;
 	};
+};
+
+&jpeg_enc {
+	status = "okay";
+};
+
+&lrme {
+	status = "okay";
 };
 
 &pmi8998_charger {
@@ -178,6 +218,27 @@
 		led@5 {
 			reg = <5>;
 			color = <LED_COLOR_ID_RED>;
+		};
+	};
+};
+
+&rear_cam {
+	nvmem-cells = <&rear_cam_phase_gains>;
+	nvmem-cell-names = "phase-gains";
+};
+
+&rear_cam_eeprom {
+	nvmem-layout {
+		compatible = "fixed-layout";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		rear_cam_ois_calibration: calibration@112 {
+			reg = <0x112 0x26>;
+		};
+
+		rear_cam_phase_gains: phase-gains@700 {
+			reg = <0x700 0x8e>;
 		};
 	};
 };
@@ -230,6 +291,12 @@
 			bias-pull-up;
 		};
 	};
+};
+
+/* Only the OIS controller is supplied from here. */
+&vreg_l21a_2p95 {
+	regulator-min-microvolt = <2856000>;
+	regulator-max-microvolt = <2856000>;
 };
 
 &wcd9340 {

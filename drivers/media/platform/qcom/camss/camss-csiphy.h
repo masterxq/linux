@@ -112,6 +112,7 @@ struct csiphy_device {
 	u32 timer_clk_rate;
 	struct regulator_bulk_data *supplies;
 	int num_supplies;
+	int stream_count;
 	struct csiphy_config cfg;
 	struct v4l2_mbus_framefmt fmt[MSM_CSIPHY_PADS_NUM];
 	const struct csiphy_subdev_resources *res;
@@ -128,6 +129,11 @@ int msm_csiphy_register_entity(struct csiphy_device *csiphy,
 			       struct v4l2_device *v4l2_dev);
 
 void msm_csiphy_unregister_entity(struct csiphy_device *csiphy);
+
+bool msm_csiphy_is_entity(const struct media_entity *entity);
+
+int msm_csiphy_set_stream_ref(struct v4l2_subdev *sd, int enable,
+			      bool *transitioned);
 
 extern const struct csiphy_formats csiphy_formats_8x16;
 extern const struct csiphy_formats csiphy_formats_8x96;

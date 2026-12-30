@@ -664,9 +664,50 @@ static int __clk_rcg2_fm_set_rate(struct clk_hw *hw, unsigned long rate)
 	return clk_rcg2_configure(rcg, &f_tbl);
 }
 
-static int clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
-			    unsigned long parent_rate)
+/*
+ * When the rate of a parent is set, the framework sets the rates of all its
+ * children again, to what they get from it with their configuration. That can be a
+ * bit more than the rate in the table. The search for it would then find the next
+ * entry, often with another source, which the framework knows nothing about and
+ * does not turn on. So leave the configuration as it is, if it has the parent of
+ * the framework for the source and gives the rate.
+ */
+static bool clk_rcg2_cfg_has_rate(struct clk_hw *hw, unsigned long rate,
+				  unsigned long parent_rate, u32 cfg)
 {
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	int index = clk_hw_get_parent_index(hw);
+
+	if (index < 0 ||
+	    (cfg & CFG_SRC_SEL_MASK) >> CFG_SRC_SEL_SHIFT != rcg->parent_map[index].cfg)
+		return false;
+	if (rcg->hw_clk_ctrl && !(cfg & CFG_HW_CLK_CTRL_MASK))
+		return false;
+
+	return rate == __clk_rcg2_recalc_rate(hw, parent_rate, cfg);
+}
+
+/* The same for the registers, false if their last update has failed */
+static bool clk_rcg2_has_rate(struct clk_hw *hw, unsigned long rate,
+			      unsigned long parent_rate)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	u32 cmd, cfg;
+
+	if (regmap_read(rcg->clkr.regmap, rcg->cmd_rcgr + CMD_REG, &cmd) ||
+	    regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg))
+		return false;
+
+	return !(cmd & CMD_UPDATE) &&
+	       clk_rcg2_cfg_has_rate(hw, rate, parent_rate, cfg);
+}
+
+static int clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
+			     unsigned long parent_rate)
+{
+	if (clk_rcg2_has_rate(hw, rate, parent_rate))
+		return 0;
+
 	return __clk_rcg2_set_rate(hw, rate, CEIL);
 }
 
@@ -1404,6 +1445,18 @@ static int __clk_rcg2_shared_set_rate(struct clk_hw *hw, unsigned long rate,
 static int clk_rcg2_shared_set_rate(struct clk_hw *hw, unsigned long rate,
 				    unsigned long parent_rate)
 {
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	bool has_rate;
+
+	/* If the shared rcg is parked use the cached cfg instead */
+	if (clk_hw_is_enabled(hw))
+		has_rate = clk_rcg2_has_rate(hw, rate, parent_rate);
+	else
+		has_rate = clk_rcg2_cfg_has_rate(hw, rate, parent_rate,
+						 rcg->parked_cfg);
+	if (has_rate)
+		return 0;
+
 	return __clk_rcg2_shared_set_rate(hw, rate, parent_rate, CEIL);
 }
 

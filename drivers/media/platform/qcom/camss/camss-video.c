@@ -17,16 +17,31 @@
 
 #include "camss-video.h"
 #include "camss.h"
+#include "../titan-pyramid.h"
 
 #define CAMSS_FRAME_MIN_WIDTH		1
 #define CAMSS_FRAME_MAX_WIDTH		8191
 #define CAMSS_FRAME_MIN_HEIGHT		1
 #define CAMSS_FRAME_MAX_HEIGHT_RDI	8191
 #define CAMSS_FRAME_MAX_HEIGHT_PIX	4096
+/* Lines of one plane, with the subsampled chroma behind the luma */
+#define CAMSS_FRAME_MAX_LINES		(CAMSS_FRAME_MAX_HEIGHT_RDI * 3 / 2)
 
 /* -----------------------------------------------------------------------------
  * Helper functions
  */
+
+/*
+ * video_pyramid_size - Size of a buffer that has got reduced images as well
+ * @pix: v4l2_pix_format_mplane format
+ */
+static u32 video_pyramid_size(const struct v4l2_pix_format_mplane *pix)
+{
+	struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+
+	return titan_pyramid_layout(pix->width, pix->height,
+				    pix->plane_fmt[0].bytesperline, reduced);
+}
 
 /*
  * video_mbus_to_pix_mp - Convert v4l2_mbus_framefmt to v4l2_pix_format_mplane
@@ -63,6 +78,9 @@ static int video_mbus_to_pix_mp(const struct v4l2_mbus_framefmt *mbus,
 				f->vsub[i].numerator * f->vsub[i].denominator *
 				bytesperline;
 	}
+
+	if (pix->pixelformat == V4L2_PIX_FMT_QCOM_P010_DS)
+		pix->plane_fmt[0].sizeimage = video_pyramid_size(pix);
 
 	return 0;
 }
@@ -168,10 +186,21 @@ static int video_buf_init(struct vb2_buffer *vb)
 	if (format->pixelformat == V4L2_PIX_FMT_NV12 ||
 			format->pixelformat == V4L2_PIX_FMT_NV21 ||
 			format->pixelformat == V4L2_PIX_FMT_NV16 ||
-			format->pixelformat == V4L2_PIX_FMT_NV61)
+			format->pixelformat == V4L2_PIX_FMT_NV61 ||
+			format->pixelformat == V4L2_PIX_FMT_P010 ||
+			format->pixelformat == V4L2_PIX_FMT_QCOM_P010_DS)
 		buffer->addr[1] = buffer->addr[0] +
 				format->plane_fmt[0].bytesperline *
 				format->height;
+
+	if (format->pixelformat == V4L2_PIX_FMT_QCOM_P010_DS) {
+		struct titan_reduced_image reduced[TITAN_PYRAMID_REDUCED];
+
+		titan_pyramid_layout(format->width, format->height,
+				     format->plane_fmt[0].bytesperline, reduced);
+		for (i = 0; i < TITAN_PYRAMID_REDUCED; i++)
+			buffer->addr[2 + i] = buffer->addr[0] + reduced[i].offset;
+	}
 
 	return 0;
 }
@@ -240,6 +269,9 @@ static int video_prepare_streaming(struct vb2_queue *q)
 	struct video_device *vdev = &video->vdev;
 	int ret;
 
+	if (READ_ONCE(video->camss->shutdown))
+		return -ESHUTDOWN;
+
 	ret = v4l2_pipeline_pm_get(&vdev->entity);
 	if (ret < 0) {
 		dev_err(video->camss->dev, "Failed to power up pipeline: %d\n",
@@ -250,41 +282,117 @@ static int video_prepare_streaming(struct vb2_queue *q)
 }
 
 /*
- * Stop the subdevices of the pipeline that were started before @failed, in
- * the order in which video_start_streaming() started them.
+ * video_next_subdev - Get the next subdevice towards the sensor
+ * @entity: Entity to start from
+ * @port: Index of the source pad of the returned subdevice that is connected
  */
-static void video_stop_started_subdevs(struct camss_video *video,
-				       struct v4l2_subdev *failed)
+static struct v4l2_subdev *video_next_subdev(struct media_entity *entity,
+					     unsigned int *port)
+{
+	struct media_pad *pad = &entity->pads[0];
+
+	if (!(pad->flags & MEDIA_PAD_FL_SINK))
+		return NULL;
+
+	pad = media_pad_remote_pad_first(pad);
+	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+		return NULL;
+
+	*port = pad->index;
+
+	return media_entity_to_v4l2_subdev(pad->entity);
+}
+
+/*
+ * video_set_subdev_stream - Start or stop one subdevice of the pipeline
+ * @video: Video node
+ * @sd: Subdevice
+ * @port: Source pad of the subdevice
+ * @enable: Start or stop
+ *
+ * The CSID and the CSIPHY can feed more than one video node at a time. The
+ * sensor goes on when one of them stops, so its line of the VFE has to stop in
+ * order before the buffers are returned.
+ *
+ * Return 1 when the subdevices further up keep the state they have because of
+ * another stream, 0 on success or a negative error code otherwise
+ */
+static int video_set_subdev_stream(struct camss_video *video,
+				   struct v4l2_subdev *sd, unsigned int port,
+				   int enable)
+{
+	bool shared = msm_vfe_drains(video);
+	bool transitioned;
+	int ret;
+
+	if (shared && msm_csid_has_ports(sd))
+		return msm_csid_set_stream_port(sd, port - MSM_CSID_PAD_FIRST_SRC,
+						enable);
+
+	if (shared && msm_csiphy_is_entity(&sd->entity)) {
+		ret = msm_csiphy_set_stream_ref(sd, enable, &transitioned);
+		if (ret < 0)
+			return ret;
+
+		return transitioned ? 0 : 1;
+	}
+
+	ret = v4l2_subdev_call(sd, video, s_stream, enable);
+
+	return ret == -ENOIOCTLCMD ? 0 : ret;
+}
+
+/*
+ * video_stop_subdevs - Stop the subdevices of the pipeline
+ * @video: Video node
+ * @last: First subdevice to leave alone, NULL to stop all
+ */
+static void video_stop_subdevs(struct camss_video *video,
+			       struct v4l2_subdev *last)
 {
 	struct media_entity *entity = &video->vdev.entity;
 	struct v4l2_subdev *subdev;
-	struct media_pad *pad;
+	unsigned int port;
+	int ret;
 
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+	while ((subdev = video_next_subdev(entity, &port)) && subdev != last) {
+		ret = video_set_subdev_stream(video, subdev, port, 0);
+		if (ret > 0)
 			break;
+		if (ret < 0)
+			dev_err(video->camss->dev, "Failed to stop %s: %d\n",
+				subdev->name, ret);
 
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
-
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-		if (subdev == failed)
-			break;
-
-		v4l2_subdev_call(subdev, video, s_stream, 0);
+		entity = &subdev->entity;
 	}
+}
+
+static int video_start_subdevs(struct camss_video *video)
+{
+	struct media_entity *entity = &video->vdev.entity;
+	struct v4l2_subdev *subdev;
+	unsigned int port;
+	int ret;
+
+	while ((subdev = video_next_subdev(entity, &port))) {
+		ret = video_set_subdev_stream(video, subdev, port, 1);
+		if (ret > 0)
+			break;
+		if (ret < 0) {
+			video_stop_subdevs(video, subdev);
+			return ret;
+		}
+
+		entity = &subdev->entity;
+	}
+
+	return 0;
 }
 
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
-	struct media_entity *entity;
-	struct media_pad *pad;
-	struct v4l2_subdev *subdev;
 	int ret;
 
 	ret = video_device_pipeline_alloc_start(vdev);
@@ -297,28 +405,25 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret < 0)
 		goto error;
 
-	entity = &vdev->entity;
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			break;
-
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
-
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-
-		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
-		if (ret < 0 && ret != -ENOIOCTLCMD)
-			goto error_stop;
+	mutex_lock(&video->camss->stream_lock);
+	video->sequence = 0;
+	if (video->camss->shutdown) {
+		ret = -ESHUTDOWN;
+	} else {
+		list_add_tail(&video->stream, &video->camss->streams);
+		camss_update_bandwidth(video->camss);
+		ret = video_start_subdevs(video);
+		if (ret < 0) {
+			list_del(&video->stream);
+			camss_update_bandwidth(video->camss);
+		}
 	}
+	mutex_unlock(&video->camss->stream_lock);
+	if (ret < 0)
+		goto error;
 
 	return 0;
 
-error_stop:
-	video_stop_started_subdevs(video, subdev);
 error:
 	video_device_pipeline_stop(vdev);
 
@@ -331,34 +436,16 @@ flush_buffers:
 static void video_stop_streaming(struct vb2_queue *q)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
-	struct video_device *vdev = &video->vdev;
-	struct media_entity *entity;
-	struct media_pad *pad;
-	struct v4l2_subdev *subdev;
-	int ret;
 
-	entity = &vdev->entity;
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			break;
-
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
-
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-
-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
-
-		if (ret) {
-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
-			return;
-		}
+	mutex_lock(&video->camss->stream_lock);
+	if (!video->suspended) {
+		video_stop_subdevs(video, NULL);
+		list_del(&video->stream);
+		camss_update_bandwidth(video->camss);
 	}
+	mutex_unlock(&video->camss->stream_lock);
 
-	video_device_pipeline_stop(vdev);
+	video_device_pipeline_stop(&video->vdev);
 
 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
 }
@@ -368,7 +455,112 @@ static void video_unprepare_streaming(struct vb2_queue *q)
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
 
-	v4l2_pipeline_pm_put(&vdev->entity);
+	if (!video->suspended)
+		v4l2_pipeline_pm_put(&vdev->entity);
+	video->suspended = false;
+}
+
+static void video_suspend_all(struct camss *camss)
+{
+	struct camss_video *video;
+
+	lockdep_assert_held(&camss->stream_lock);
+
+	list_for_each_entry_reverse(video, &camss->streams, stream) {
+		video->suspended = true;
+		video_stop_subdevs(video, NULL);
+		video->ops->requeue_buffers(video);
+	}
+
+	list_for_each_entry_reverse(video, &camss->streams, stream)
+		v4l2_pipeline_pm_put(&video->vdev.entity);
+}
+
+/*
+ * msm_video_suspend - Stop all streams for a system sleep
+ * @camss: CAMSS device
+ *
+ * The queues keep streaming and the driver keeps the buffers. Called with user
+ * space frozen, while the sensors can still be accessed.
+ */
+void msm_video_suspend(struct camss *camss)
+{
+	mutex_lock(&camss->stream_lock);
+	video_suspend_all(camss);
+	mutex_unlock(&camss->stream_lock);
+}
+
+/*
+ * msm_video_shutdown - Stop all streams for good
+ * @camss: CAMSS device
+ *
+ * User space may still run. It gets an error from the queues and can stop them,
+ * but not start any.
+ */
+void msm_video_shutdown(struct camss *camss)
+{
+	struct camss_video *video, *tmp;
+
+	mutex_lock(&camss->stream_lock);
+
+	WRITE_ONCE(camss->shutdown, true);
+	video_suspend_all(camss);
+
+	list_for_each_entry_safe(video, tmp, &camss->streams, stream) {
+		list_del(&video->stream);
+		vb2_queue_error(&video->vb2_q);
+	}
+
+	mutex_unlock(&camss->stream_lock);
+}
+
+static int video_resume(struct camss_video *video)
+{
+	int ret;
+
+	ret = v4l2_pipeline_pm_get(&video->vdev.entity);
+	if (ret < 0)
+		return ret;
+
+	/* The vote is gone with the power */
+	camss_update_bandwidth(video->camss);
+
+	ret = video_start_subdevs(video);
+	if (ret < 0)
+		v4l2_pipeline_pm_put(&video->vdev.entity);
+
+	return ret;
+}
+
+/*
+ * msm_video_resume - Start all streams again that msm_video_suspend() stopped
+ * @camss: CAMSS device
+ *
+ * A stream that does not start reports an error to user space, which has to
+ * stop it.
+ */
+void msm_video_resume(struct camss *camss)
+{
+	struct camss_video *video, *tmp;
+	int ret;
+
+	mutex_lock(&camss->stream_lock);
+
+	list_for_each_entry_safe(video, tmp, &camss->streams, stream) {
+		ret = video_resume(video);
+		if (!ret) {
+			video->suspended = false;
+			continue;
+		}
+
+		dev_err(camss->dev, "Failed to restart %s: %d\n",
+			video->vdev.name, ret);
+		list_del(&video->stream);
+		vb2_queue_error(&video->vb2_q);
+		video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
+	}
+
+	mutex_unlock(&camss->stream_lock);
 }
 
 static const struct vb2_ops msm_video_vb2_q_ops = {
@@ -512,7 +704,7 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 						  1, 65528);
 			sizeimage[i] = clamp_t(u32, p->sizeimage,
 					       bytesperline[i],
-					       bytesperline[i] * CAMSS_FRAME_MAX_HEIGHT_PIX);
+					       bytesperline[i] * CAMSS_FRAME_MAX_LINES);
 		}
 
 	for (j = 0; j < video->nformats; j++)
@@ -559,7 +751,7 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 						  1, 65528);
 			p->sizeimage = clamp_t(u32, p->sizeimage,
 					       p->bytesperline,
-					       p->bytesperline * CAMSS_FRAME_MAX_HEIGHT_PIX);
+					       p->bytesperline * CAMSS_FRAME_MAX_LINES);
 			lines = p->sizeimage / p->bytesperline;
 
 			if (p->bytesperline < bytesperline[i])
@@ -571,6 +763,9 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 			if (p->sizeimage < sizeimage[i])
 				p->sizeimage = sizeimage[i];
 		}
+
+	if (pix_mp->pixelformat == V4L2_PIX_FMT_QCOM_P010_DS)
+		pix_mp->plane_fmt[0].sizeimage = video_pyramid_size(pix_mp);
 
 	return 0;
 }

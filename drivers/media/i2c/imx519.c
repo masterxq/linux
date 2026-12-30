@@ -12,15 +12,20 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-mediabus.h>
+#include <media/v4l2-rect.h>
 
 /* Chip ID */
 #define IMX519_REG_CHIP_ID		CCI_REG16(0x0016)
@@ -32,6 +37,9 @@
 #define IMX519_MODE_STREAMING		0x01
 
 #define IMX519_REG_ORIENTATION		CCI_REG8(0x0101)
+
+/* Changes that are made while it is set take effect together */
+#define IMX519_REG_GROUP_HOLD		CCI_REG8(0x0104)
 #define IMX519_REG_FAST_STANDBY_CTRL	CCI_REG8(0x0106)
 #define IMX519_REG_CSI_SIGNALING_MODE	CCI_REG8(0x0111)
 #define IMX519_CSI_SIGNALING_DPHY	0x02
@@ -46,6 +54,9 @@
 #define IMX519_REG_HDR_MODE		CCI_REG8(0x0220)
 #define IMX519_REG_HDR_RESOLUTION	CCI_REG8(0x0221)
 #define IMX519_REG_EXPOSURE_RATIO	CCI_REG8(0x0222)
+#define IMX519_REG_SHORT_ANALOG_GAIN	CCI_REG16(0x0216)
+#define IMX519_REG_SHORT_DIGITAL_GAIN	CCI_REG16(0x0218)
+#define IMX519_REG_SHORT_EXPOSURE	CCI_REG16(0x0224)
 
 /* PLL registers */
 #define IMX519_REG_VT_PIX_CLK_DIV	CCI_REG8(0x0301)
@@ -90,12 +101,62 @@
 #define IMX519_REG_BINNING_TYPE		CCI_REG8(0x0901)
 #define IMX519_REG_BINNING_WEIGHTING	CCI_REG8(0x0902)
 
+/*
+ * Phase detection
+ *
+ * Pairs of pixels all over the array see the scene through opposite sides of the
+ * lens. The shift between what the two see tells how far the image is out of
+ * focus and in which direction. The sensor can work it out for an area of the
+ * output image, also if that is flipped.
+ *
+ * The results leave the sensor behind each frame, on the virtual channel of the
+ * image with a data type of their own. They are packed like RAW10, each pixel
+ * carries one byte in its upper 8 bits. After 8 bytes of header come 4 bytes
+ * for the area, most significant bit first:
+ *
+ *	11 bits	confidence
+ *	11 bits	phase difference in 1/16 pixel, signed
+ *	10 bits	not known
+ */
+#define IMX519_REG_PD_AREA_MODE		CCI_REG8(0x38a3)
+#define IMX519_PD_AREA_MODE_FREE	2
+/* Cells the pixel array is divided into, for the modes without free areas */
+#define IMX519_REG_PD_GRID_X_OFFSET	CCI_REG16(0x38a4)
+#define IMX519_REG_PD_GRID_Y_OFFSET	CCI_REG16(0x38a6)
+#define IMX519_REG_PD_GRID_WIDTH	CCI_REG16(0x38a8)
+#define IMX519_REG_PD_GRID_HEIGHT	CCI_REG16(0x38aa)
+/* The first byte turns the first area on */
+#define IMX519_REG_PD_AREA_EN		CCI_REG64(0x38ac)
+#define IMX519_PD_AREA_EN_FIRST		BIT_ULL(56)
+/* First column, first line, last column and last line, 16 bits each */
+#define IMX519_REG_PD_AREA		CCI_REG64(0x38b4)
+#define IMX519_REG_PD_CTRL		CCI_REG8(0x3e20)
+#define IMX519_PD_CTRL_PHASE		BIT(0)
+#define IMX519_REG_PD_OUT_EN		CCI_REG8(0x3e37)
+/* Weights of the pixels that are binned, for the phase detection */
+#define IMX519_REG_PD_BINNING_H		CCI_REG8(0x3f4c)
+#define IMX519_REG_PD_BINNING_V		CCI_REG8(0x3f4d)
+
+/*
+ * Gains of the two kinds of phase detection pixels, a table of 10 x 7 bytes for
+ * each kind. They compensate that the two sides of the lens are shaded in a
+ * different way. The values belong to the module.
+ */
+#define IMX519_REG_PD_GAINS		0x7520
+#define IMX519_PD_GAINS_LEN		140
+
+#define IMX519_PD_DATA_TYPE		MIPI_CSI2_DT_USER_DEFINED(6)
+/* Room for the results, in lines of the image */
+#define IMX519_PD_LINES			2
+
 #define IMX519_XCLK_FREQ		24000000
 
 /* D-PHY link frequency: 740 MHz */
 #define IMX519_LINK_FREQ_DPHY		740000000LL
 /* C-PHY link frequency: ~500.4 MHz (symbol rate) */
 #define IMX519_LINK_FREQ_CPHY		500399375LL
+/* C-PHY link frequency of the full resolution at 30 fps: 1148 Msymbols/s */
+#define IMX519_LINK_FREQ_CPHY_FAST	574000000LL
 
 /*
  * Pixel rate of the pixel array: a line of line_length_pix pixels takes
@@ -104,9 +165,11 @@
  * D-PHY: 8320 * 4006 * 30 = 999897600, the full resolution mode at 30 fps.
  * C-PHY: VT pixel clock 24 MHz / 4 * 343 / 6 = 343 MHz, two pixels per
  *        clock. The frame intervals of all C-PHY modes match this rate.
+ * Fast C-PHY: the same with a multiplier of 341.
  */
 #define IMX519_PIXEL_RATE_DPHY		999897600LL
 #define IMX519_PIXEL_RATE_CPHY		686000000LL
+#define IMX519_PIXEL_RATE_CPHY_FAST	682000000LL
 
 #define IMX519_FRAME_LENGTH_MAX		0xffdc
 
@@ -190,6 +253,7 @@ struct imx519_mode {
 	struct v4l2_fract timeperframe_min;
 	struct v4l2_fract timeperframe_default;
 	struct imx519_reg_list reg_list;
+	bool phase_detection;
 };
 
 /* PHY-specific configuration (link rate, PLL, signaling) */
@@ -203,6 +267,32 @@ struct imx519_phy_config {
 	unsigned int num_modes;
 };
 
+
+/* Around the middle of the pixel array, a third of its width and height */
+static const struct v4l2_rect imx519_phase_area = {
+	.left = 1559,
+	.top = 1171,
+	.width = 1538,
+	.height = 1154,
+};
+
+/* One free area. The cells are an eighth by a sixth of the pixel array. */
+static const struct cci_reg_sequence imx519_phase_regs[] = {
+	{ IMX519_REG_PD_CTRL, IMX519_PD_CTRL_PHASE },
+	{ IMX519_REG_PD_OUT_EN, 1 },
+	{ IMX519_REG_PD_AREA_MODE, IMX519_PD_AREA_MODE_FREE },
+	{ IMX519_REG_PD_AREA_EN, IMX519_PD_AREA_EN_FIRST },
+	{ IMX519_REG_PD_GRID_X_OFFSET, 90 },
+	{ IMX519_REG_PD_GRID_Y_OFFSET, 80 },
+	{ IMX519_REG_PD_GRID_WIDTH, 560 },
+	{ IMX519_REG_PD_GRID_HEIGHT, 552 },
+};
+
+/* With the equal weights of the modes the phase hardly depends on the focus */
+static const struct cci_reg_sequence imx519_phase_binning_regs[] = {
+	{ IMX519_REG_PD_BINNING_H, 5 },
+	{ IMX519_REG_PD_BINNING_V, 3 },
+};
 
 static const struct cci_reg_sequence mode_common_regs[] = {
 	{ CCI_REG8(0x0136), 0x18 },
@@ -555,6 +645,39 @@ static const struct cci_reg_sequence imx519_cphy_regs[] = {
 	{ CCI_REG16(0x3f7c), 0x0000 },
 };
 
+/* C-PHY: 3 trios, 574 MHz (1148 Msymbols/s) */
+static const struct cci_reg_sequence imx519_cphy_fast_regs[] = {
+	/* CSI signaling: C-PHY, 10-bit data, 3 data trios */
+	{ IMX519_REG_CSI_SIGNALING_MODE, IMX519_CSI_SIGNALING_CPHY },
+	{ IMX519_REG_CSI_DATA_FORMAT, 0x0a0a },
+	{ IMX519_REG_CSI_LANE_MODE, IMX519_CSI_3_LANE_MODE },
+	/* VT PLL: pix_div=6, sys_div=4, pre_div=4, mult=341 */
+	{ IMX519_REG_VT_PIX_CLK_DIV, 0x06 },
+	{ IMX519_REG_VT_SYS_CLK_DIV, 0x04 },
+	{ IMX519_REG_PRE_PLL_CLK_DIV, 0x04 },
+	{ IMX519_REG_PLL_MULTIPLIER, 0x0155 },
+	/* OP PLL: pix_div=10, sys_div=2, pre_div=3, mult=287, dual PLL */
+	{ IMX519_REG_OP_PIX_CLK_DIV, 0x0a },
+	{ IMX519_REG_OP_SYS_CLK_DIV, 0x02 },
+	{ IMX519_REG_OP_PRE_PLL_CLK_DIV, 0x03 },
+	{ IMX519_REG_OP_PLL_MULTIPLIER, 0x011f },
+	{ IMX519_REG_PLL_MODE, IMX519_PLL_MODE_DUAL },
+	/* All trios: 3444 Msymbols/s */
+	{ IMX519_REG_REQUESTED_LINK_RATE, 0x0d740000 },
+	{ CCI_REG8(0x3e3b), 0x00 },
+	{ IMX519_REG_FAST_STANDBY_CTRL, 0x00 },
+	{ IMX519_REG_SHADING_CORRECTION_EN, 0x00 },
+	{ CCI_REG8(0x3230), 0x00 },
+	{ CCI_REG8(0x3f14), 0x00 },
+	{ CCI_REG8(0x3f3c), 0x03 },
+	{ CCI_REG8(0x3f0d), 0x0a },
+	{ CCI_REG8(0x3fbc), 0x00 },
+	{ CCI_REG16(0x3c06), 0x0080 },
+	{ CCI_REG16(0x3c0a), 0x0000 },
+	{ CCI_REG16(0x3f78), 0x0154 },
+	{ CCI_REG16(0x3f7c), 0x0000 },
+};
+
 /*
  * Per-mode geometry registers: frame/line length, crop window, output size,
  * HDR, binning, and digital crop.  These are common to both PHY types except
@@ -605,6 +728,42 @@ static const struct cci_reg_sequence mode_4656x3496_cphy_regs[] = {
 	{ IMX519_REG_BINNING_WEIGHTING, 0x0a },
 	{ CCI_REG8(0x3f4c), 0x01 },
 	{ CCI_REG8(0x3f4d), 0x01 },
+	{ CCI_REG8(0x4254), 0x7f },
+	{ IMX519_REG_SCALING_MODE, 0x00 },
+	{ IMX519_REG_SCALE_M, 0x0010 },
+	{ IMX519_REG_DIGITAL_CROP_X_OFFSET, 0x0000 },
+	{ IMX519_REG_DIGITAL_CROP_Y_OFFSET, 0x0000 },
+	{ IMX519_REG_DIGITAL_CROP_WIDTH, 0x1230 },
+	{ IMX519_REG_DIGITAL_CROP_HEIGHT, 0x0da8 },
+	{ IMX519_REG_X_OUTPUT_SIZE, 0x1230 },
+	{ IMX519_REG_Y_OUTPUT_SIZE, 0x0da8 },
+};
+
+/*
+ * 16 mpix fast C-PHY: 4656x3496, line_length=0x1900, frame_length=0x0de0
+ *
+ * Bit 0 of the HDR mode register is set as in the D-PHY mode of this size. What
+ * it does with an exposure ratio of 1 is not known. The short exposure and its
+ * gains stay at these values.
+ */
+static const struct cci_reg_sequence mode_4656x3496_cphy_fast_regs[] = {
+	{ IMX519_REG_LINE_LENGTH_PCK, 0x1900 },
+	{ IMX519_REG_FRAME_LENGTH, 0x0de0 },
+	{ IMX519_REG_X_ADDR_START, 0x0000 },
+	{ IMX519_REG_Y_ADDR_START, 0x0000 },
+	{ IMX519_REG_X_ADDR_END, 0x122f },
+	{ IMX519_REG_Y_ADDR_END, 0x0da7 },
+	{ IMX519_REG_HDR_MODE, 0x01 },
+	{ IMX519_REG_HDR_RESOLUTION, 0x11 },
+	{ IMX519_REG_EXPOSURE_RATIO, 0x01 },
+	{ IMX519_REG_SHORT_ANALOG_GAIN, 0x0000 },
+	{ IMX519_REG_SHORT_DIGITAL_GAIN, 0x0100 },
+	{ IMX519_REG_SHORT_EXPOSURE, 0x03e8 },
+	{ IMX519_REG_BINNING_MODE, 0x00 },
+	{ IMX519_REG_BINNING_TYPE, 0x11 },
+	{ IMX519_REG_BINNING_WEIGHTING, 0x0a },
+	{ IMX519_REG_PD_BINNING_H, 0x01 },
+	{ IMX519_REG_PD_BINNING_V, 0x01 },
 	{ CCI_REG8(0x4254), 0x7f },
 	{ IMX519_REG_SCALING_MODE, 0x00 },
 	{ IMX519_REG_SCALE_M, 0x0010 },
@@ -775,7 +934,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_4656x3496_cphy_regs),
 			.regs = mode_4656x3496_cphy_regs,
-		}
+		},
+		.phase_detection = true,
 	},
 	{
 		/* 4K 21fps */
@@ -799,7 +959,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_3840x2160_cphy_regs),
 			.regs = mode_3840x2160_cphy_regs,
-		}
+		},
+		.phase_detection = true,
 	},
 	{
 		/* 2x2 binned 30fps */
@@ -823,7 +984,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_2328x1748_cphy_regs),
 			.regs = mode_2328x1748_cphy_regs,
-		}
+		},
+		.phase_detection = true,
 	},
 	{
 		/* 1080p, up to 60fps */
@@ -847,7 +1009,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_1920x1080_cphy_regs),
 			.regs = mode_1920x1080_cphy_regs,
-		}
+		},
+		.phase_detection = true,
 	},
 	{
 		/* 720p, up to 120fps */
@@ -872,6 +1035,35 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 			.num_of_regs = ARRAY_SIZE(mode_1280x720_cphy_regs),
 			.regs = mode_1280x720_cphy_regs,
 		}
+	},
+};
+
+/* Fast C-PHY mode table - the full resolution only */
+static const struct imx519_mode imx519_modes_cphy_fast[] = {
+	{
+		/* 16 mpix 30fps */
+		.width = 4656,
+		.height = 3496,
+		.line_length_pix = 0x1900,
+		.crop = {
+			.left = IMX519_PIXEL_ARRAY_LEFT,
+			.top = IMX519_PIXEL_ARRAY_TOP,
+			.width = 4656,
+			.height = 3496,
+		},
+		.timeperframe_min = {
+			.numerator = 100,
+			.denominator = 3000
+		},
+		.timeperframe_default = {
+			.numerator = 100,
+			.denominator = 3000
+		},
+		.reg_list = {
+			.num_of_regs = ARRAY_SIZE(mode_4656x3496_cphy_fast_regs),
+			.regs = mode_4656x3496_cphy_fast_regs,
+		},
+		.phase_detection = true,
 	},
 };
 
@@ -900,6 +1092,26 @@ static const struct imx519_phy_config imx519_phy_cphy = {
 	},
 	.modes = imx519_modes_cphy,
 	.num_modes = ARRAY_SIZE(imx519_modes_cphy),
+};
+
+static const struct imx519_phy_config imx519_phy_cphy_fast = {
+	.bus_type = V4L2_MBUS_CSI2_CPHY,
+	.link_freq = IMX519_LINK_FREQ_CPHY_FAST,
+	.pixel_rate = IMX519_PIXEL_RATE_CPHY_FAST,
+	.num_lanes = 3,
+	.phy_regs = {
+		.num_of_regs = ARRAY_SIZE(imx519_cphy_fast_regs),
+		.regs = imx519_cphy_fast_regs,
+	},
+	.modes = imx519_modes_cphy_fast,
+	.num_modes = ARRAY_SIZE(imx519_modes_cphy_fast),
+};
+
+/* The first one of the bus type that the device tree allows is the default */
+static const struct imx519_phy_config * const imx519_phy_configs[] = {
+	&imx519_phy_dphy,
+	&imx519_phy_cphy,
+	&imx519_phy_cphy_fast,
 };
 
 /*
@@ -979,13 +1191,20 @@ struct imx519 {
 	struct v4l2_ctrl_handler ctrl_handler;
 	/* V4L2 Controls */
 	struct v4l2_ctrl *pixel_rate;
+	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vflip;
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *phase_area;
 
-	/* PHY configuration (C-PHY or D-PHY), set at probe */
+	/* PHY configurations the board supports, the menu of V4L2_CID_LINK_FREQ */
+	const struct imx519_phy_config *phy_cfgs[ARRAY_SIZE(imx519_phy_configs)];
+	s64 link_freqs[ARRAY_SIZE(imx519_phy_configs)];
+	unsigned int num_phy_cfgs;
+
+	/* PHY configuration in use */
 	const struct imx519_phy_config *phy_cfg;
 
 	/* Current mode */
@@ -994,6 +1213,11 @@ struct imx519 {
 	struct mutex mutex;
 	bool streaming;
 	bool common_regs_written;
+
+	/* Read with the first stream */
+	u8 pd_gains[IMX519_PD_GAINS_LEN];
+	bool pd_gains_read;
+	bool pd_gains_valid;
 
 	/* Current long exposure factor in use. Set through V4L2_CID_VBLANK */
 	unsigned int long_exp_shift;
@@ -1086,6 +1310,139 @@ static int imx519_set_frame_length(struct imx519 *imx519, unsigned int val)
 	return ret;
 }
 
+static
+unsigned int imx519_get_frame_length(const struct imx519 *imx519,
+				     const struct imx519_mode *mode,
+				     const struct v4l2_fract *timeperframe)
+{
+	u64 frame_length;
+
+	frame_length = (u64)timeperframe->numerator * imx519->phy_cfg->pixel_rate;
+	do_div(frame_length,
+	       (u64)timeperframe->denominator * mode->line_length_pix);
+
+	if (WARN_ON(frame_length > IMX519_FRAME_LENGTH_MAX))
+		frame_length = IMX519_FRAME_LENGTH_MAX;
+
+	return max_t(unsigned int, frame_length, mode->height);
+}
+
+/*
+ * Place of the area in the image of @mode, whole pixels of the image that cover
+ * it even when binned
+ */
+static struct v4l2_rect imx519_default_phase_area(const struct imx519_mode *mode)
+{
+	const struct v4l2_rect *area = &imx519_phase_area;
+	const unsigned int binning = mode->crop.width / mode->width;
+	const unsigned int x = area->left + IMX519_PIXEL_ARRAY_LEFT - mode->crop.left;
+	const unsigned int y = area->top + IMX519_PIXEL_ARRAY_TOP - mode->crop.top;
+	struct v4l2_rect r = {
+		.left = x / binning,
+		.top = y / binning,
+	};
+
+	r.width = DIV_ROUND_UP(x + area->width, binning) - r.left;
+	r.height = DIV_ROUND_UP(y + area->height, binning) - r.top;
+
+	return r;
+}
+
+static void imx519_set_framing_limits(struct imx519 *imx519)
+{
+	unsigned int frm_length_min, frm_length_default, hblank;
+	const struct imx519_mode *mode = imx519->mode;
+
+	frm_length_min = imx519_get_frame_length(imx519, mode,
+					       &mode->timeperframe_min);
+	frm_length_default =
+		     imx519_get_frame_length(imx519, mode,
+					     &mode->timeperframe_default);
+
+	/* Default to no long exposure multiplier. */
+	imx519->long_exp_shift = 0;
+
+	/* Update limits and set FPS to default */
+	__v4l2_ctrl_modify_range(imx519->vblank, frm_length_min - mode->height,
+				 ((1 << IMX519_LONG_EXP_SHIFT_MAX) *
+					IMX519_FRAME_LENGTH_MAX) - mode->height,
+				 1, frm_length_default - mode->height);
+
+	/* Setting this will adjust the exposure limits as well. */
+	__v4l2_ctrl_s_ctrl(imx519->vblank, frm_length_default - mode->height);
+
+	/*
+	 * Currently PPL is fixed to the mode specified value, so hblank
+	 * depends on mode->width only, and is not changeable in any
+	 * way other than changing the mode.
+	 */
+	hblank = mode->line_length_pix - mode->width;
+	__v4l2_ctrl_modify_range(imx519->hblank, hblank, hblank, 1, hblank);
+
+	/* The same area would be another part of the scene in a new mode */
+	if (mode->phase_detection) {
+		const struct v4l2_rect area = imx519_default_phase_area(mode);
+
+		__v4l2_ctrl_s_ctrl_compound(imx519->phase_area,
+					    V4L2_CTRL_TYPE_RECT, &area);
+	}
+}
+
+/* Every link frequency has its own pixel rate and its own modes */
+static void imx519_set_link_freq(struct imx519 *imx519,
+				 const struct imx519_phy_config *phy_cfg)
+{
+	const struct imx519_mode *mode = imx519->mode;
+
+	if (phy_cfg == imx519->phy_cfg)
+		return;
+
+	imx519->phy_cfg = phy_cfg;
+	imx519->mode = v4l2_find_nearest_size(phy_cfg->modes,
+					      phy_cfg->num_modes, width, height,
+					      mode->width, mode->height);
+
+	__v4l2_ctrl_modify_range(imx519->pixel_rate, phy_cfg->pixel_rate,
+				 phy_cfg->pixel_rate, 1, phy_cfg->pixel_rate);
+	imx519_set_framing_limits(imx519);
+}
+
+static int imx519_set_phase_area(struct imx519 *imx519,
+				 const struct v4l2_rect *area)
+{
+	const u64 right = area->left + area->width - 1;
+	const u64 bottom = area->top + area->height - 1;
+	int ret = 0, err;
+
+	if (!imx519->mode->phase_detection)
+		return 0;
+
+	/* Do not let a frame start with only some sides of the area changed */
+	cci_write(imx519->regmap, IMX519_REG_GROUP_HOLD, 1, &ret);
+	cci_write(imx519->regmap, IMX519_REG_PD_AREA,
+		  (u64)area->left << 48 | (u64)area->top << 32 |
+		  right << 16 | bottom, &ret);
+	err = cci_write(imx519->regmap, IMX519_REG_GROUP_HOLD, 0, NULL);
+
+	return ret ?: err;
+}
+
+static int imx519_try_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct imx519 *imx519 =
+		container_of(ctrl->handler, struct imx519, ctrl_handler);
+	const struct v4l2_rect image = {
+		.width = imx519->mode->width,
+		.height = imx519->mode->height,
+	};
+
+	/* Move the area into the image, and make it smaller if necessary */
+	if (ctrl->id == V4L2_CID_IMX519_PHASE_AREA)
+		v4l2_rect_map_inside(ctrl->p_new.p_rect, &image);
+
+	return 0;
+}
+
 static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx519 *imx519 =
@@ -1099,6 +1456,9 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
 	 */
 	if (ctrl->id == V4L2_CID_VBLANK)
 		imx519_adjust_exposure_range(imx519);
+
+	if (ctrl->id == V4L2_CID_LINK_FREQ)
+		imx519_set_link_freq(imx519, imx519->phy_cfgs[ctrl->val]);
 
 	/*
 	 * Applying V4L2 control value only happens
@@ -1149,6 +1509,9 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = imx519_set_frame_length(imx519,
 					      imx519->mode->height + ctrl->val);
 		break;
+	case V4L2_CID_IMX519_PHASE_AREA:
+		ret = imx519_set_phase_area(imx519, ctrl->p_new.p_rect);
+		break;
 	case V4L2_CID_HBLANK:
 	case V4L2_CID_LINK_FREQ:
 	case V4L2_CID_PIXEL_RATE:
@@ -1168,6 +1531,7 @@ static int imx519_set_ctrl(struct v4l2_ctrl *ctrl)
 }
 
 static const struct v4l2_ctrl_ops imx519_ctrl_ops = {
+	.try_ctrl = imx519_try_ctrl,
 	.s_ctrl = imx519_set_ctrl,
 };
 
@@ -1176,6 +1540,8 @@ static int imx519_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_mbus_code_enum *code)
 {
 	struct imx519 *imx519 = to_imx519(sd);
+
+	guard(mutex)(&imx519->mutex);
 
 	if (code->pad >= NUM_PADS)
 		return -EINVAL;
@@ -1200,6 +1566,8 @@ static int imx519_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
 	struct imx519 *imx519 = to_imx519(sd);
+
+	guard(mutex)(&imx519->mutex);
 
 	if (fse->pad >= NUM_PADS)
 		return -EINVAL;
@@ -1288,55 +1656,6 @@ static int imx519_get_pad_format(struct v4l2_subdev *sd,
 
 	mutex_unlock(&imx519->mutex);
 	return 0;
-}
-
-static
-unsigned int imx519_get_frame_length(const struct imx519 *imx519,
-				     const struct imx519_mode *mode,
-				     const struct v4l2_fract *timeperframe)
-{
-	u64 frame_length;
-
-	frame_length = (u64)timeperframe->numerator * imx519->phy_cfg->pixel_rate;
-	do_div(frame_length,
-	       (u64)timeperframe->denominator * mode->line_length_pix);
-
-	if (WARN_ON(frame_length > IMX519_FRAME_LENGTH_MAX))
-		frame_length = IMX519_FRAME_LENGTH_MAX;
-
-	return max_t(unsigned int, frame_length, mode->height);
-}
-
-static void imx519_set_framing_limits(struct imx519 *imx519)
-{
-	unsigned int frm_length_min, frm_length_default, hblank;
-	const struct imx519_mode *mode = imx519->mode;
-
-	frm_length_min = imx519_get_frame_length(imx519, mode,
-					       &mode->timeperframe_min);
-	frm_length_default =
-		     imx519_get_frame_length(imx519, mode,
-					     &mode->timeperframe_default);
-
-	/* Default to no long exposure multiplier. */
-	imx519->long_exp_shift = 0;
-
-	/* Update limits and set FPS to default */
-	__v4l2_ctrl_modify_range(imx519->vblank, frm_length_min - mode->height,
-				 ((1 << IMX519_LONG_EXP_SHIFT_MAX) *
-					IMX519_FRAME_LENGTH_MAX) - mode->height,
-				 1, frm_length_default - mode->height);
-
-	/* Setting this will adjust the exposure limits as well. */
-	__v4l2_ctrl_s_ctrl(imx519->vblank, frm_length_default - mode->height);
-
-	/*
-	 * Currently PPL is fixed to the mode specified value, so hblank
-	 * depends on mode->width only, and is not changeable in any
-	 * way other than changing the mode.
-	 */
-	hblank = mode->line_length_pix - mode->width;
-	__v4l2_ctrl_modify_range(imx519->hblank, hblank, hblank, 1, hblank);
 }
 
 static int imx519_set_pad_format(struct v4l2_subdev *sd,
@@ -1448,6 +1767,92 @@ static void imx519_release_reset(struct imx519 *imx519)
 		     IMX519_XCLR_MIN_DELAY_US + IMX519_XCLR_DELAY_RANGE_US);
 }
 
+/*
+ * With both flips set the sensor still sends results of high confidence, but the
+ * phase does not follow the lens. The weights for binning are only known for the
+ * image without flips.
+ */
+static bool imx519_has_phase_detection(struct imx519 *imx519)
+{
+	lockdep_assert_held(&imx519->mutex);
+
+	return imx519->mode->phase_detection && !imx519->hflip->val &&
+	       !imx519->vflip->val;
+}
+
+static int imx519_setup_phase_detection(struct imx519 *imx519)
+{
+	const struct imx519_mode *mode = imx519->mode;
+	int ret = 0;
+
+	/* The sensor may still have the setup of another stream */
+	if (!imx519_has_phase_detection(imx519))
+		return cci_write(imx519->regmap, IMX519_REG_PD_OUT_EN, 0, NULL);
+
+	cci_multi_reg_write(imx519->regmap, imx519_phase_regs,
+			    ARRAY_SIZE(imx519_phase_regs), &ret);
+	if (mode->crop.width > mode->width)
+		cci_multi_reg_write(imx519->regmap, imx519_phase_binning_regs,
+				    ARRAY_SIZE(imx519_phase_binning_regs), &ret);
+
+	/* The control sets the area */
+	return ret;
+}
+
+/*
+ * The EEPROM of the module has the table as the sensor takes it, followed by 1
+ * if it is valid and the sum of the table modulo 255.
+ */
+static int imx519_read_phase_gains(struct imx519 *imx519, struct device *dev)
+{
+	struct nvmem_cell *cell;
+	unsigned int i, sum = 0;
+	size_t len;
+	u8 *buf;
+
+	cell = nvmem_cell_get(dev, "phase-gains");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	if (len == IMX519_PD_GAINS_LEN + 2) {
+		for (i = 0; i < IMX519_PD_GAINS_LEN; i++)
+			sum += buf[i];
+		imx519->pd_gains_valid = buf[i] == 1 && buf[i + 1] == sum % 255;
+	}
+	if (imx519->pd_gains_valid)
+		memcpy(imx519->pd_gains, buf, IMX519_PD_GAINS_LEN);
+	kfree(buf);
+
+	return imx519->pd_gains_valid ? 0 : -EINVAL;
+}
+
+/* The sensor works without the gains, only the phase difference is less exact */
+static int imx519_set_phase_gains(struct imx519 *imx519)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
+	int ret;
+
+	if (!imx519->pd_gains_read) {
+		ret = imx519_read_phase_gains(imx519, &client->dev);
+		/* The EEPROM may not be there yet, or not answer once */
+		imx519->pd_gains_read = !ret || ret == -ENOENT || ret == -EINVAL;
+		if (ret && ret != -ENOENT)
+			dev_warn(&client->dev,
+				 "no gains for the phase detection: %d\n", ret);
+	}
+
+	if (!imx519->pd_gains_valid)
+		return 0;
+
+	return regmap_bulk_write(imx519->regmap, IMX519_REG_PD_GAINS,
+				 imx519->pd_gains, IMX519_PD_GAINS_LEN);
+}
+
 /* Start streaming */
 static int imx519_start_streaming(struct imx519 *imx519)
 {
@@ -1461,6 +1866,13 @@ static int imx519_start_streaming(struct imx519 *imx519)
 		if (ret) {
 			dev_err(&client->dev, "%s failed to set common settings\n",
 				__func__);
+			return ret;
+		}
+
+		ret = imx519_set_phase_gains(imx519);
+		if (ret) {
+			dev_err(&client->dev, "failed to set the phase gains: %d\n",
+				ret);
 			return ret;
 		}
 		imx519->common_regs_written = true;
@@ -1482,6 +1894,13 @@ static int imx519_start_streaming(struct imx519 *imx519)
 				  reg_list->num_of_regs, NULL);
 	if (ret) {
 		dev_err(&client->dev, "%s failed to set mode\n", __func__);
+		return ret;
+	}
+
+	ret = imx519_setup_phase_detection(imx519);
+	if (ret) {
+		dev_err(&client->dev, "%s failed to set up phase detection\n",
+			__func__);
 		return ret;
 	}
 
@@ -1552,9 +1971,10 @@ static int imx519_set_stream(struct v4l2_subdev *sd, int enable)
 
 	imx519->streaming = enable;
 
-	/* vflip and hflip cannot change during streaming */
+	/* vflip, hflip and the link frequency cannot change during streaming */
 	__v4l2_ctrl_grab(imx519->vflip, enable);
 	__v4l2_ctrl_grab(imx519->hflip, enable);
+	__v4l2_ctrl_grab(imx519->link_freq, enable);
 
 	mutex_unlock(&imx519->mutex);
 
@@ -1617,39 +2037,6 @@ static int imx519_power_off(struct device *dev)
 	return 0;
 }
 
-static int __maybe_unused imx519_suspend(struct device *dev)
-{
-	struct i2c_client *client = to_i2c_client(dev);
-	struct v4l2_subdev *sd = i2c_get_clientdata(client);
-	struct imx519 *imx519 = to_imx519(sd);
-
-	if (imx519->streaming)
-		imx519_stop_streaming(imx519);
-
-	return 0;
-}
-
-static int __maybe_unused imx519_resume(struct device *dev)
-{
-	struct i2c_client *client = to_i2c_client(dev);
-	struct v4l2_subdev *sd = i2c_get_clientdata(client);
-	struct imx519 *imx519 = to_imx519(sd);
-	int ret;
-
-	if (imx519->streaming) {
-		ret = imx519_start_streaming(imx519);
-		if (ret)
-			goto error;
-	}
-
-	return 0;
-
-error:
-	imx519_stop_streaming(imx519);
-	imx519->streaming = 0;
-	return ret;
-}
-
 static int imx519_get_regulators(struct imx519 *imx519)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
@@ -1697,12 +2084,44 @@ static const struct v4l2_subdev_video_ops imx519_video_ops = {
 	.s_stream = imx519_set_stream,
 };
 
+/* The image, and the results of the phase detection as stream 1 */
+static int imx519_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *desc)
+{
+	struct v4l2_mbus_frame_desc_entry *image = &desc->entry[0];
+	struct v4l2_mbus_frame_desc_entry *phase = &desc->entry[1];
+	struct imx519 *imx519 = to_imx519(sd);
+
+	if (pad != IMAGE_PAD)
+		return -EINVAL;
+
+	guard(mutex)(&imx519->mutex);
+
+	desc->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	desc->num_entries = 1;
+	image->pixelcode = imx519_get_format_code(imx519);
+	image->bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+
+	if (!imx519_has_phase_detection(imx519))
+		return 0;
+
+	desc->num_entries = 2;
+	phase->stream = 1;
+	phase->flags = V4L2_MBUS_FRAME_DESC_FL_LEN_MAX;
+	phase->length = imx519->mode->width * 10 / 8 * IMX519_PD_LINES;
+	phase->pixelcode = MEDIA_BUS_FMT_META_10;
+	phase->bus.csi2.dt = IMX519_PD_DATA_TYPE;
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops imx519_pad_ops = {
 	.enum_mbus_code = imx519_enum_mbus_code,
 	.get_fmt = imx519_get_pad_format,
 	.set_fmt = imx519_set_pad_format,
 	.get_selection = imx519_get_selection,
 	.enum_frame_size = imx519_enum_frame_size,
+	.get_frame_desc = imx519_get_frame_desc,
 };
 
 static const struct v4l2_subdev_ops imx519_subdev_ops = {
@@ -1715,18 +2134,25 @@ static const struct v4l2_subdev_internal_ops imx519_internal_ops = {
 	.open = imx519_open,
 };
 
+static const struct v4l2_ctrl_config imx519_phase_area_ctrl = {
+	.ops = &imx519_ctrl_ops,
+	.id = V4L2_CID_IMX519_PHASE_AREA,
+	.name = "Phase Detection Area",
+	.type = V4L2_CTRL_TYPE_RECT,
+	.p_def.p_const = &imx519_phase_area,
+};
+
 /* Initialize control handlers */
 static int imx519_init_controls(struct imx519 *imx519)
 {
 	struct v4l2_ctrl_handler *ctrl_hdlr;
 	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
 	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl *link_freq;
 	unsigned int i;
 	int ret;
 
 	ctrl_hdlr = &imx519->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 16);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 17);
 	if (ret)
 		return ret;
 
@@ -1740,13 +2166,15 @@ static int imx519_init_controls(struct imx519 *imx519)
 					       imx519->phy_cfg->pixel_rate, 1,
 					       imx519->phy_cfg->pixel_rate);
 
-	/* LINK_FREQ is also read only */
-	link_freq =
-		v4l2_ctrl_new_int_menu(ctrl_hdlr, &imx519_ctrl_ops,
-				       V4L2_CID_LINK_FREQ,
-				       0, 0, &imx519->phy_cfg->link_freq);
-	if (link_freq)
-		link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	/* The link frequency selects the modes, if there is more than one */
+	imx519->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &imx519_ctrl_ops,
+						   V4L2_CID_LINK_FREQ,
+						   imx519->num_phy_cfgs - 1, 0,
+						   imx519->link_freqs);
+	if (imx519->link_freq)
+		imx519->link_freq->flags |= imx519->num_phy_cfgs > 1 ?
+					    V4L2_CTRL_FLAG_MODIFY_LAYOUT :
+					    V4L2_CTRL_FLAG_READ_ONLY;
 
 	/*
 	 * Create the controls here, but mode specific limits are setup
@@ -1806,6 +2234,9 @@ static int imx519_init_controls(struct imx519 *imx519)
 		/* The "Solid color" pattern is white by default */
 	}
 
+	imx519->phase_area = v4l2_ctrl_new_custom(ctrl_hdlr,
+						  &imx519_phase_area_ctrl, NULL);
+
 	if (ctrl_hdlr->error) {
 		ret = ctrl_hdlr->error;
 		dev_err(&client->dev, "%s control init failed (%d)\n",
@@ -1825,7 +2256,8 @@ static int imx519_init_controls(struct imx519 *imx519)
 	imx519->sd.ctrl_handler = ctrl_hdlr;
 
 	/* Setup exposure and frame/line length limits. */
-	imx519_set_framing_limits(imx519);
+	scoped_guard(mutex, &imx519->mutex)
+		imx519_set_framing_limits(imx519);
 
 	return 0;
 
@@ -1848,7 +2280,7 @@ static int imx519_check_hwcfg(struct device *dev, struct imx519 *imx519)
 	struct v4l2_fwnode_endpoint ep_cfg = {
 		.bus_type = V4L2_MBUS_UNKNOWN
 	};
-	const struct imx519_phy_config *phy_cfg;
+	unsigned int i, j;
 	int ret = -EINVAL;
 
 	endpoint = fwnode_graph_get_next_endpoint(dev_fwnode(dev), NULL);
@@ -1862,32 +2294,36 @@ static int imx519_check_hwcfg(struct device *dev, struct imx519 *imx519)
 		goto error_out;
 	}
 
-	switch (ep_cfg.bus_type) {
-	case V4L2_MBUS_CSI2_DPHY:
-		phy_cfg = &imx519_phy_dphy;
-		break;
-	case V4L2_MBUS_CSI2_CPHY:
-		phy_cfg = &imx519_phy_cphy;
-		break;
-	default:
-		dev_err(dev, "unsupported bus type %u\n", ep_cfg.bus_type);
-		goto error_out;
-	}
-
 	/* Check the link frequency set in device tree */
 	if (!ep_cfg.nr_of_link_frequencies) {
 		dev_err(dev, "link-frequency property not found in DT\n");
 		goto error_out;
 	}
 
-	if (ep_cfg.nr_of_link_frequencies != 1 ||
-	    ep_cfg.link_frequencies[0] != phy_cfg->link_freq) {
-		dev_err(dev, "Link frequency not supported: %lld\n",
-			ep_cfg.link_frequencies[0]);
+	for (i = 0; i < ARRAY_SIZE(imx519_phy_configs); i++) {
+		const struct imx519_phy_config *cfg = imx519_phy_configs[i];
+
+		if (cfg->bus_type != ep_cfg.bus_type)
+			continue;
+
+		for (j = 0; j < ep_cfg.nr_of_link_frequencies; j++) {
+			if (ep_cfg.link_frequencies[j] != cfg->link_freq)
+				continue;
+
+			imx519->phy_cfgs[imx519->num_phy_cfgs] = cfg;
+			imx519->link_freqs[imx519->num_phy_cfgs] = cfg->link_freq;
+			imx519->num_phy_cfgs++;
+			break;
+		}
+	}
+
+	if (!imx519->num_phy_cfgs) {
+		dev_err(dev, "no supported link frequency for bus type %u\n",
+			ep_cfg.bus_type);
 		goto error_out;
 	}
 
-	imx519->phy_cfg = phy_cfg;
+	imx519->phy_cfg = imx519->phy_cfgs[0];
 	ret = 0;
 
 error_out:
@@ -2034,7 +2470,8 @@ static void imx519_remove(struct i2c_client *client)
 MODULE_DEVICE_TABLE(of, imx519_dt_ids);
 
 static const struct dev_pm_ops imx519_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(imx519_suspend, imx519_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(imx519_power_off, imx519_power_on, NULL)
 };
 

@@ -234,6 +234,15 @@ enum v4l2_colorfx {
  */
 #define V4L2_CID_USER_MALI_C55_BASE		(V4L2_CID_USER_BASE + 0x1230)
 
+/*
+ * The base for the Sony IMX519 sensor driver controls.
+ * We reserve 16 controls for this driver.
+ */
+#define V4L2_CID_USER_IMX519_BASE		(V4L2_CID_USER_BASE + 0x1240)
+
+/* Area of the image that the sensor measures the phase difference in */
+#define V4L2_CID_IMX519_PHASE_AREA		(V4L2_CID_USER_IMX519_BASE + 0)
+
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls
  * and the 'MPEG' part of the define is historical */

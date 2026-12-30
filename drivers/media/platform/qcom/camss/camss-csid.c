@@ -787,6 +787,161 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 	return 0;
 }
 
+static bool csid_has_meta(struct csid_device *csid, unsigned int pad)
+{
+	return csid->res->hw_ops == &csid_ops_gen2 &&
+	       pad >= MSM_CSID_PAD_FIRST_SRC &&
+	       (csid_is_lite(csid) ||
+		pad != MSM_CSID_PAD_FIRST_SRC + VFE_LINE_PIX);
+}
+
+/*
+ * csid_find_meta_stream - Look up the metadata of the sensor
+ * @csid: CSID device
+ * @port: Output port that receives the metadata
+ *
+ * The write masters behind the RDIs store whatever arrives. Refuse metadata
+ * the sensor does not announce and more of it than the format of the pad, and
+ * with it the buffer, has room for.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+static int csid_find_meta_stream(struct csid_device *csid, u8 port)
+{
+	const struct v4l2_mbus_framefmt *fmt =
+		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
+	struct v4l2_mbus_frame_desc fd;
+	struct media_pad *sensor_pad;
+	struct v4l2_subdev *sensor;
+	unsigned int i;
+	int ret;
+
+	sensor_pad = camss_find_sensor_pad(&csid->subdev.entity);
+	if (!sensor_pad)
+		return -ENOLINK;
+
+	sensor = media_entity_to_v4l2_subdev(sensor_pad->entity);
+	ret = v4l2_subdev_call(sensor, pad, get_frame_desc, sensor_pad->index,
+			       &fd);
+	if (ret == -ENOIOCTLCMD || (!ret && fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2))
+		ret = -EPIPE;
+	if (ret)
+		return ret;
+
+	for (i = 0; i < fd.num_entries; i++) {
+		const struct v4l2_mbus_frame_desc_entry *entry = &fd.entry[i];
+
+		if (entry->pixelcode != fmt->code)
+			continue;
+
+		if (!(entry->flags & V4L2_MBUS_FRAME_DESC_FL_LEN_MAX) ||
+		    entry->length > fmt->width * 10 / 8 * fmt->height) {
+			dev_dbg(csid->camss->dev,
+				"%u bytes of metadata do not fit %ux%u\n",
+				entry->length, fmt->width, fmt->height);
+			return -EPIPE;
+		}
+
+		csid->meta[port] = entry->bus.csi2;
+
+		return 0;
+	}
+
+	dev_dbg(csid->camss->dev, "%s does not send metadata\n", sensor->name);
+
+	return -EPIPE;
+}
+
+/*
+ * csid_set_port - Start or stop one output port of the CSID
+ * @sd: CSID V4L2 subdevice
+ * @port: Output port
+ * @enable: Start or stop
+ *
+ * The receiver is set up with the first port and shut down with the last one.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+static int csid_set_port(struct v4l2_subdev *sd, u8 port, int enable)
+{
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	bool only = !(csid->active_ports & ~BIT(port));
+	int ret;
+
+	if (!!enable == !!(csid->active_ports & BIT(port)))
+		return 0;
+
+	if (enable) {
+		if (only && csid->testgen.nmodes != CSID_PAYLOAD_MODE_DISABLED) {
+			ret = v4l2_ctrl_handler_setup(&csid->ctrls);
+			if (ret < 0) {
+				dev_err(csid->camss->dev,
+					"could not sync v4l2 controls: %d\n", ret);
+				return ret;
+			}
+		}
+
+		if (!csid->testgen.enabled &&
+		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
+			return -ENOLINK;
+
+		if (only)
+			csid->testgen.fmt = csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
+
+		if (csid->fmt[MSM_CSID_PAD_FIRST_SRC + port].code ==
+		    MEDIA_BUS_FMT_META_10) {
+			ret = csid_find_meta_stream(csid, port);
+			if (ret < 0)
+				return ret;
+		}
+
+		csid->active_ports |= BIT(port);
+		csid->phy.need_vc_update = false;
+	} else {
+		csid->active_ports &= ~BIT(port);
+		if (only)
+			csid->phy.need_vc_update = true;
+	}
+
+	csid->res->hw_ops->configure_port(csid, port, enable, only);
+
+	return 0;
+}
+
+/*
+ * msm_csid_set_stream_port - Start or stop a stream of an output port
+ * @sd: CSID V4L2 subdevice
+ * @port: Output port
+ * @enable: Start or stop
+ *
+ * The two image outputs of a VFE share a port, which runs until both stop.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable)
+{
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	int ret;
+
+	if (enable) {
+		if (csid->port_users[port]) {
+			csid->port_users[port]++;
+			return 0;
+		}
+
+		ret = csid_set_port(sd, port, 1);
+		if (!ret)
+			csid->port_users[port] = 1;
+
+		return ret;
+	}
+
+	if (WARN_ON(!csid->port_users[port]) || --csid->port_users[port])
+		return 0;
+
+	return csid_set_port(sd, port, 0);
+}
+
 /*
  * __csid_get_format - Get pointer to format structure
  * @csid: CSID device
@@ -806,6 +961,62 @@ __csid_get_format(struct csid_device *csid,
 		return v4l2_subdev_state_get_format(sd_state, pad);
 
 	return &csid->fmt[pad];
+}
+
+/* Whether the VFE behind the PIX port has a pipeline that is supported */
+static bool csid_feeds_isp(struct csid_device *csid)
+{
+	const struct camss_resources *res = csid->camss->res;
+
+	return csid->id < res->vfe_num && res->vfe_res[csid->id].vfe.has_isp;
+}
+
+static bool csid_has_ipp_crop(struct csid_device *csid, unsigned int pad)
+{
+	return csid_feeds_isp(csid) &&
+	       pad == MSM_CSID_PAD_FIRST_SRC + VFE_LINE_PIX;
+}
+
+static struct v4l2_rect *
+__csid_get_crop(struct csid_device *csid,
+		struct v4l2_subdev_state *sd_state,
+		enum v4l2_subdev_format_whence which)
+{
+	if (which == V4L2_SUBDEV_FORMAT_TRY)
+		return v4l2_subdev_state_get_crop(sd_state,
+						  MSM_CSID_PAD_FIRST_SRC + VFE_LINE_PIX);
+
+	return &csid->ipp_crop;
+}
+
+static void csid_try_crop(struct csid_device *csid,
+			  struct v4l2_subdev_state *sd_state,
+			  struct v4l2_rect *rect,
+			  enum v4l2_subdev_format_whence which)
+{
+	struct v4l2_mbus_framefmt *sink;
+
+	sink = __csid_get_format(csid, sd_state, MSM_CSID_PAD_SINK, which);
+
+	rect->left = max(rect->left, 0) & ~0x1;
+	rect->top = max(rect->top, 0) & ~0x1;
+	rect->width &= ~0x1;
+	rect->height &= ~0x1;
+
+	if (rect->width < 2)
+		rect->width = 2;
+	if (rect->height < 2)
+		rect->height = 2;
+
+	if (rect->width > sink->width)
+		rect->width = sink->width;
+	if (rect->height > sink->height)
+		rect->height = sink->height;
+
+	if (rect->left + rect->width > sink->width)
+		rect->left = (sink->width - rect->width) & ~0x1;
+	if (rect->top + rect->height > sink->height)
+		rect->top = (sink->height - rect->height) & ~0x1;
 }
 
 /*
@@ -844,16 +1055,34 @@ static void csid_try_format(struct csid_device *csid,
 
 		break;
 
-	case MSM_CSID_PAD_SRC:
+	default:
 		if (csid->testgen.nmodes == CSID_PAYLOAD_MODE_DISABLED ||
 		    csid->testgen_mode->cur.val == 0) {
 			/* Test generator is disabled, */
 			/* keep pad formats in sync */
 			u32 code = fmt->code;
+			u32 height = fmt->height;
 
 			*fmt = *__csid_get_format(csid, sd_state,
-						      MSM_CSID_PAD_SINK, which);
+						  MSM_CSID_PAD_SINK, which);
+
+			/* The lines of metadata are as long as those of the image */
+			if (code == MEDIA_BUS_FMT_META_10 &&
+			    csid_has_meta(csid, pad)) {
+				fmt->code = code;
+				fmt->height = clamp_t(u32, height, 1, 8191);
+				break;
+			}
+
 			fmt->code = csid->res->hw_ops->src_pad_code(csid, fmt->code, 0, code);
+			if (csid_has_ipp_crop(csid, pad)) {
+				struct v4l2_rect *crop = __csid_get_crop(csid, sd_state, which);
+
+				if (crop && crop->width && crop->height) {
+					fmt->width = crop->width;
+					fmt->height = crop->height;
+				}
+			}
 		} else {
 			/* Test generator is enabled, set format on source */
 			/* pad to allow test generator usage */
@@ -906,6 +1135,11 @@ static int csid_enum_mbus_code(struct v4l2_subdev *sd,
 
 			code->code = csid->res->hw_ops->src_pad_code(csid, sink_fmt->code,
 								     code->index, 0);
+			if (!code->code && code->index &&
+			    csid_has_meta(csid, code->pad) &&
+			    csid->res->hw_ops->src_pad_code(csid, sink_fmt->code,
+							    code->index - 1, 0))
+				code->code = MEDIA_BUS_FMT_META_10;
 			if (!code->code)
 				return -EINVAL;
 		} else {
@@ -1005,12 +1239,96 @@ static int csid_set_format(struct v4l2_subdev *sd,
 
 	/* Propagate the format from sink to source pads */
 	if (fmt->pad == MSM_CSID_PAD_SINK) {
+		if (csid_feeds_isp(csid)) {
+			struct v4l2_rect *crop = __csid_get_crop(csid, sd_state, fmt->which);
+
+			if (crop) {
+				crop->left = 0;
+				crop->top = 0;
+				crop->width = fmt->format.width;
+				crop->height = fmt->format.height;
+			}
+		}
+
 		for (i = MSM_CSID_PAD_FIRST_SRC; i < MSM_CSID_PADS_NUM; ++i) {
 			format = __csid_get_format(csid, sd_state, i, fmt->which);
 
 			*format = fmt->format;
 			csid_try_format(csid, sd_state, i, format, fmt->which);
 		}
+	} else if (csid_has_ipp_crop(csid, fmt->pad) &&
+		   csid->testgen.nmodes != CSID_PAYLOAD_MODE_DISABLED &&
+		   csid->testgen_mode->cur.val != 0) {
+		struct v4l2_rect *crop = __csid_get_crop(csid, sd_state, fmt->which);
+
+		if (crop) {
+			crop->left = 0;
+			crop->top = 0;
+			crop->width = fmt->format.width;
+			crop->height = fmt->format.height;
+		}
+	}
+
+	return 0;
+}
+
+static int csid_get_selection(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *sd_state,
+			      struct v4l2_subdev_selection *sel)
+{
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	struct v4l2_mbus_framefmt *sink;
+	struct v4l2_rect *crop;
+
+	if (!csid_has_ipp_crop(csid, sel->pad))
+		return -EINVAL;
+
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		sink = __csid_get_format(csid, sd_state, MSM_CSID_PAD_SINK, sel->which);
+		if (!sink)
+			return -EINVAL;
+
+		sel->r.left = 0;
+		sel->r.top = 0;
+		sel->r.width = sink->width;
+		sel->r.height = sink->height;
+		return 0;
+	case V4L2_SEL_TGT_CROP:
+		crop = __csid_get_crop(csid, sd_state, sel->which);
+		if (!crop)
+			return -EINVAL;
+
+		sel->r = *crop;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int csid_set_selection(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *sd_state,
+			      struct v4l2_subdev_selection *sel)
+{
+	struct csid_device *csid = v4l2_get_subdevdata(sd);
+	struct v4l2_mbus_framefmt *fmt;
+	struct v4l2_rect *crop;
+
+	if (!csid_has_ipp_crop(csid, sel->pad) ||
+	    sel->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+
+	crop = __csid_get_crop(csid, sd_state, sel->which);
+	if (!crop)
+		return -EINVAL;
+
+	csid_try_crop(csid, sd_state, &sel->r, sel->which);
+	*crop = sel->r;
+
+	fmt = __csid_get_format(csid, sd_state, sel->pad, sel->which);
+	if (fmt) {
+		fmt->width = crop->width;
+		fmt->height = crop->height;
 	}
 
 	return 0;
@@ -1252,9 +1570,12 @@ static int csid_link_setup(struct media_entity *entity,
 			   const struct media_pad *local,
 			   const struct media_pad *remote, u32 flags)
 {
-	if (flags & MEDIA_LNK_FL_ENABLED)
-		if (media_pad_remote_pad_first(local))
+	if (flags & MEDIA_LNK_FL_ENABLED) {
+		const struct media_pad *linked = media_pad_remote_pad_first(local);
+
+		if (linked && !msm_vfe_same_input(linked->entity, remote->entity))
 			return -EBUSY;
+	}
 
 	if ((local->flags & MEDIA_PAD_FL_SINK) &&
 	    (flags & MEDIA_LNK_FL_ENABLED)) {
@@ -1337,6 +1658,8 @@ static const struct v4l2_subdev_pad_ops csid_pad_ops = {
 	.enum_frame_size = csid_enum_frame_size,
 	.get_fmt = csid_get_format,
 	.set_fmt = csid_set_format,
+	.get_selection = csid_get_selection,
+	.set_selection = csid_set_selection,
 };
 
 static const struct v4l2_subdev_ops csid_v4l2_ops = {
@@ -1353,6 +1676,60 @@ static const struct media_entity_operations csid_media_ops = {
 	.link_setup = csid_link_setup,
 	.link_validate = v4l2_subdev_link_validate,
 };
+
+/*
+ * msm_csid_check_output - Check that an output pad can get frames
+ * @pad: Pad that feeds a line of the VFE
+ *
+ * Once the write master of the VFE is started, it can not be stopped without
+ * data. Find out before that.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int msm_csid_check_output(struct media_pad *pad)
+{
+	const struct v4l2_mbus_framefmt *fmt, *tg_fmt;
+	struct csid_device *csid;
+	u8 port;
+
+	if (pad->entity->ops != &csid_media_ops)
+		return 0;
+
+	csid = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(pad->entity));
+	port = pad->index - MSM_CSID_PAD_FIRST_SRC;
+	fmt = &csid->fmt[pad->index];
+	tg_fmt = &csid->testgen.fmt;
+
+	/*
+	 * All ports get the same frames from the test generator. The RDIs write
+	 * them as they are, whatever the size of the buffer.
+	 */
+	if (csid->testgen.enabled && csid->active_ports & ~BIT(port) &&
+	    (fmt->width != tg_fmt->width || fmt->height != tg_fmt->height ||
+	     fmt->code != tg_fmt->code))
+		return -EPIPE;
+
+	if (fmt->code == MEDIA_BUS_FMT_META_10)
+		return csid_find_meta_stream(csid, port);
+
+	return 0;
+}
+
+/*
+ * msm_csid_has_ports - Check for a CSID with independent output ports
+ * @sd: Subdevice
+ */
+bool msm_csid_has_ports(struct v4l2_subdev *sd)
+{
+	struct csid_device *csid;
+
+	if (sd->entity.ops != &csid_media_ops)
+		return false;
+
+	csid = v4l2_get_subdevdata(sd);
+
+	return csid->res->hw_ops->configure_port;
+}
 
 /*
  * msm_csid_register_entity - Register subdev node for CSID module

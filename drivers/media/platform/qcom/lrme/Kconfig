@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_QCOM_LRME
+	tristate "Qualcomm motion estimation of SDM845"
+	depends on V4L_PLATFORM_DRIVERS && VIDEO_DEV
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on PM
+	select MEDIA_CONTROLLER
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  Driver for the low resolution motion estimation (LRME) of the Titan
+	  170 camera subsystem. It compares each image of a sequence with the
+	  one before and delivers the motion of its parts, which the temporal
+	  noise reduction needs to align the images.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called qcom-lrme.

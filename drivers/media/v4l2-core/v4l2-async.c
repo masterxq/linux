@@ -376,21 +376,19 @@ static int v4l2_async_match_notify(struct v4l2_async_notifier *notifier,
 		goto err_unregister_subdev;
 	}
 
-	if (registered) {
-		/*
-		 * Depending of the function of the entities involved, we may
-		 * want to create links between them (for example between a
-		 * sensor and its lens or between a sensor's source pad and the
-		 * connected device's sink pad).
-		 */
-		ret = v4l2_async_create_ancillary_links(notifier, sd);
-		if (ret) {
-			if (asc->match.type == V4L2_ASYNC_MATCH_TYPE_FWNODE)
-				dev_dbg(notifier_dev(notifier),
-					"failed creating links for %pfw (%d)\n",
-					asc->match.fwnode, ret);
-			goto err_call_unbind;
-		}
+	/*
+	 * Depending of the function of the entities involved, we may want to
+	 * create links between them (for example between a sensor and its lens
+	 * or between a sensor's source pad and the connected device's sink
+	 * pad). A flash LED shared by several sensors gets a link to each.
+	 */
+	ret = v4l2_async_create_ancillary_links(notifier, sd);
+	if (ret) {
+		if (asc->match.type == V4L2_ASYNC_MATCH_TYPE_FWNODE)
+			dev_dbg(notifier_dev(notifier),
+				"failed creating links for %pfw (%d)\n",
+				asc->match.fwnode, ret);
+		goto err_call_unbind;
 	}
 
 	list_add(&asc->asc_subdev_entry, &sd->asc_list);
@@ -486,11 +484,11 @@ static void v4l2_async_unbind_subdev_one(struct v4l2_async_notifier *notifier,
 					 struct v4l2_async_connection *asc)
 {
 	list_move_tail(&asc->asc_entry, &notifier->waiting_list);
+	if (IS_ENABLED(CONFIG_MEDIA_CONTROLLER) && notifier->sd &&
+	    notifier->sd->dev && asc->sd->dev &&
+	    asc->sd->entity.function == MEDIA_ENT_F_LENS)
+		device_link_remove(notifier->sd->dev, asc->sd->dev);
 	if (list_is_singular(&asc->asc_subdev_entry)) {
-		if (IS_ENABLED(CONFIG_MEDIA_CONTROLLER) && notifier->sd &&
-		    notifier->sd->dev && asc->sd->dev &&
-		    asc->sd->entity.function == MEDIA_ENT_F_LENS)
-			device_link_remove(notifier->sd->dev, asc->sd->dev);
 		v4l2_async_nf_call_unbind(notifier, asc->sd, asc);
 		v4l2_device_unregister_subdev(asc->sd);
 		asc->sd = NULL;
@@ -548,6 +546,7 @@ v4l2_async_nf_has_async_match(struct v4l2_async_notifier *notifier,
 		&notifier->waiting_list,
 		&notifier->done_list,
 	};
+	struct v4l2_async_notifier *other;
 	unsigned int i;
 
 	lockdep_assert_held(&list_lock);
@@ -564,10 +563,16 @@ v4l2_async_nf_has_async_match(struct v4l2_async_notifier *notifier,
 		}
 	}
 
-	/* Check that an asc does not exist in other notifiers. */
-	list_for_each_entry(notifier, &notifier_list, notifier_entry)
-		if (v4l2_async_nf_has_async_match_entry(notifier, match))
+	/*
+	 * Check that an asc does not exist in other notifiers. Sub-devices may
+	 * share one though, such as the flash LED next to two sensors.
+	 */
+	list_for_each_entry(other, &notifier_list, notifier_entry) {
+		if (notifier->sd && other->sd)
+			continue;
+		if (v4l2_async_nf_has_async_match_entry(other, match))
 			return true;
+	}
 
 	return false;
 }

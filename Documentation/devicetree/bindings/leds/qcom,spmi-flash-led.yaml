@@ -36,6 +36,16 @@ properties:
   reg:
     maxItems: 1
 
+  interrupts:
+    items:
+      - description: Fault that reduced or stopped the LED current
+
+  power-supplies:
+    maxItems: 1
+    description:
+      The battery that feeds the flash LED module. The flash current is limited
+      to what this battery can supply in its present state.
+
 patternProperties:
   "^led-[0-3]$":
     type: object
@@ -86,6 +96,9 @@ patternProperties:
 required:
   - compatible
   - reg
+
+allOf:
+  - $ref: /schemas/power/supply/power-supply.yaml#
 
 additionalProperties: false
 

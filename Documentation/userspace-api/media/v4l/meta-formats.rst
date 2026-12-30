@@ -20,6 +20,10 @@ These formats are used for the :ref:`metadata` interface only.
     metafmt-intel-ipu3
     metafmt-pisp-be
     metafmt-pisp-fe
+    metafmt-qcom-bps170
+    metafmt-qcom-ipe170
+    metafmt-qcom-lrme
+    metafmt-qcom-vfe170
     metafmt-rkisp1
     metafmt-rppx1
     metafmt-uvc

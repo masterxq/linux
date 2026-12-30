@@ -255,6 +255,7 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 static const struct camss_video_ops vfe_video_ops_480 = {
 	.queue_buffer = vfe_queue_buffer_v2,
 	.flush_buffers = vfe_flush_buffers,
+	.requeue_buffers = vfe_requeue_buffers,
 };
 
 static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)

@@ -150,6 +150,7 @@ static inline void vfe_reg_update_clear(struct vfe_device *vfe,
 static const struct camss_video_ops vfe_video_ops_gen3 = {
 	.queue_buffer = vfe_queue_buffer_v2,
 	.flush_buffers = vfe_flush_buffers,
+	.requeue_buffers = vfe_requeue_buffers,
 };
 
 static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
