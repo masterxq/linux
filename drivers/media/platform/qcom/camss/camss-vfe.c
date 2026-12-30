@@ -1884,6 +1884,10 @@ static void vfe_try_crop(struct vfe_line *line,
 
 	compose = __vfe_get_compose(line, sd_state, which);
 
+	/* The sizes are unsigned, a sum with a negative offset looks small */
+	rect->left = max(rect->left, 0);
+	rect->top = max(rect->top, 0);
+
 	if (line->id == VFE_LINE_VIEW) {
 		rect->width = min(rect->width, VFE_VIEW_MAX_WIDTH);
 		if (rect->height > VFE_VIEW_MAX_HEIGHT) {

@@ -998,8 +998,8 @@ static void csid_try_crop(struct csid_device *csid,
 
 	sink = __csid_get_format(csid, sd_state, MSM_CSID_PAD_SINK, which);
 
-	rect->left &= ~0x1;
-	rect->top &= ~0x1;
+	rect->left = max(rect->left, 0) & ~0x1;
+	rect->top = max(rect->top, 0) & ~0x1;
 	rect->width &= ~0x1;
 	rect->height &= ~0x1;
 
