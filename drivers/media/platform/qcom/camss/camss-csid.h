@@ -67,6 +67,8 @@ struct csid_testgen_config {
 	const char * const*modes;
 	u8 nmodes;
 	u8 enabled;
+	/* Format of the frames, the same for all ports */
+	struct v4l2_mbus_framefmt fmt;
 };
 
 struct csid_phy_config {
@@ -246,7 +248,7 @@ void msm_csid_get_csid_id(struct media_entity *entity, u8 *id);
 
 bool msm_csid_has_ports(struct v4l2_subdev *sd);
 
-int msm_csid_check_meta(struct media_pad *pad);
+int msm_csid_check_output(struct media_pad *pad);
 
 int msm_csid_set_stream_port(struct v4l2_subdev *sd, u8 port, int enable);
 

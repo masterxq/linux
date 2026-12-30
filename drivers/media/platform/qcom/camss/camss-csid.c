@@ -853,23 +853,6 @@ static int csid_find_meta_stream(struct csid_device *csid, u8 port)
 }
 
 /*
- * msm_csid_check_meta - Check that the sensor sends metadata for an output pad
- * @pad: Output pad with a metadata format
- *
- * Once the write master of the VFE is started, it can not be stopped without
- * data. Find out before that.
- *
- * Return 0 on success or a negative error code otherwise
- */
-int msm_csid_check_meta(struct media_pad *pad)
-{
-	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(pad->entity);
-
-	return csid_find_meta_stream(v4l2_get_subdevdata(sd),
-				     pad->index - MSM_CSID_PAD_FIRST_SRC);
-}
-
-/*
  * csid_set_port - Start or stop one output port of the CSID
  * @sd: CSID V4L2 subdevice
  * @port: Output port
@@ -901,6 +884,9 @@ static int csid_set_port(struct v4l2_subdev *sd, u8 port, int enable)
 		if (!csid->testgen.enabled &&
 		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
 			return -ENOLINK;
+
+		if (only)
+			csid->testgen.fmt = csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
 
 		if (csid->fmt[MSM_CSID_PAD_FIRST_SRC + port].code ==
 		    MEDIA_BUS_FMT_META_10) {
@@ -1690,6 +1676,44 @@ static const struct media_entity_operations csid_media_ops = {
 	.link_setup = csid_link_setup,
 	.link_validate = v4l2_subdev_link_validate,
 };
+
+/*
+ * msm_csid_check_output - Check that an output pad can get frames
+ * @pad: Pad that feeds a line of the VFE
+ *
+ * Once the write master of the VFE is started, it can not be stopped without
+ * data. Find out before that.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+int msm_csid_check_output(struct media_pad *pad)
+{
+	const struct v4l2_mbus_framefmt *fmt, *tg_fmt;
+	struct csid_device *csid;
+	u8 port;
+
+	if (pad->entity->ops != &csid_media_ops)
+		return 0;
+
+	csid = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(pad->entity));
+	port = pad->index - MSM_CSID_PAD_FIRST_SRC;
+	fmt = &csid->fmt[pad->index];
+	tg_fmt = &csid->testgen.fmt;
+
+	/*
+	 * All ports get the same frames from the test generator. The RDIs write
+	 * them as they are, whatever the size of the buffer.
+	 */
+	if (csid->testgen.enabled && csid->active_ports & ~BIT(port) &&
+	    (fmt->width != tg_fmt->width || fmt->height != tg_fmt->height ||
+	     fmt->code != tg_fmt->code))
+		return -EPIPE;
+
+	if (fmt->code == MEDIA_BUS_FMT_META_10)
+		return csid_find_meta_stream(csid, port);
+
+	return 0;
+}
 
 /*
  * msm_csid_has_ports - Check for a CSID with independent output ports

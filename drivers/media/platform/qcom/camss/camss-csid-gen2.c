@@ -482,7 +482,8 @@ static void csid_configure_port(struct csid_device *csid, u8 port,
 	u32 port_en = ipp ? BIT(IPP_CFG0_ENABLE) : BIT(RDI_CFG0_ENABLE);
 	u32 val;
 
-	if (csid->testgen.enabled)
+	/* There is one generator for all ports */
+	if (csid->testgen.enabled && only)
 		__csid_configure_testgen(csid, enable, port, 0);
 
 	if (enable) {
