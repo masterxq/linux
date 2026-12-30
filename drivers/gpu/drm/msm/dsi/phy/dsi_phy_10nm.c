@@ -77,6 +77,11 @@ struct dsi_pll_10nm {
 	/* protects REG_DSI_10nm_PHY_CMN_CLK_CFG0 register */
 	spinlock_t postdiv_lock;
 
+	/* protects REG_DSI_10nm_PHY_CMN_CTRL_0 register and phy_on */
+	spinlock_t ctrl_0_lock;
+	/* the PHY is enabled, its power bits stay on with or without the PLL */
+	bool phy_on;
+
 	struct pll_10nm_cached_state cached_state;
 
 	struct dsi_pll_10nm *slave;
@@ -311,33 +316,35 @@ static void dsi_pll_10nm_dump_state(struct dsi_pll_10nm *pll, const char *when)
 		readl(phy->pll_base + REG_DSI_10nm_PHY_PLL_COMMON_STATUS_ONE));
 }
 
-#define DSI_10nm_PHY_CMN_CTRL_0_LANES_MASK \
-	(DSI_10nm_PHY_CMN_CTRL_0_DLN0_SHUTDOWNB | \
-	 DSI_10nm_PHY_CMN_CTRL_0_DLN1_SHUTDOWNB | \
-	 DSI_10nm_PHY_CMN_CTRL_0_CLK_SHUTDOWNB | \
-	 DSI_10nm_PHY_CMN_CTRL_0_DLN2_SHUTDOWNB | \
-	 DSI_10nm_PHY_CMN_CTRL_0_DLN3_SHUTDOWNB)
-
 static void dsi_pll_disable_pll_bias(struct dsi_pll_10nm *pll)
 {
-	u32 data = readl(pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	unsigned long flags;
+	u32 data;
 
-	data &= ~DSI_10nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+	spin_lock_irqsave(&pll->ctrl_0_lock, flags);
 	/*
-	 * dsi_pll_enable_pll_bias() powered the digital top up. Unless the
-	 * PHY is enabled (lanes on), nothing else needs it.
+	 * The PLL registers lose their content without the bias. While the PHY
+	 * is enabled, the link clocks are being set up or in use, so leave it
+	 * on until dsi_10nm_phy_disable().
 	 */
-	if (!(data & DSI_10nm_PHY_CMN_CTRL_0_LANES_MASK))
-		data &= ~DSI_10nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B;
+	if (pll->phy_on) {
+		spin_unlock_irqrestore(&pll->ctrl_0_lock, flags);
+		return;
+	}
 
+	data = readl(pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	data &= ~(DSI_10nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
+		  DSI_10nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB);
 	writel(0, pll->phy->pll_base + REG_DSI_10nm_PHY_PLL_SYSTEM_MUXES);
 	writel(data, pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	spin_unlock_irqrestore(&pll->ctrl_0_lock, flags);
 	ndelay(250);
 }
 
 static void dsi_pll_enable_pll_bias(struct dsi_pll_10nm *pll)
 {
-	u32 data = readl(pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	unsigned long flags;
+	u32 data;
 
 	/*
 	 * The PLL does not lock while the digital top is powered down. The
@@ -345,9 +352,12 @@ static void dsi_pll_enable_pll_bias(struct dsi_pll_10nm *pll)
 	 * ran, e.g. when of_clk_add_hw_provider() reparents an enabled
 	 * orphan display clock at probe, so power it up here as well.
 	 */
+	spin_lock_irqsave(&pll->ctrl_0_lock, flags);
+	data = readl(pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
 	data |= DSI_10nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
 		DSI_10nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
 	writel(data, pll->phy->base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	spin_unlock_irqrestore(&pll->ctrl_0_lock, flags);
 	writel(0xc0, pll->phy->pll_base + REG_DSI_10nm_PHY_PLL_SYSTEM_MUXES);
 	ndelay(250);
 }
@@ -412,7 +422,15 @@ static int dsi_pll_10nm_vco_prepare(struct clk_hw *hw)
 	if (pll_10nm->slave)
 		writel(0x01, pll_10nm->slave->phy->base + REG_DSI_10nm_PHY_CMN_RBUF_CTRL);
 
+	return 0;
+
 error:
+	/* The clock framework does not call unprepare after a failed prepare */
+	writel(0, pll_10nm->phy->base + REG_DSI_10nm_PHY_CMN_PLL_CNTRL);
+	dsi_pll_disable_pll_bias(pll_10nm);
+	if (pll_10nm->slave)
+		dsi_pll_disable_pll_bias(pll_10nm->slave);
+
 	return rc;
 }
 
@@ -474,7 +492,6 @@ static unsigned long dsi_pll_10nm_vco_recalc_rate(struct clk_hw *hw,
 	pll_freq += div_u64(tmp64, multiplier);
 
 	vco_rate = pll_freq;
-	pll_10nm->vco_current_rate = vco_rate;
 
 	DBG("DSI PLL%d returning vco rate = %lu, dec = %x, frac = %x",
 	    pll_10nm->phy->id, (unsigned long)vco_rate, dec, frac);
@@ -726,6 +743,7 @@ static int dsi_pll_10nm_init(struct msm_dsi_phy *phy)
 	pll_10nm_list[phy->id] = pll_10nm;
 
 	spin_lock_init(&pll_10nm->postdiv_lock);
+	spin_lock_init(&pll_10nm->ctrl_0_lock);
 
 	pll_10nm->phy = phy;
 
@@ -746,7 +764,9 @@ static int dsi_pll_10nm_init(struct msm_dsi_phy *phy)
 	 * Store also proper vco_current_rate, because its value will be used in
 	 * dsi_10nm_pll_restore_state().
 	 */
-	if (!dsi_pll_10nm_vco_recalc_rate(&pll_10nm->clk_hw, VCO_REF_CLK_RATE))
+	pll_10nm->vco_current_rate =
+		dsi_pll_10nm_vco_recalc_rate(&pll_10nm->clk_hw, VCO_REF_CLK_RATE);
+	if (!pll_10nm->vco_current_rate)
 		pll_10nm->vco_current_rate = pll_10nm->phy->cfg->min_pll_rate;
 
 	return 0;
@@ -837,6 +857,8 @@ static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 	struct msm_dsi_dphy_timing *timing = &phy->timing;
 	void __iomem *base = phy->base;
 	struct dsi_phy_10nm_tuning_cfg *tuning_cfg = phy->tuning_cfg;
+	struct dsi_pll_10nm *pll = to_pll_10nm(phy->vco_hw);
+	unsigned long flags;
 	u32 data;
 
 	DBG("");
@@ -862,7 +884,10 @@ static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 	/* de-assert digital and pll power down */
 	data = DSI_10nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
 	       DSI_10nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+	spin_lock_irqsave(&pll->ctrl_0_lock, flags);
+	pll->phy_on = true;
 	writel(data, base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	spin_unlock_irqrestore(&pll->ctrl_0_lock, flags);
 
 	/* Assert PLL core reset */
 	writel(0x00, base + REG_DSI_10nm_PHY_CMN_PLL_CNTRL);
@@ -895,6 +920,7 @@ static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 	writel(0x00, base + REG_DSI_10nm_PHY_CMN_TIMING_CTRL_11);
 
 	/* Remove power down from all blocks */
+	spin_lock_irqsave(&pll->ctrl_0_lock, flags);
 	writel(0x7f, base + REG_DSI_10nm_PHY_CMN_CTRL_0);
 
 	/* power up lanes */
@@ -903,6 +929,7 @@ static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 	/* TODO: only power up lanes that are used */
 	data |= 0x1F;
 	writel(data, base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	spin_unlock_irqrestore(&pll->ctrl_0_lock, flags);
 	writel(0x1F, base + REG_DSI_10nm_PHY_CMN_LANE_CTRL0);
 
 	/* Select full-rate mode */
@@ -925,7 +952,9 @@ static int dsi_10nm_phy_enable(struct msm_dsi_phy *phy,
 
 static void dsi_10nm_phy_disable(struct msm_dsi_phy *phy)
 {
+	struct dsi_pll_10nm *pll = to_pll_10nm(phy->vco_hw);
 	void __iomem *base = phy->base;
+	unsigned long flags;
 	u32 data;
 
 	DBG("");
@@ -934,6 +963,8 @@ static void dsi_10nm_phy_disable(struct msm_dsi_phy *phy)
 		pr_warn("Turning OFF PHY while PLL is on\n");
 
 	dsi_phy_hw_v3_0_config_lpcdrx(phy, false);
+
+	spin_lock_irqsave(&pll->ctrl_0_lock, flags);
 	data = readl(base + REG_DSI_10nm_PHY_CMN_CTRL_0);
 
 	/* disable all lanes */
@@ -943,6 +974,8 @@ static void dsi_10nm_phy_disable(struct msm_dsi_phy *phy)
 
 	/* Turn off all PHY blocks */
 	writel(0x00, base + REG_DSI_10nm_PHY_CMN_CTRL_0);
+	pll->phy_on = false;
+	spin_unlock_irqrestore(&pll->ctrl_0_lock, flags);
 	/* make sure phy is turned off */
 	wmb();
 
