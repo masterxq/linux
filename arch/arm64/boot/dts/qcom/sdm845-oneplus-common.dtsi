@@ -1134,6 +1134,8 @@
 };
 
 &q6voicedai {
+	qcom,voice-calibration-path = "qcom/sdm845/oneplus6/voice";
+
 	dai@1 {
 		reg = <VOICEMMODE1>;
 	};
