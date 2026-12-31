@@ -38,6 +38,9 @@
 #define WCD934X_RX_VOL_0DB		84
 /* Headphones of the OnePlus 6 and 6T, -4 dB */
 #define ONEPLUS6_HPH_VOL_MAX		80
+/* MAX98927 gains the codec driver starts with: -2 dB digital, 18 dB amplifier */
+#define MAX98927_DIGITAL_VOL_MAX	0x38
+#define MAX98927_SPK_GAIN_MAX		0x05
 
 struct sdm845_snd_data {
 	struct snd_soc_jack jack;
@@ -342,6 +345,19 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 
 		pdata->slim_port_setup = true;
 
+		break;
+	case QUATERNARY_MI2S_RX:
+		/*
+		 * Userspace takes the top of a control for full volume, keep
+		 * it at a level the speaker is meant for.
+		 */
+		if (of_device_is_compatible(codec_dai->dev->of_node,
+					    "maxim,max98927")) {
+			snd_soc_limit_volume(card, "Digital Volume",
+					     MAX98927_DIGITAL_VOL_MAX);
+			snd_soc_limit_volume(card, "Speaker Volume",
+					     MAX98927_SPK_GAIN_MAX);
+		}
 		break;
 	case SLIMBUS_7_RX:
 		return snd_soc_dai_set_channel_map(codec_dai, 0, NULL, 1,
