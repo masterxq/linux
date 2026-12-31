@@ -97,6 +97,7 @@ struct q6voice {
 	struct mutex settings_lock;
 	struct q6voice_tuning tuning;
 	bool call_active;
+	bool tx_mute;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
 
@@ -491,6 +492,7 @@ static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
 {
 	struct q6voice_path_runtime *rt = p->runtime;
 	struct q6voice_session *mvm = rt->sessions[Q6VOICE_SERVICE_MVM];
+	bool mute = q6voice_get_tx_mute(p->v);
 	struct device *dev = p->v->dev;
 	int ret;
 
@@ -499,6 +501,10 @@ static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
 		dev_err(dev, "failed to enable cvp: %d\n", ret);
 		goto release;
 	}
+
+	/* A new vocproc is not muted, mute it before it gets the microphone */
+	if (mute && !q6cvp_mute_tx(cvp, true))
+		mute = false;
 
 	ret = q6mvm_attach(mvm, cvp, true);
 	if (ret) {
@@ -515,6 +521,9 @@ static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
 	rt->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	rt->active = true;
 	rt->started_at = jiffies;
+
+	if (mute && q6cvp_mute_tx(cvp, true))
+		dev_err(dev, "path %d: the microphone is NOT muted\n", p->type);
 
 	if (q6voice_get_call_active(p->v))
 		q6voice_ec_schedule_restart(p);
@@ -1047,6 +1056,75 @@ bool q6voice_set_call_active(struct q6voice *v, bool active)
 	return true;
 }
 EXPORT_SYMBOL_GPL(q6voice_set_call_active);
+
+bool q6voice_get_tx_mute(struct q6voice *v)
+{
+	bool mute;
+
+	mutex_lock(&v->settings_lock);
+	mute = v->tx_mute;
+	mutex_unlock(&v->settings_lock);
+
+	return mute;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_tx_mute);
+
+static int q6voice_apply_tx_mute(struct q6voice *v, bool mute)
+{
+	enum q6voice_path_type path;
+	int ret = 0;
+
+	mutex_lock(&v->settings_lock);
+	v->tx_mute = mute;
+	mutex_unlock(&v->settings_lock);
+
+	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
+		struct q6voice_path *p = &v->paths[path];
+		int err = 0;
+
+		mutex_lock(&p->lock);
+		if (p->runtime && p->runtime->active)
+			err = q6cvp_mute_tx(p->runtime->sessions[Q6VOICE_SERVICE_CVP],
+					    mute);
+		mutex_unlock(&p->lock);
+
+		if (err) {
+			dev_err(v->dev, "path %d: failed to %s the microphone: %d\n",
+				path, mute ? "mute" : "unmute", err);
+			ret = err;
+		}
+	}
+
+	return ret;
+}
+
+/**
+ * q6voice_set_tx_mute() - Mute the microphone in running and later calls
+ * @v: q6voice instance
+ * @mute: true for silence at the other end
+ *
+ * The state stays as it was if the DSP refuses the change.
+ *
+ * Return: 1 if the state changed, 0 if not, a negative error code otherwise.
+ */
+int q6voice_set_tx_mute(struct q6voice *v, bool mute)
+{
+	int ret;
+
+	if (q6voice_get_tx_mute(v) == mute)
+		return 0;
+
+	ret = q6voice_apply_tx_mute(v, mute);
+	if (ret) {
+		q6voice_apply_tx_mute(v, !mute);
+		return ret;
+	}
+
+	dev_dbg(v->dev, "microphone %s\n", mute ? "muted" : "on");
+
+	return 1;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_tx_mute);
 
 MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 MODULE_DESCRIPTION("Q6Voice driver");

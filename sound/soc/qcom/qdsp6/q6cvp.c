@@ -112,6 +112,19 @@ struct vss_ivocproc_cmd_create_full_control_session_v2_cmd {
 	char name[20];
 } __packed;
 
+#define VSS_IVOLUME_CMD_MUTE_V2				0x0001138B
+#define VSS_IVOLUME_DIRECTION_TX			0
+#define VSS_IVOLUME_MUTE_OFF				0
+#define VSS_IVOLUME_MUTE_ON				1
+#define MUTE_RAMP_MS					20
+
+struct vss_ivolume_cmd_mute_v2_cmd {
+	struct apr_hdr hdr;
+	u16 direction;
+	u16 mute_flag;
+	u16 ramp_duration_ms;
+} __packed;
+
 struct vss_param_endpoint_media_format_info {
 	u32 port_id;
 	u16 num_channels;
@@ -372,6 +385,27 @@ int q6cvp_send_rx_mixer(struct q6voice_session *cvp,
 			       &mfc, sizeof(mfc));
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_rx_mixer);
+
+/**
+ * q6cvp_mute_tx() - Mute the uplink of a vocproc
+ * @cvp: vocproc session
+ * @mute: true for silence, false for the microphone
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int q6cvp_mute_tx(struct q6voice_session *cvp, bool mute)
+{
+	struct vss_ivolume_cmd_mute_v2_cmd cmd = {
+		.hdr.pkt_size = sizeof(cmd),
+		.hdr.opcode = VSS_IVOLUME_CMD_MUTE_V2,
+		.direction = VSS_IVOLUME_DIRECTION_TX,
+		.mute_flag = mute ? VSS_IVOLUME_MUTE_ON : VSS_IVOLUME_MUTE_OFF,
+		.ramp_duration_ms = MUTE_RAMP_MS,
+	};
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_mute_tx);
 
 int q6cvp_topology_commit(struct q6voice_session *cvp)
 {

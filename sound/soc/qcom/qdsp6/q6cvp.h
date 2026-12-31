@@ -55,6 +55,7 @@ int q6cvp_send_media_format(struct q6voice_session *cvp,
 			    const struct q6cvp_format *fmt);
 int q6cvp_send_rx_mixer(struct q6voice_session *cvp,
 			const struct q6cvp_format *fmt);
+int q6cvp_mute_tx(struct q6voice_session *cvp, bool mute);
 int q6cvp_topology_commit(struct q6voice_session *cvp);
 int q6cvp_enable(struct q6voice_session *cvp, bool enable);
 
