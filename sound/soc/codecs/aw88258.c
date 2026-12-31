@@ -15,7 +15,9 @@
 //    a policy of the user of the control (UCM, sound server), not of this driver
 //  - the profile cannot raise the speaker gain or the boost peak current above the caps below
 //  - while playing, the status flags (over-temperature, over-current, boost over-current,
-//    over/under voltage) are polled; any of them powers the amplifier down until the next start
+//    over/under voltage) are polled; any of them powers the amplifier down until the next start.
+//    A status that cannot be read says nothing about the amplifier and is only read again; the
+//    polling pauses while the system sleeps, when the I2C controller is not available
 // The vendor register profile (aw882xx_spk_reg.bin) is loaded with request_firmware() and is
 // not part of this driver.
 
@@ -25,8 +27,10 @@
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
 #include <linux/workqueue.h>
@@ -130,6 +134,10 @@ struct aw88258 {
 	unsigned int chsel;		/* "Amp Channel": I2S slot(s) played, AW_CHSEL_* */
 	unsigned int vol;		/* "Amp Volume" steps, starts at 0 = 90 dB attenuation */
 	unsigned int last_sysst;
+	bool suspended;			/* system sleep: no status polling */
+	int bus_error;			/* result of the last status read */
+	unsigned int bus_errors;	/* failed status reads since probe */
+	ktime_t bus_error_time;		/* boot time of the last one */
 };
 
 static const struct regmap_config aw88258_regmap = {
@@ -245,6 +253,13 @@ out:
 	return ret;
 }
 
+/* Called with the lock held; the resume callback restarts the polling after system sleep. */
+static void aw88258_poll(struct aw88258 *aw, unsigned int delay_ms)
+{
+	if (aw->running && !aw->suspended)
+		schedule_delayed_work(&aw->fault_work, msecs_to_jiffies(delay_ms));
+}
+
 static int aw88258_start(struct aw88258 *aw)
 {
 	unsigned int sysst = 0;
@@ -288,7 +303,8 @@ static int aw88258_start(struct aw88258 *aw)
 	}
 	aw->running = true;
 	aw->fault = false;
-	schedule_delayed_work(&aw->fault_work, msecs_to_jiffies(AW_FAULT_POLL_MS));
+	aw->bus_error = 0;
+	aw88258_poll(aw, AW_FAULT_POLL_MS);
 	return 0;
 }
 
@@ -302,12 +318,30 @@ static void aw88258_fault_work(struct work_struct *work)
 {
 	struct aw88258 *aw = container_of(work, struct aw88258, fault_work.work);
 	unsigned int sysst;
+	int ret;
 
 	mutex_lock(&aw->lock);
-	if (!aw->running)
+	if (!aw->running || aw->suspended)
 		goto out;
-	if (regmap_read(aw->regmap, AW_REG_SYSST, &sysst))
-		sysst = AW_SYSST_FAULTS;	/* I2C failure: treat as fault */
+
+	ret = regmap_read(aw->regmap, AW_REG_SYSST, &sysst);
+	if (ret) {
+		/*
+		 * The state of the amplifier is unknown, and it could not be
+		 * powered down over the failing bus either.
+		 */
+		if (!aw->bus_error)
+			dev_warn(aw->dev, "status not readable: %d\n", ret);
+		aw->bus_error = ret;
+		aw->bus_errors++;
+		aw->bus_error_time = ktime_get_boottime();
+		goto poll;
+	}
+	if (aw->bus_error) {
+		dev_info(aw->dev, "status readable again, SYSST 0x%04x\n", sysst);
+		aw->bus_error = 0;
+	}
+
 	aw->last_sysst = sysst;
 	if (sysst & AW_SYSST_FAULTS) {
 		dev_err(aw->dev, "fault, SYSST 0x%04x: amplifier powered down\n", sysst);
@@ -315,7 +349,8 @@ static void aw88258_fault_work(struct work_struct *work)
 		aw88258_stop(aw);
 		goto out;
 	}
-	schedule_delayed_work(&aw->fault_work, msecs_to_jiffies(AW_FAULT_POLL_MS));
+poll:
+	aw88258_poll(aw, AW_FAULT_POLL_MS);
 out:
 	mutex_unlock(&aw->lock);
 }
@@ -585,6 +620,9 @@ static int aw88258_status_show(struct seq_file *s, void *data)
 		   aw->profile_loaded ? "loaded" : "not loaded", aw->running, aw->fault,
 		   aw->spk_switch, aw->vol, (AW_MAX_ATTEN_HALF_DB - aw->vol) / 2,
 		   (AW_MAX_ATTEN_HALF_DB - aw->vol) % 2 ? 5 : 0);
+	seq_printf(s, "status read errors %u, last at %lld ms, now %d, last SYSST 0x%04x\n",
+		   aw->bus_errors, ktime_to_ms(aw->bus_error_time), aw->bus_error,
+		   aw->last_sysst);
 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
 		if (regmap_read(aw->regmap, regs[i].reg, &v))
 			seq_printf(s, "0x%02x %-9s read error\n", regs[i].reg, regs[i].name);
@@ -676,6 +714,32 @@ static void aw88258_remove(struct i2c_client *i2c)
 		gpiod_set_value_cansleep(aw->reset, 1);
 }
 
+static int aw88258_suspend(struct device *dev)
+{
+	struct aw88258 *aw = dev_get_drvdata(dev);
+
+	mutex_lock(&aw->lock);
+	aw->suspended = true;
+	mutex_unlock(&aw->lock);
+	/* The amplifier may keep playing, but the I2C controller goes to sleep. */
+	cancel_delayed_work_sync(&aw->fault_work);
+	return 0;
+}
+
+static int aw88258_resume(struct device *dev)
+{
+	struct aw88258 *aw = dev_get_drvdata(dev);
+
+	mutex_lock(&aw->lock);
+	aw->suspended = false;
+	/* A fault during the sleep shows in the status now. */
+	aw88258_poll(aw, 0);
+	mutex_unlock(&aw->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(aw88258_pm_ops, aw88258_suspend, aw88258_resume);
+
 static const struct of_device_id aw88258_of_match[] = {
 	{ .compatible = "awinic,aw88258" },
 	{ }
@@ -692,6 +756,7 @@ static struct i2c_driver aw88258_driver = {
 	.driver = {
 		.name = "aw88258",
 		.of_match_table = aw88258_of_match,
+		.pm = pm_sleep_ptr(&aw88258_pm_ops),
 	},
 	.probe = aw88258_probe,
 	.remove = aw88258_remove,
