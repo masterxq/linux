@@ -187,6 +187,7 @@ void apr_driver_unregister(struct apr_driver *drv);
 #define module_gpr_driver(__gpr_driver) module_apr_driver(__gpr_driver)
 
 int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt);
+int apr_send_pkt_wait(struct apr_device *adev, struct apr_pkt *pkt);
 
 gpr_port_t *gpr_alloc_port(gpr_device_t *gdev, struct device *dev,
 				gpr_port_cb cb, void *priv);
