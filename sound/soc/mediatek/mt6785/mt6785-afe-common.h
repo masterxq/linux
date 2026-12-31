@@ -118,6 +118,9 @@ struct clk;
 struct mt6785_afe_dsp;
 struct mt6785_afe_spk;
 
+void mt6785_afe_clear_irqs(struct mtk_base_afe *afe, unsigned int irqs);
+void mt6785_afe_clear_memif_irq(struct mtk_base_afe *afe, int id);
+
 extern const struct snd_soc_dai_ops mt6785_afe_dsp_ul_ops;
 int mt6785_afe_dsp_init(struct mtk_base_afe *afe);
 bool mt6785_afe_dsp_memif(int id);

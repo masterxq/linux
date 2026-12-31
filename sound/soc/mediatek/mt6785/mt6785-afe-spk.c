@@ -1122,13 +1122,18 @@ static void spk_capture_shutdown(struct snd_pcm_substream *substream, struct snd
 
 static int spk_fe_trigger(struct snd_pcm_substream *substream, int cmd, struct snd_soc_dai *dai)
 {
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
 	struct mt6785_adsp *adsp;
 	unsigned long flags;
 	int ret;
 
-	adsp = spk_lock_registers(spk_of(snd_soc_dai_get_drvdata(dai)), &flags);
+	adsp = spk_lock_registers(spk_of(afe), &flags);
 	ret = mtk_afe_fe_trigger(substream, cmd, dai);
 	spk_unlock_registers(adsp, flags);
+
+	/* Not under the semaphore: the HiFi3 may wait for it with interrupts off. */
+	if (cmd == SNDRV_PCM_TRIGGER_STOP || cmd == SNDRV_PCM_TRIGGER_SUSPEND)
+		mt6785_afe_clear_memif_irq(afe, dai->id);
 	return ret;
 }
 

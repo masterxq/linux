@@ -526,6 +526,7 @@ static int mt6785_afe_dsp_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 		mt6785_afe_dsp_memifs(afe, dsp, false);
 		ret = mtk_afe_fe_trigger(substream, cmd, dai);
+		mt6785_afe_clear_memif_irq(afe, MT6785_DSP_UL_MEMIF);
 		mt6785_adsp_voice_stop(dsp->adsp);
 		mt6785_afe_dsp_ref_stop(afe, dsp);
 		return ret;
