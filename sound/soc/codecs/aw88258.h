@@ -15,9 +15,15 @@ struct snd_soc_component;
 
 #if IS_REACHABLE(CONFIG_SND_SOC_AW88258)
 int aw88258_set_volume_limit(struct snd_soc_component *component, unsigned int limit);
+int aw88258_enable_sense(struct snd_soc_component *component, bool on);
 #else
 static inline int aw88258_set_volume_limit(struct snd_soc_component *component,
 					   unsigned int limit)
+{
+	return -ENODEV;
+}
+
+static inline int aw88258_enable_sense(struct snd_soc_component *component, bool on)
 {
 	return -ENODEV;
 }

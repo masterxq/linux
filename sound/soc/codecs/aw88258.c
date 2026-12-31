@@ -54,9 +54,12 @@
 #define AW_REG_HAGCCFG4		0x0c
 #define AW_REG_VBAT		0x12
 #define AW_REG_TEMP		0x13
+#define AW_REG_VTMCTRL3		0x56
 #define AW_REG_PLLCTRL1		0x66
 #define AW_REG_TESTCTRL2	0x71
 #define AW_REG_EFCTRL1		0x72
+#define AW_REG_EFRH		0x78
+#define AW_REG_EFRM1		0x7a
 #define AW_REG_EFRL		0x7b
 #define AW_REG_MAX		0x7d
 
@@ -87,6 +90,10 @@
 /* I2SCFG1 */
 #define AW_DOHZ			BIT(4)
 #define AW_I2STXEN		BIT(0)
+/* EFRH, EFRM1: deviation of the voltage and current sense in 1/1000, from the factory */
+#define AW_EF_SENSE_MASK	GENMASK(9, 0)
+/* VTMCTRL3: factor of the voltage sense */
+#define AW_SENSE_UNITY		8192
 /* HAGCCFG4 */
 #define AW_VOL_MASK		GENMASK(15, 8)
 #define AW_VOL_MUTE		0xf0	/* 90 dB attenuation */
@@ -144,6 +151,7 @@ struct aw88258 {
 	unsigned int vol;		/* "Amp Volume" steps, starts at 0 = 90 dB attenuation */
 	unsigned int vol_limit;		/* upper bound of the steps that reach the amplifier */
 	unsigned int last_sysst;
+	bool sense;			/* return current and voltage over I2S */
 	bool suspended;			/* system sleep: no status polling */
 	bool lost;			/* reset to be silent, waits for the bus */
 	bool was_reset;			/* the profile got lost with that */
@@ -189,6 +197,35 @@ static int aw88258_apply_volume(struct aw88258 *aw)
 				  aw->spk_switch ? 0 : AW_HMUTE);
 }
 
+/*
+ * The amplifier sends the current in the left and the voltage in the right
+ * slot. The profile sets the contents; without a listener the output is Hi-Z.
+ */
+static int aw88258_apply_sense(struct aw88258 *aw)
+{
+	return regmap_update_bits(aw->regmap, AW_REG_I2SCFG1, AW_I2STXEN | AW_DOHZ,
+				  aw->sense ? AW_I2STXEN : AW_DOHZ);
+}
+
+/* Correct the ratio of voltage and current by the values measured in the factory. */
+static int aw88258_calibrate_sense(struct aw88258 *aw)
+{
+	unsigned int i, v;
+	int current_dev, voltage_dev;
+	int ret;
+
+	ret = regmap_read(aw->regmap, AW_REG_EFRM1, &i);
+	if (!ret)
+		ret = regmap_read(aw->regmap, AW_REG_EFRH, &v);
+	if (ret)
+		return ret;
+
+	current_dev = sign_extend32(FIELD_GET(AW_EF_SENSE_MASK, i), 9);
+	voltage_dev = sign_extend32(FIELD_GET(AW_EF_SENSE_MASK, v), 9);
+	return regmap_write(aw->regmap, AW_REG_VTMCTRL3,
+			    AW_SENSE_UNITY * (1000 + current_dev) / (1000 + voltage_dev));
+}
+
 /* Tries every step, and returns the first error. */
 static int aw88258_power_down(struct aw88258 *aw)
 {
@@ -197,7 +234,7 @@ static int aw88258_power_down(struct aw88258 *aw)
 	ret = regmap_update_bits(aw->regmap, AW_REG_HAGCCFG4, AW_VOL_MASK, AW_VOL_MUTE << 8);
 	err = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_HMUTE, AW_HMUTE);
 	ret = ret ?: err;
-	err = regmap_update_bits(aw->regmap, AW_REG_I2SCFG1, AW_I2STXEN, 0);
+	err = regmap_update_bits(aw->regmap, AW_REG_I2SCFG1, AW_I2STXEN | AW_DOHZ, AW_DOHZ);
 	ret = ret ?: err;
 	err = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL, AW_PWDN, AW_PWDN);
 	return ret ?: err;
@@ -254,7 +291,7 @@ static int aw88258_load_profile(struct aw88258 *aw)
 			val = (val & ~AW_CHSEL_MASK) | FIELD_PREP(AW_CHSEL_MASK, aw->chsel);
 			break;
 		case AW_REG_I2SCFG1:
-			/* no I/V sense feedback without DSP: transmitter off, output Hi-Z */
+			/* I/V sense feedback only while playing, see aw88258_apply_sense() */
 			val = (val & ~AW_I2STXEN) | AW_DOHZ;
 			break;
 		case AW_REG_HAGCCFG4:
@@ -273,6 +310,9 @@ static int aw88258_load_profile(struct aw88258 *aw)
 			goto out;
 		written++;
 	}
+	ret = aw88258_calibrate_sense(aw);
+	if (ret)
+		goto out;
 	aw->profile_loaded = true;
 	aw->was_reset = false;
 	dev_info(aw->dev, "profile %s: %u registers written (capped, muted)\n",
@@ -323,7 +363,10 @@ static void aw88258_lose(struct aw88258 *aw, int err)
 		aw88258_poll(aw, AW_FAULT_POLL_MS);
 }
 
-/* Bring a changed volume, limit or switch to the running amplifier. */
+/*
+ * Bring a changed volume or limit to the running amplifier. Returns 1 when it
+ * confirmed the level, 0 when it is off.
+ */
 static int aw88258_update_volume(struct aw88258 *aw)
 {
 	int ret;
@@ -332,9 +375,11 @@ static int aw88258_update_volume(struct aw88258 *aw)
 		return 0;
 
 	ret = aw88258_apply_volume(aw);
-	if (ret)
+	if (ret) {
 		aw88258_lose(aw, ret);
-	return ret;
+		return ret;
+	}
+	return 1;
 }
 
 static int aw88258_apply_format(struct aw88258 *aw)
@@ -367,7 +412,7 @@ static int aw88258_start(struct aw88258 *aw)
 	}
 
 	regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_HMUTE, AW_HMUTE);
-	regmap_update_bits(aw->regmap, AW_REG_I2SCFG1, AW_I2STXEN, 0);
+	aw88258_apply_sense(aw);
 	ret = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL, AW_PWDN, 0);
 	if (ret) {
 		aw88258_lose(aw, ret);
@@ -762,6 +807,7 @@ static const struct snd_soc_component_driver aw88258_component = {
 /*
  * Keep the amplifier at or below @limit steps, whatever "Amp Volume" says. The
  * driver of the speaker path knows whether something protects the speaker.
+ * Returns 1 when the amplifier confirmed its level, 0 when it is off.
  */
 int aw88258_set_volume_limit(struct snd_soc_component *component, unsigned int limit)
 {
@@ -780,6 +826,25 @@ int aw88258_set_volume_limit(struct snd_soc_component *component, unsigned int l
 }
 EXPORT_SYMBOL_GPL(aw88258_set_volume_limit);
 
+/* Return the current and the voltage of the speaker over I2S while playing. */
+int aw88258_enable_sense(struct snd_soc_component *component, bool on)
+{
+	struct aw88258 *aw;
+	int ret = 0;
+
+	if (component->driver != &aw88258_component)
+		return -ENODEV;
+
+	aw = snd_soc_component_get_drvdata(component);
+	mutex_lock(&aw->lock);
+	aw->sense = on;
+	if (aw->running)
+		ret = aw88258_apply_sense(aw);
+	mutex_unlock(&aw->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(aw88258_enable_sense);
+
 static int aw88258_status_show(struct seq_file *s, void *data)
 {
 	struct aw88258 *aw = s->private;
@@ -787,7 +852,7 @@ static int aw88258_status_show(struct seq_file *s, void *data)
 		{ AW_REG_SYSST, "SYSST" }, { AW_REG_SYSCTRL, "SYSCTRL" },
 		{ AW_REG_SYSCTRL2, "SYSCTRL2" }, { AW_REG_I2SCTRL, "I2SCTRL" },
 		{ AW_REG_I2SCFG1, "I2SCFG1" }, { AW_REG_HAGCCFG4, "HAGCCFG4" },
-		{ AW_REG_PLLCTRL1, "PLLCTRL1" },
+		{ AW_REG_VTMCTRL3, "VTMCTRL3" }, { AW_REG_PLLCTRL1, "PLLCTRL1" },
 	};
 	unsigned int i, v;
 
