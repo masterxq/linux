@@ -1070,11 +1070,12 @@ static void mt6785_adsp_shutdown(void *data)
 		mt6785_adsp_power_off(dsp);
 }
 
-/* Text the firmware logged since its start, oldest first; needs firmware_log_enable. */
+/* The last text the firmware logged, oldest first; needs firmware_log_enable. */
 static int mt6785_adsp_log_show(struct seq_file *m, void *unused)
 {
 	struct mt6785_adsp *dsp = m->private;
 	void *log = dsp->dram + mt6785_adsp_tail(dsp);
+	__le32 *read_pos = log + MT6785_ADSP_LOG_READ_POS;
 	u32 size = MT6785_ADSP_LOG_BYTES - MT6785_ADSP_LOG_TEXT;
 	u32 pos = le32_to_cpup(log + MT6785_ADSP_LOG_WRITE_POS);
 	const char *text = log + MT6785_ADSP_LOG_TEXT;
@@ -1088,6 +1089,8 @@ static int mt6785_adsp_log_show(struct seq_file *m, void *unused)
 		if (c)
 			seq_putc(m, c);
 	}
+	/* The firmware stops to write when nobody reads. */
+	*read_pos = cpu_to_le32(pos);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mt6785_adsp_log);
