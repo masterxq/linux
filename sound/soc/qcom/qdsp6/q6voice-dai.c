@@ -390,6 +390,26 @@ static int q6voice_put_setting_kctrl(struct snd_kcontrol *kcontrol,
 	return q6voice_change_setting(v, e->reg, item);
 }
 
+static int q6voice_get_call_active_kctrl(struct snd_kcontrol *kcontrol,
+					 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.integer.value[0] = q6voice_get_call_active(v);
+
+	return 0;
+}
+
+static int q6voice_put_call_active_kctrl(struct snd_kcontrol *kcontrol,
+					 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	return q6voice_set_call_active(v, ucontrol->value.integer.value[0]);
+}
+
 /* Only with calibration files */
 static const struct snd_kcontrol_new q6voice_tuning_controls[] = {
 	SOC_ENUM_EXT("Voice Output", q6voice_output_enum,
@@ -398,6 +418,9 @@ static const struct snd_kcontrol_new q6voice_tuning_controls[] = {
 		     q6voice_get_setting_kctrl, q6voice_put_setting_kctrl),
 	SOC_ENUM_EXT("Voice Band", q6voice_band_enum,
 		     q6voice_get_setting_kctrl, q6voice_put_setting_kctrl),
+	SOC_SINGLE_BOOL_EXT("Voice Call Active", 0,
+			    q6voice_get_call_active_kctrl,
+			    q6voice_put_call_active_kctrl),
 };
 
 static const struct snd_kcontrol_new cs_voice_tx_mixer_controls[] = {

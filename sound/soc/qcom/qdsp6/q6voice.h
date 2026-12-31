@@ -78,5 +78,7 @@ unsigned int q6voice_get_setting(struct q6voice *v,
 				 enum q6voice_setting setting);
 bool q6voice_change_setting(struct q6voice *v, enum q6voice_setting setting,
 			    unsigned int value);
+bool q6voice_get_call_active(struct q6voice *v);
+bool q6voice_set_call_active(struct q6voice *v, bool active);
 
 #endif /* _Q6_VOICE_H */

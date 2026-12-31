@@ -22,6 +22,23 @@
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_DM_FLUENCE		0x00010F72
 #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT		0x00010F77
 
+/* Echo cancellers of the topologies above, and the switch all modules have */
+#define VOICE_MODULE_SM_ECNS_V2				0x00010F1F
+#define VOICE_MODULE_DM_FLUENCE				0x00010EE1
+#define VOICE_PARAM_MOD_ENABLE				0x00010E00
+
+/*
+ * The echo canceller passes the uplink through when it was switched on before
+ * the call was answered, it has to be switched off and on again. That works
+ * once the audio of the call flows. An outgoing call has its path since the
+ * dialing; an incoming one gets it with the answer, and the ports may start
+ * again within the first seconds.
+ */
+#define Q6VOICE_EC_ANSWER_DELAY_MS	1000
+#define Q6VOICE_EC_START_DELAY_MS	3000
+/* Off and on within one frame has no effect */
+#define Q6VOICE_EC_STEP_MS		1000
+
 /*
  * Userspace switches the output and its port one after the other. Wait for
  * both before a running call gets another calibration.
@@ -30,6 +47,13 @@
 
 struct q6voice_tuning {
 	unsigned int settings[Q6VOICE_NUM_SETTINGS];
+};
+
+enum q6voice_ec_step {
+	Q6VOICE_EC_IDLE,
+	Q6VOICE_EC_OFF,
+	Q6VOICE_EC_ON,
+	Q6VOICE_EC_CALIBRATE,
 };
 
 struct q6voice_path_runtime {
@@ -41,6 +65,12 @@ struct q6voice_path_runtime {
 	struct q6voice_tuning tuning;
 	const struct firmware *cal_fw;
 	struct q6voice_cal cal;
+	/* module ID of the echo canceller if the calibration switches it on */
+	u32 ec_module;
+	unsigned long started_at;
+	/* next step of the restart of the echo canceller and when it is due */
+	enum q6voice_ec_step ec_step;
+	unsigned long ec_due;
 };
 
 struct q6voice_path {
@@ -53,6 +83,7 @@ struct q6voice_path {
 	struct mutex lock;
 	struct q6voice_path_runtime *runtime;
 	struct delayed_work retune_work;
+	struct delayed_work ec_work;
 };
 
 struct q6voice {
@@ -65,6 +96,7 @@ struct q6voice {
 	/* Protects the settings, taken inside the lock of a path */
 	struct mutex settings_lock;
 	struct q6voice_tuning tuning;
+	bool call_active;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
 
@@ -206,11 +238,28 @@ static int q6voice_load_cal(struct q6voice_path *p, unsigned int num_mics)
 	return 0;
 }
 
+static bool q6voice_cal_enables(const struct q6voice_cal *cal, u32 module_id)
+{
+	struct q6voice_cal_iter iter = {};
+	struct q6voice_cal_param param;
+
+	while (q6voice_cal_next(cal, &iter, &param)) {
+		if (param.module_id == module_id &&
+		    param.param_id == VOICE_PARAM_MOD_ENABLE)
+			return memchr_inv(param.data, 0, param.size);
+	}
+
+	return false;
+}
+
 /*
  * A module that refuses a parameter keeps its default, that is no reason to
  * give up on the others. No answer at all is.
+ *
+ * With @restart, leave out the switch of the echo canceller.
  */
-static int q6voice_send_cal(struct q6voice_path *p, struct q6voice_session *cvp)
+static int q6voice_send_cal(struct q6voice_path *p, struct q6voice_session *cvp,
+			    bool restart)
 {
 	struct q6voice_path_runtime *rt = p->runtime;
 	struct q6voice_cal_iter iter = {};
@@ -219,6 +268,10 @@ static int q6voice_send_cal(struct q6voice_path *p, struct q6voice_session *cvp)
 	int ret;
 
 	while (q6voice_cal_next(&rt->cal, &iter, &param)) {
+		if (restart && param.module_id == rt->ec_module &&
+		    param.param_id == VOICE_PARAM_MOD_ENABLE)
+			continue;
+
 		ret = q6cvp_set_param(cvp, param.module_id, param.param_id,
 				      param.data, param.size);
 		if (!ret)
@@ -284,6 +337,7 @@ q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics)
 	struct device *dev = p->v->dev;
 	struct q6voice_session *cvp;
 	unsigned int rate, channels;
+	u32 ec_module;
 	int ret;
 
 	ret = q6voice_load_cal(p, num_mics);
@@ -314,9 +368,14 @@ q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics)
 			goto release;
 	}
 
-	ret = q6voice_send_cal(p, cvp);
+	ret = q6voice_send_cal(p, cvp, false);
 	if (ret)
 		goto release;
+
+	ec_module = num_mics == 2 ? VOICE_MODULE_DM_FLUENCE
+				  : VOICE_MODULE_SM_ECNS_V2;
+	p->runtime->ec_module = q6voice_cal_enables(&p->runtime->cal, ec_module) ?
+				ec_module : 0;
 
 	return cvp;
 
@@ -327,6 +386,104 @@ release:
 put_cal:
 	q6voice_put_cal(p->runtime);
 	return cvp;
+}
+
+static void q6voice_ec_queue(struct q6voice_path *p, enum q6voice_ec_step step,
+			     unsigned long due)
+{
+	unsigned long now = jiffies;
+
+	p->runtime->ec_step = step;
+	p->runtime->ec_due = due;
+	mod_delayed_work(system_dfl_long_wq, &p->ec_work,
+			 time_after(due, now) ? due - now : 0);
+}
+
+/* The call is answered, or the vocproc is a new one during the call */
+static void q6voice_ec_schedule_restart(struct q6voice_path *p)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	unsigned long due, earliest;
+
+	if (!rt->cal_fw || !rt->ec_module) {
+		dev_dbg(p->v->dev, "path %d: no echo canceller to restart\n",
+			p->type);
+		return;
+	}
+
+	due = jiffies + msecs_to_jiffies(Q6VOICE_EC_ANSWER_DELAY_MS);
+	earliest = rt->started_at + msecs_to_jiffies(Q6VOICE_EC_START_DELAY_MS);
+	if (time_before(due, earliest))
+		due = earliest;
+
+	q6voice_ec_queue(p, Q6VOICE_EC_OFF, due);
+}
+
+static int q6voice_ec_switch(struct q6voice_path *p, bool on)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	__le32 value = cpu_to_le32(on);
+	int ret;
+
+	ret = q6cvp_set_param(rt->sessions[Q6VOICE_SERVICE_CVP], rt->ec_module,
+			      VOICE_PARAM_MOD_ENABLE, &value, sizeof(value));
+	if (ret)
+		dev_warn(p->v->dev, "path %d: failed to switch the echo canceller %s: %d\n",
+			 p->type, on ? "on" : "off", ret);
+	else
+		dev_dbg(p->v->dev, "path %d: echo canceller %s\n",
+			p->type, on ? "on" : "off");
+
+	return ret;
+}
+
+/*
+ * Restart the echo canceller. It starts with values of its own, so it gets
+ * its calibration afterwards; sent before, that would keep it passed through.
+ */
+static void q6voice_ec_work(struct work_struct *work)
+{
+	struct q6voice_path *p = container_of(to_delayed_work(work),
+					      struct q6voice_path, ec_work);
+	unsigned long next = jiffies + msecs_to_jiffies(Q6VOICE_EC_STEP_MS);
+	struct q6voice_path_runtime *rt;
+	int ret;
+
+	mutex_lock(&p->lock);
+	rt = p->runtime;
+	/* The path may have stopped or started again meanwhile */
+	if (!rt || !rt->active || time_before(jiffies, rt->ec_due))
+		goto out;
+
+	switch (rt->ec_step) {
+	case Q6VOICE_EC_IDLE:
+		break;
+	case Q6VOICE_EC_OFF:
+		if (q6voice_ec_switch(p, false))
+			rt->ec_step = Q6VOICE_EC_IDLE;
+		else
+			q6voice_ec_queue(p, Q6VOICE_EC_ON, next);
+		break;
+	case Q6VOICE_EC_ON:
+		if (q6voice_ec_switch(p, true))
+			rt->ec_step = Q6VOICE_EC_IDLE;
+		else
+			q6voice_ec_queue(p, Q6VOICE_EC_CALIBRATE, next);
+		break;
+	case Q6VOICE_EC_CALIBRATE:
+		rt->ec_step = Q6VOICE_EC_IDLE;
+		ret = q6voice_send_cal(p, rt->sessions[Q6VOICE_SERVICE_CVP],
+				       true);
+		if (ret)
+			dev_warn(p->v->dev, "path %d: calibration after the restart of the echo canceller failed: %d\n",
+				 p->type, ret);
+		else
+			dev_info(p->v->dev, "path %d: echo canceller restarted\n",
+				 p->type);
+		break;
+	}
+out:
+	mutex_unlock(&p->lock);
 }
 
 /* Run the voice session with @cvp, release it on failure */
@@ -357,6 +514,10 @@ static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
 
 	rt->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	rt->active = true;
+	rt->started_at = jiffies;
+
+	if (q6voice_get_call_active(p->v))
+		q6voice_ec_schedule_restart(p);
 
 	return 0;
 
@@ -526,6 +687,7 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	q6voice_session_release(cvp);
 	rt->sessions[Q6VOICE_SERVICE_CVP] = NULL;
 	rt->active = false;
+	rt->ec_step = Q6VOICE_EC_IDLE;
 	q6voice_put_cal(rt);
 }
 
@@ -615,6 +777,7 @@ static void q6voice_free(void *data)
 		}
 		mutex_unlock(&p->lock);
 		cancel_delayed_work_sync(&p->retune_work);
+		cancel_delayed_work_sync(&p->ec_work);
 		mutex_destroy(&p->lock);
 	}
 	mutex_destroy(&v->settings_lock);
@@ -654,6 +817,7 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3,
 		p->rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
 		mutex_init(&p->lock);
 		INIT_DELAYED_WORK(&p->retune_work, q6voice_retune_work);
+		INIT_DELAYED_WORK(&p->ec_work, q6voice_ec_work);
 	}
 
 	ret = devm_add_action(dev, q6voice_free, v);
@@ -829,6 +993,60 @@ bool q6voice_change_setting(struct q6voice *v, enum q6voice_setting setting,
 	return true;
 }
 EXPORT_SYMBOL_GPL(q6voice_change_setting);
+
+bool q6voice_get_call_active(struct q6voice *v)
+{
+	bool active;
+
+	mutex_lock(&v->settings_lock);
+	active = v->call_active;
+	mutex_unlock(&v->settings_lock);
+
+	return active;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_call_active);
+
+/**
+ * q6voice_set_call_active() - Tell whether both sides of the call can talk
+ * @v: q6voice instance
+ * @active: true from the answer to the end of the call
+ *
+ * The DSP does not report the answer, and only then the echo canceller can be
+ * brought to work.
+ *
+ * Return: true if the state changed.
+ */
+bool q6voice_set_call_active(struct q6voice *v, bool active)
+{
+	enum q6voice_path_type path;
+	bool changed;
+
+	mutex_lock(&v->settings_lock);
+	changed = v->call_active != active;
+	v->call_active = active;
+	mutex_unlock(&v->settings_lock);
+
+	if (!changed)
+		return false;
+
+	dev_dbg(v->dev, "call %s\n", active ? "active" : "not active");
+
+	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
+		struct q6voice_path *p = &v->paths[path];
+
+		mutex_lock(&p->lock);
+		if (p->runtime && p->runtime->active) {
+			if (active)
+				q6voice_ec_schedule_restart(p);
+			else if (p->runtime->ec_step == Q6VOICE_EC_OFF)
+				p->runtime->ec_step = Q6VOICE_EC_IDLE;
+		}
+		mutex_unlock(&p->lock);
+	}
+
+	return true;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_call_active);
 
 MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 MODULE_DESCRIPTION("Q6Voice driver");
