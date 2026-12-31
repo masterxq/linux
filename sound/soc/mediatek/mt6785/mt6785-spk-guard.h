@@ -55,6 +55,13 @@ struct mt6785_spk_guard {
 	u32 permille;			/* of the factory value, 0 without a measurement */
 	u32 permille_fast;
 	int temperature;
+	int temperature_fast;
+	bool heard;			/* a signal in this session */
+	bool measured;			/* a plausible new value in this session */
+	unsigned int settled;		/* checks in a row with a settled resistance */
+	unsigned int outside;		/* checks in a row with a fast value out of range */
+	s32 threshold;			/* voltage limit of the tuning, dB, Q20 */
+	s32 headroom;			/* the library adds this to it */
 };
 
 void mt6785_spk_guard_init(struct mt6785_spk_guard *guard, struct device *dev,
@@ -64,6 +71,7 @@ bool mt6785_spk_guard_load(struct mt6785_spk_guard *guard);
 void mt6785_spk_guard_reject(struct mt6785_spk_guard *guard);
 int mt6785_spk_guard_setup(struct mt6785_spk_guard *guard, u8 scene);
 int mt6785_spk_guard_begin(struct mt6785_spk_guard *guard, u8 scene);
+int mt6785_spk_guard_set_headroom(struct mt6785_spk_guard *guard, u8 scene, s32 headroom);
 enum mt6785_spk_verdict mt6785_spk_guard_check(struct mt6785_spk_guard *guard, u8 scene);
 
 #endif

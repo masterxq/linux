@@ -238,6 +238,8 @@ enum {
 
 #define REQUEST_PLAYS		0x10013d11
 #define REQUEST_MEASURES	0x10013d13
+/* Written as an offset to the voltage limit of the tuning, read as the sum; dB, Q20 */
+#define REQUEST_HEADROOM	0x10013d17
 #define REQUEST_NOMINAL		0x10013d1b
 #define REQUEST_INNER		0x10013d2a
 
@@ -274,6 +276,10 @@ struct coil {
 /* The firmware may have died of something else once. */
 #define GUARD_REJECTED_MAX	2
 #define GUARD_CHANGES_MIN	3
+/* One fast value out of range may be a disturbance, this many in a row are none. */
+#define GUARD_OUTSIDE_MAX	2
+/* The slow value has reached the fast one, 1 % is about 3 degrees */
+#define GUARD_SETTLED_PERMILLE	10
 
 static bool guard_plausible(u32 permille)
 {
@@ -576,6 +582,12 @@ int mt6785_spk_guard_begin(struct mt6785_spk_guard *guard, u8 scene)
 	guard->permille = 0;
 	guard->permille_fast = 0;
 	guard->temperature = 0;
+	guard->temperature_fast = 0;
+	guard->heard = false;
+	guard->measured = false;
+	guard->settled = 0;
+	guard->outside = 0;
+	guard->headroom = 0;
 	guard->resistance = guard->nominal;
 	guard->changed = ktime_get();
 	guard->checked = guard->changed;
@@ -587,6 +599,9 @@ int mt6785_spk_guard_begin(struct mt6785_spk_guard *guard, u8 scene)
 		ret = guard_read(guard, scene, REQUEST_PLAYS, &plays, sizeof(plays));
 	if (!ret)
 		ret = guard_read(guard, scene, REQUEST_MEASURES, &measures, sizeof(measures));
+	if (!ret)
+		ret = guard_read(guard, scene, REQUEST_HEADROOM, &guard->threshold,
+				 sizeof(guard->threshold));
 	if (ret)
 		return ret;
 	if (!version || plays != 1 || measures != 1) {
@@ -620,10 +635,34 @@ int mt6785_spk_guard_begin(struct mt6785_spk_guard *guard, u8 scene)
 	return ret;
 }
 
+/* Tighten the voltage limit of the library, for a low battery or in the cold. */
+int mt6785_spk_guard_set_headroom(struct mt6785_spk_guard *guard, u8 scene, s32 headroom)
+{
+	struct request req = {
+		.head = { .type = REQUEST_WRITE, .id = REQUEST_HEADROOM, .version = 1 },
+		.value = headroom,
+	};
+	s32 taken = 0;
+	int ret;
+
+	if (headroom == guard->headroom)
+		return 0;
+	ret = mt6785_dsp_send_data(guard->link, scene, MT6785_DSP_SET_BUFFER, &req,
+				   sizeof(req.head) + sizeof(req.value));
+	if (!ret)
+		ret = guard_read(guard, scene, REQUEST_HEADROOM, &taken, sizeof(taken));
+	if (!ret && taken != guard->threshold + headroom)
+		ret = -EPROTO;
+	if (!ret)
+		guard->headroom = headroom;
+	return ret;
+}
+
 static enum mt6785_spk_verdict guard_bad(struct mt6785_spk_guard *guard, const char *reason)
 {
 	guard->reason = reason;
 	guard->changes = 0;
+	guard->settled = 0;
 	return MT6785_SPK_BAD;
 }
 
@@ -633,6 +672,14 @@ static bool guard_stale(struct mt6785_spk_guard *guard, ktime_t now)
 	ktime_t since = max(guard->signal_since, guard->changed);
 
 	return ktime_ms_delta(now, since) > GUARD_STALE_MS || guard->blind_ms > GUARD_BLIND_MS;
+}
+
+/* Whether the library measured at least once: it starts with the factory value. */
+static bool guard_measured(struct mt6785_spk_guard *guard, const struct coil *coil)
+{
+	return guard->calibration_state == MT6785_SPK_FILE_VALID &&
+	       coil->resistance_fast != guard->nominal && coil->resistance_fast != COIL_OFF &&
+	       guard_plausible(div_u64((u64)coil->resistance_fast * 1000, guard->nominal));
 }
 
 /* Ask for the state of the coil. The caller stays the only one that asks. */
@@ -652,6 +699,9 @@ enum mt6785_spk_verdict mt6785_spk_guard_check(struct mt6785_spk_guard *guard, u
 	now = ktime_get();
 	if (signal[0] < 0)
 		return guard_bad(guard, "protection is off");
+	/* A short sound may be over when its measurement is seen. */
+	if (guard_measured(guard, &coil[0]))
+		guard->measured = true;
 	/* The value of a short sound may come when it is over. */
 	if (coil[0].resistance_fast && coil[0].resistance_fast != COIL_OFF &&
 	    coil[0].resistance_fast != guard->resistance) {
@@ -670,6 +720,7 @@ enum mt6785_spk_verdict mt6785_spk_guard_check(struct mt6785_spk_guard *guard, u
 	}
 	if (!guard->signal) {
 		guard->signal = true;
+		guard->heard = true;
 		guard->signal_since = now;
 	}
 	if (coil[0].resistance_fast == COIL_OFF || coil[0].resistance == COIL_OFF)
@@ -682,24 +733,29 @@ enum mt6785_spk_verdict mt6785_spk_guard_check(struct mt6785_spk_guard *guard, u
 	}
 
 	guard->temperature = coil[0].temperature;
+	guard->temperature_fast = coil[0].temperature_fast;
 
 	if (guard->calibration_state != MT6785_SPK_FILE_VALID)
 		return guard_bad(guard, "no calibration");
 	guard->permille = div_u64((u64)coil[0].resistance * 1000, guard->nominal);
 	guard->permille_fast = div_u64((u64)coil[0].resistance_fast * 1000, guard->nominal);
-	if (!guard_plausible(guard->permille))
+	guard->outside = guard_plausible(guard->permille_fast) ? 0 : guard->outside + 1;
+	if (!guard_plausible(guard->permille) || guard->outside >= GUARD_OUTSIDE_MAX)
 		return guard_bad(guard, "resistance out of range");
 	if (guard_stale(guard, now))
 		return guard_bad(guard, "measurement stands still");
 
 	/*
 	 * Both values start at the factory value and need a few seconds to reach
-	 * the real one, the fast value is a little ahead. An open or shorted
-	 * line shows at once, a small deviation only ends the approval later.
+	 * the real one, the fast value is a little ahead.
 	 */
-	if (guard->changes < GUARD_CHANGES_MIN || !guard_plausible(guard->permille_fast))
+	if (guard->changes < GUARD_CHANGES_MIN || guard->outside)
 		return MT6785_SPK_KEEP;
 	guard->reason = "";
+	if (abs((int)(guard->permille - guard->permille_fast)) <= GUARD_SETTLED_PERMILLE)
+		guard->settled++;
+	else
+		guard->settled = 0;
 	return MT6785_SPK_GOOD;
 }
 

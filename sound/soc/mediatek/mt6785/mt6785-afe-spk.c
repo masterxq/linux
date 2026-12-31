@@ -101,15 +101,46 @@ enum spk_state {
 	SPK_PROTECTED,
 };
 
-/* Highest amplifier level per mode while nothing protects the speaker, -12 dB */
+/*
+ * Highest amplifier level per mode while nothing protects the speaker. A
+ * voice may be as loud as it can, music only up to -12 dB.
+ */
 static const unsigned int spk_limits[] = {
 	[SPK_MODE_OFF] = AW88258_VOLUME_MAX,	/* left to user space */
 	[SPK_MODE_MEDIA] = 156,
-	[SPK_MODE_CALL] = 156,
+	[SPK_MODE_CALL] = AW88258_VOLUME_MAX,
 };
+
+/*
+ * Whether music may go above its limit. It needs a protection that measured
+ * long enough to know the temperature. The next session may start with the
+ * approval of the last one, or every short sound out of the silence would be
+ * quiet: limiting the excursion needs no measurement, and one that fails is
+ * found after three seconds of sound.
+ */
+enum spk_approval {
+	SPK_APPROVAL_NONE,
+	SPK_APPROVAL_CARRIED,
+	SPK_APPROVAL_MEASURED,
+};
+
+/* So many checks in a row have to find a settled resistance. */
+#define SPK_SETTLED_CHECKS	4
+/* One step of 0.5 dB each up to the full level */
+#define SPK_RAMP_MS		100
+/* So many sessions in a row may carry an approval without any measurement. */
+#define SPK_CARRY_MAX		10
+/*
+ * The level is not raised for a hot coil. A new session takes the coil for
+ * cold until it has measured: after a hot one it does not start loud before
+ * the coil had time to cool down.
+ */
+#define SPK_HOT_DEGREES		70
+#define SPK_COOL_SECS		30
 
 static const char * const spk_mode_texts[] = { "Off", "Media", "Call" };
 static const char * const spk_state_texts[] = { "Idle", "Direct", "Unprotected", "Protected" };
+static const char * const spk_approval_texts[] = { "none", "carried", "measured" };
 
 static const char spk_to_dsp[] = "to DSP";
 static const char spk_from_dsp[] = "from DSP";
@@ -159,7 +190,17 @@ struct mt6785_afe_spk {
 	u32 withdrawn;			/* protection lost without a change of the way */
 	struct mt6785_spk_guard guard;
 
+	enum spk_approval approval;	/* of this session */
+	bool carry;			/* the last sessions were approved */
+	u32 carry_boots;		/* core start of that */
+	unsigned int unmeasured;	/* sessions in a row with a sound, but no measurement */
+	time64_t cool_time;		/* boot time when the coil is cool again */
+	struct delayed_work ramp_work;
+	unsigned int ramp_from;
+	struct aw88258_reduction reduction;
+
 	struct snd_soc_component *amp;
+	struct mutex limit_lock;	/* limit, control against work */
 	unsigned int limit;
 	struct snd_card *card;
 	struct snd_kcontrol *state_kctl;
@@ -390,6 +431,130 @@ static u32 spk_position(struct mt6785_afe_spk *spk, int id)
 	return min_t(u32, (cur - base) / SPK_FRAME, SPK_FRAMES);
 }
 
+/* Level of the amplifier */
+
+/* The event tells whether the amplifier confirmed the limit (1) or was off (0). */
+static void spk_set_limit(struct mt6785_afe_spk *spk, unsigned int limit, const char *reason)
+{
+	unsigned int old;
+	int ret = -ENODEV;
+
+	guard(mutex)(&spk->limit_lock);
+	old = spk->limit;
+	if (old == limit)
+		return;
+	spk->limit = limit;
+	if (spk->amp)
+		ret = aw88258_set_volume_limit(spk->amp, limit);
+	spk_event_detail(spk, "limit", reason, old, limit, ret);
+}
+
+/* Back to the limit without protection; the sound is not changed otherwise yet. */
+static void spk_drop_approval(struct mt6785_afe_spk *spk, const char *reason)
+{
+	cancel_delayed_work(&spk->ramp_work);
+	spk->approval = SPK_APPROVAL_NONE;
+	if (spk->run_mode == SPK_MODE_MEDIA && spk->limit > spk_limits[SPK_MODE_MEDIA])
+		spk_set_limit(spk, spk_limits[SPK_MODE_MEDIA], reason);
+}
+
+/* The protection failed: the next session has to prove it from the start. */
+static void spk_revoke(struct mt6785_afe_spk *spk, const char *reason)
+{
+	spk->carry = false;
+	spk->guard.settled = 0;
+	spk_drop_approval(spk, reason);
+}
+
+/* Raise the limit slowly while the sound plays. */
+static void spk_ramp_work(struct work_struct *work)
+{
+	struct mt6785_afe_spk *spk = container_of(work, struct mt6785_afe_spk, ramp_work.work);
+	int ret = -ENODEV;
+
+	if (spk->approval == SPK_APPROVAL_NONE)
+		return;
+
+	scoped_guard(mutex, &spk->limit_lock) {
+		if (spk->limit >= AW88258_VOLUME_MAX)
+			return;
+		spk->limit++;
+		if (spk->amp)
+			ret = aw88258_set_volume_limit(spk->amp, spk->limit);
+		if (ret >= 0 && spk->limit < AW88258_VOLUME_MAX) {
+			mod_delayed_work(spk->wq, &spk->ramp_work, msecs_to_jiffies(SPK_RAMP_MS));
+			return;
+		}
+		spk_event_detail(spk, "limit", "raised", spk->ramp_from, spk->limit, ret);
+	}
+	if (ret < 0)
+		spk_revoke(spk, "amplifier lost");
+}
+
+/* Battery and cold: the amplifier lowers its level itself, the library gets the rest. */
+static int spk_update_reduction(struct mt6785_afe_spk *spk)
+{
+	struct aw88258_reduction reduction = { };
+
+	if (!spk->amp || aw88258_get_reduction(spk->amp, &reduction))
+		return 0;
+	if (reduction.steps != spk->reduction.steps ||
+	    reduction.headroom != spk->reduction.headroom)
+		spk_event(spk, "reduction", spk->reduction.steps * 50, reduction.steps * 50,
+			  (s64)reduction.headroom * 100 >> 20);
+	spk->reduction = reduction;
+	if (!spk->session || !spk->guard.active || reduction.file != AW88258_FILE_VALID)
+		return 0;
+	return mt6785_spk_guard_set_headroom(&spk->guard, spk->scene, reduction.headroom);
+}
+
+/* The protection is set up, but it has not measured yet. */
+static void spk_carry_approval(struct mt6785_afe_spk *spk)
+{
+	if (spk->run_mode != SPK_MODE_MEDIA || !spk->carry ||
+	    spk->carry_boots != spk->link.boots || spk->unmeasured >= SPK_CARRY_MAX ||
+	    ktime_get_boottime_seconds() < spk->cool_time)
+		return;
+	spk->approval = SPK_APPROVAL_CARRIED;
+	spk_event_detail(spk, "approved", "carried", spk->unmeasured, 0, 0);
+	spk_set_limit(spk, AW88258_VOLUME_MAX, "carried");
+}
+
+static void spk_approve(struct mt6785_afe_spk *spk)
+{
+	bool carried = spk->approval == SPK_APPROVAL_CARRIED;
+
+	spk->approval = SPK_APPROVAL_MEASURED;
+	spk->carry = true;
+	spk->carry_boots = spk->link.boots;
+	spk_event_detail(spk, "approved", "measured", spk->guard.permille,
+			 spk->guard.temperature, 0);
+	if (carried)
+		return;
+	spk->ramp_from = spk->limit;
+	mod_delayed_work(spk->wq, &spk->ramp_work, 0);
+}
+
+/* The slow value of a short session is still on the way, the fast one is there. */
+static bool spk_hot(struct mt6785_afe_spk *spk)
+{
+	return max(spk->guard.temperature, spk->guard.temperature_fast) >= SPK_HOT_DEGREES;
+}
+
+/* The session ends well: remember what the next one has to know. */
+static void spk_end_approval(struct mt6785_afe_spk *spk)
+{
+	if (spk->guard.active && spk_hot(spk))
+		spk->cool_time = ktime_get_boottime_seconds() + SPK_COOL_SECS;
+	if (spk->approval != SPK_APPROVAL_NONE) {
+		if (spk->guard.measured)
+			spk->unmeasured = 0;
+		else if (spk->guard.heard)
+			spk->unmeasured++;
+	}
+	spk_drop_approval(spk, "end");
+}
+
 /* Session with the firmware */
 
 static int spk_request(struct mt6785_afe_spk *spk, u16 id, u32 param1)
@@ -416,6 +581,7 @@ static int spk_session_start(struct mt6785_afe_spk *spk)
 	static const u8 no_process[SPK_PROCESS_BYTES];
 	struct mt6785_dsp_link *link = &spk->link;
 	struct mt6785_dsp_pcm out, in, sense;
+	bool playing = spk->state != SPK_IDLE;
 	int ret;
 
 	spk->guard.active = false;
@@ -473,8 +639,14 @@ static int spk_session_start(struct mt6785_afe_spk *spk)
 		spk->reason = "library setup failed";
 		ret = mt6785_spk_guard_begin(&spk->guard, spk->scene);
 		spk_event_detail(spk, "protection", spk->guard.reason, -ret, 0, 0);
+		if (!ret)
+			ret = spk_update_reduction(spk);
 		if (mt6785_dsp_link_lost(link))
 			return -EIO;
+		if (ret || spk->guard.calibration_state != MT6785_SPK_FILE_VALID)
+			spk_revoke(spk, spk->guard.reason);
+		else if (!playing)
+			spk_carry_approval(spk);
 	}
 	/* The library mixes the channels and protects the left one. */
 	if (spk->amp)
@@ -517,13 +689,14 @@ static void spk_session_stop(struct mt6785_afe_spk *spk)
 	spk_event(spk, "closed", mt6785_dsp_link_lost(link), 0, 0);
 }
 
-/* Go to the direct way; the sound goes on before the session is cleaned up. */
+/* Go to the direct way, lower first; the sound goes on before the session is cleaned up. */
 static void spk_fall_back(struct mt6785_afe_spk *spk, const char *reason)
 {
 	spk->reason = reason;
 	spk->fallbacks++;
 	spk->failures++;
 	spk->failure_time = ktime_get_boottime_seconds();
+	spk_revoke(spk, reason);
 	spk_set_state(spk, SPK_DIRECT, spk->run_mode);
 	if (spk->amp)
 		aw88258_set_protected(spk->amp, false);
@@ -594,6 +767,7 @@ static void spk_stop(struct mt6785_afe_spk *spk)
 	if (spk->session && spk->checked && !mt6785_dsp_link_lost(&spk->link))
 		spk->failures = 0;
 	cancel_delayed_work(&spk->check_work);
+	spk_end_approval(spk);
 	spk_session_stop(spk);
 	spk_set_state(spk, SPK_IDLE, spk->run_mode);
 	if (spk->amp)
@@ -621,13 +795,16 @@ static void spk_work(struct work_struct *work)
 }
 
 /*
- * Grant or withdraw the state "Protected". Silence changes nothing: a sound
- * after it is measured again within two seconds.
+ * Grant or withdraw the state "Protected" and the full level for music.
+ * Silence changes nothing: a sound after it is measured again within two
+ * seconds.
  */
 static void spk_judge(struct mt6785_afe_spk *spk)
 {
 	enum mt6785_spk_verdict verdict = mt6785_spk_guard_check(&spk->guard, spk->scene);
 
+	if (verdict == MT6785_SPK_BAD)
+		spk_revoke(spk, spk->guard.reason);
 	if (verdict == MT6785_SPK_GOOD && spk->state == SPK_UNPROTECTED) {
 		spk_event_detail(spk, "granted", "", spk->guard.permille, spk->guard.temperature,
 				 0);
@@ -639,12 +816,20 @@ static void spk_judge(struct mt6785_afe_spk *spk)
 		spk_set_state(spk, SPK_UNPROTECTED, spk->run_mode);
 	}
 	spk->reason = spk->guard.reason;
+
+	if (spk_update_reduction(spk)) {
+		spk->reason = "headroom not taken";
+		spk_revoke(spk, spk->reason);
+	} else if (verdict == MT6785_SPK_GOOD && spk->run_mode == SPK_MODE_MEDIA &&
+		   spk->approval != SPK_APPROVAL_MEASURED &&
+		   spk->guard.settled >= SPK_SETTLED_CHECKS &&
+		   !spk_hot(spk) &&
+		   spk->reduction.file == AW88258_FILE_VALID) {
+		spk_approve(spk);
+	}
 }
 
-/*
- * The ring takes 21.3 ms: a delay of that length looks like a standstill, but
- * not twice.
- */
+/* The ring takes 21.3 ms: a delay of that length looks like a standstill, but not twice. */
 static bool spk_moves(struct mt6785_afe_spk *spk)
 {
 	unsigned int i;
@@ -778,18 +963,6 @@ void mt6785_afe_spk_sleep(struct mtk_base_afe *afe, bool asleep)
 	flush_work(&spk->work);
 }
 
-/* The event tells whether the amplifier confirmed the limit (1) or was off (0). */
-static void spk_set_limit(struct mt6785_afe_spk *spk, unsigned int limit, const char *reason)
-{
-	unsigned int old = spk->limit;
-	int ret = -ENODEV;
-
-	spk->limit = limit;
-	if (spk->amp)
-		ret = aw88258_set_volume_limit(spk->amp, limit);
-	spk_event_detail(spk, "limit", reason, old, limit, ret);
-}
-
 static int spk_mode_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_component *component = snd_soc_dapm_kcontrol_to_component(kcontrol);
@@ -812,7 +985,7 @@ static int spk_mode_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value
 		return 0;
 
 	/* The lower limit of both modes holds until the new one is in use. */
-	if (spk_limits[mode] < spk->limit)
+	if (spk_limits[mode] < READ_ONCE(spk->limit))
 		spk_set_limit(spk, spk_limits[mode], spk_mode_texts[mode]);
 
 	/* The amplifier returns current and voltage as long as this path may use them. */
@@ -830,7 +1003,7 @@ static int spk_mode_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value
 	queue_work(spk->wq, &spk->work);
 	flush_work(&spk->work);
 
-	if (spk_limits[mode] > spk->limit)
+	if (spk_limits[mode] > READ_ONCE(spk->limit))
 		spk_set_limit(spk, spk_limits[mode], spk_mode_texts[mode]);
 	return ret < 0 ? ret : 1;
 }
@@ -998,7 +1171,9 @@ static int spk_status_show(struct seq_file *m, void *unused)
 			   ktime_ms_delta(ktime_get(), guard->changed));
 	else
 		seq_puts(m, "resistance: none\ntemperature: none\nage: none\n");
-	seq_printf(m, "reduction: 0\nwithdrawn: %u\n", spk->withdrawn);
+	seq_printf(m, "approval: %s\nmonitor: %s\nreduction: %u\nwithdrawn: %u\n",
+		   spk_approval_texts[spk->approval], file[spk->reduction.file],
+		   spk->reduction.steps * 50, spk->withdrawn);
 	seq_printf(m, "sessions: %u\nfallbacks: %u\ncrashes: %u\nfailures: %u\ncore boots: %u\n",
 		   spk->sessions, spk->fallbacks, spk->crashes, spk->failures, link->boots);
 	seq_printf(m, "unexpected messages: %u\n", link->unexpected);
@@ -1086,6 +1261,7 @@ static void spk_exit(void *data)
 	queue_work(spk->wq, &spk->work);
 	flush_work(&spk->work);
 	cancel_delayed_work_sync(&spk->check_work);
+	cancel_delayed_work_sync(&spk->ramp_work);
 	mt6785_dsp_link_exit(&spk->link);
 	mt6785_spk_guard_exit(&spk->guard);
 	destroy_workqueue(spk->wq);
@@ -1105,10 +1281,12 @@ int mt6785_afe_spk_register(struct mtk_base_afe *afe)
 	spk->afe = afe;
 	spk->limit = AW88258_VOLUME_MAX;
 	mutex_init(&spk->route_lock);
+	mutex_init(&spk->limit_lock);
 	spin_lock_init(&spk->lock);
 	spin_lock_init(&spk->event_lock);
 	INIT_WORK(&spk->work, spk_work);
 	INIT_DELAYED_WORK(&spk->check_work, spk_check_work);
+	INIT_DELAYED_WORK(&spk->ramp_work, spk_ramp_work);
 	mt6785_dsp_link_init(&spk->link, afe->dev, &spk_link_ops, spk);
 	mt6785_spk_guard_init(&spk->guard, afe->dev, &spk->link);
 	/* Not freezable: DAPM waits for the work while the system goes to sleep. */
