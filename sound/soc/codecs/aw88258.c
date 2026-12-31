@@ -19,6 +19,8 @@
 //    over/under voltage) are polled; any of them powers the amplifier down until the next start.
 //    A status that cannot be read says nothing about the amplifier and is only read again; the
 //    polling pauses while the system sleeps, when the I2C controller is not available
+//  - when the bus stays away or a volume cannot be confirmed, the amplifier is silenced with its
+//    reset line and set up again when the bus works
 // The vendor register profile (aw882xx_spk_reg.bin) is loaded with request_firmware() and is
 // not part of this driver.
 
@@ -119,6 +121,10 @@ enum {
 #define AW_VOL_STEPS		AW_MAX_ATTEN_HALF_DB
 
 #define AW_FAULT_POLL_MS	1000
+/* So many failed status reads in a row are not a short disturbance any more. */
+#define AW_BUS_ERRORS_MAX	3
+/* So often a stream tries to get a lost amplifier back, once per poll. */
+#define AW_RECOVER_MAX		30
 #define AW_PROFILE_MAX_LEN	512
 
 struct aw88258 {
@@ -139,6 +145,12 @@ struct aw88258 {
 	unsigned int vol_limit;		/* upper bound of the steps that reach the amplifier */
 	unsigned int last_sysst;
 	bool suspended;			/* system sleep: no status polling */
+	bool lost;			/* reset to be silent, waits for the bus */
+	bool was_reset;			/* the profile got lost with that */
+	unsigned int recoveries;	/* attempts since it was lost */
+	unsigned int i2sctrl;		/* I2S format of the running stream */
+	unsigned int pllctrl1;
+	unsigned int bus_failures;	/* failed status reads in a row */
 	int bus_error;			/* result of the last status read */
 	unsigned int bus_errors;	/* failed status reads since probe */
 	ktime_t bus_error_time;		/* boot time of the last one */
@@ -161,24 +173,34 @@ static unsigned int aw88258_vol_reg(unsigned int steps)
 
 static int aw88258_apply_volume(struct aw88258 *aw)
 {
-	unsigned int vol = AW_VOL_MUTE;
+	unsigned int vol = AW_VOL_MUTE, val;
 	int ret;
 
 	if (aw->spk_switch)
 		vol = aw88258_vol_reg(min(aw->vol, aw->vol_limit));
 	ret = regmap_update_bits(aw->regmap, AW_REG_HAGCCFG4, AW_VOL_MASK, vol << 8);
+	if (!ret)
+		ret = regmap_read(aw->regmap, AW_REG_HAGCCFG4, &val);
 	if (ret)
 		return ret;
+	if (FIELD_GET(AW_VOL_MASK, val) != vol)
+		return -EIO;
 	return regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_HMUTE,
 				  aw->spk_switch ? 0 : AW_HMUTE);
 }
 
-static void aw88258_power_down(struct aw88258 *aw)
+/* Tries every step, and returns the first error. */
+static int aw88258_power_down(struct aw88258 *aw)
 {
-	regmap_update_bits(aw->regmap, AW_REG_HAGCCFG4, AW_VOL_MASK, AW_VOL_MUTE << 8);
-	regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_HMUTE, AW_HMUTE);
-	regmap_update_bits(aw->regmap, AW_REG_I2SCFG1, AW_I2STXEN, 0);
-	regmap_update_bits(aw->regmap, AW_REG_SYSCTRL, AW_PWDN, AW_PWDN);
+	int ret, err;
+
+	ret = regmap_update_bits(aw->regmap, AW_REG_HAGCCFG4, AW_VOL_MASK, AW_VOL_MUTE << 8);
+	err = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_HMUTE, AW_HMUTE);
+	ret = ret ?: err;
+	err = regmap_update_bits(aw->regmap, AW_REG_I2SCFG1, AW_I2STXEN, 0);
+	ret = ret ?: err;
+	err = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL, AW_PWDN, AW_PWDN);
+	return ret ?: err;
 }
 
 /*
@@ -252,6 +274,7 @@ static int aw88258_load_profile(struct aw88258 *aw)
 		written++;
 	}
 	aw->profile_loaded = true;
+	aw->was_reset = false;
 	dev_info(aw->dev, "profile %s: %u registers written (capped, muted)\n",
 		 aw->fw_name, written);
 out:
@@ -259,11 +282,71 @@ out:
 	return ret;
 }
 
+/* vendor: reset low 1 ms, high, 2 ms */
+static void aw88258_reset(struct aw88258 *aw)
+{
+	gpiod_set_value_cansleep(aw->reset, 1);
+	usleep_range(1000, 1500);
+	gpiod_set_value_cansleep(aw->reset, 0);
+	usleep_range(2000, 2500);
+}
+
 /* Called with the lock held; the resume callback restarts the polling after system sleep. */
 static void aw88258_poll(struct aw88258 *aw, unsigned int delay_ms)
 {
-	if (aw->running && !aw->suspended)
+	if ((aw->running || aw->lost) && !aw->suspended)
 		schedule_delayed_work(&aw->fault_work, msecs_to_jiffies(delay_ms));
+}
+
+/* Silence the amplifier without the bus: after the reset it is muted and powered down. */
+static void aw88258_silence(struct aw88258 *aw)
+{
+	if (aw->reset)
+		aw88258_reset(aw);
+	else
+		aw88258_power_down(aw);
+	aw->running = false;
+	aw->profile_loaded = false;
+	aw->was_reset = true;
+}
+
+/* The level of the amplifier is not known: silence it. The poll sets it up again. */
+static void aw88258_lose(struct aw88258 *aw, int err)
+{
+	if (!aw->lost) {
+		dev_err(aw->dev, "level not certain (%d): amplifier reset\n", err);
+		aw->recoveries = 0;
+	}
+	aw88258_silence(aw);
+	aw->lost = true;
+	if (aw->recoveries < AW_RECOVER_MAX)
+		aw88258_poll(aw, AW_FAULT_POLL_MS);
+}
+
+/* Bring a changed volume, limit or switch to the running amplifier. */
+static int aw88258_update_volume(struct aw88258 *aw)
+{
+	int ret;
+
+	if (!aw->running)
+		return 0;
+
+	ret = aw88258_apply_volume(aw);
+	if (ret)
+		aw88258_lose(aw, ret);
+	return ret;
+}
+
+static int aw88258_apply_format(struct aw88258 *aw)
+{
+	int ret;
+
+	ret = regmap_update_bits(aw->regmap, AW_REG_I2SCTRL,
+				 AW_CHSEL_MASK | AW_I2SFS_MASK | AW_I2SBCK_MASK | AW_I2SSR_MASK,
+				 FIELD_PREP(AW_CHSEL_MASK, aw->chsel) | aw->i2sctrl);
+	if (ret)
+		return ret;
+	return regmap_update_bits(aw->regmap, AW_REG_PLLCTRL1, AW_CCO_MUX, aw->pllctrl1);
 }
 
 static int aw88258_start(struct aw88258 *aw)
@@ -273,14 +356,23 @@ static int aw88258_start(struct aw88258 *aw)
 
 	if (aw->running)
 		return 0;
-	if (!aw->profile_loaded)
-		return -ENODEV;
+	if (!aw->profile_loaded) {
+		if (!aw->was_reset)
+			return -ENODEV;
+		/* The poll writes the profile again and comes back. */
+		aw->lost = true;
+		aw->recoveries = 0;
+		aw88258_poll(aw, 0);
+		return 0;
+	}
 
 	regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_HMUTE, AW_HMUTE);
 	regmap_update_bits(aw->regmap, AW_REG_I2SCFG1, AW_I2STXEN, 0);
 	ret = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL, AW_PWDN, 0);
-	if (ret)
+	if (ret) {
+		aw88258_lose(aw, ret);
 		return ret;
+	}
 	usleep_range(2000, 2500);
 
 	/* vendor: up to 10 x 2 ms for PLL lock and clock OK (needs BCK/WS from the AFE) */
@@ -295,7 +387,9 @@ static int aw88258_start(struct aw88258 *aw)
 	if (i == 10) {
 		dev_err(aw->dev, "start: SYSST 0x%04x (PLL/clock not ok or fault), staying off\n",
 			sysst);
-		aw88258_power_down(aw);
+		ret = ret ?: aw88258_power_down(aw);
+		if (ret)
+			aw88258_lose(aw, ret);
 		return -EIO;
 	}
 
@@ -304,20 +398,56 @@ static int aw88258_start(struct aw88258 *aw)
 	regmap_read(aw->regmap, AW_REG_SYSINT, &sysst);
 	ret = aw88258_apply_volume(aw);
 	if (ret) {
-		aw88258_power_down(aw);
+		aw88258_lose(aw, ret);
 		return ret;
 	}
 	aw->running = true;
 	aw->fault = false;
+	aw->lost = false;
 	aw->bus_error = 0;
+	aw->bus_failures = 0;
 	aw88258_poll(aw, AW_FAULT_POLL_MS);
 	return 0;
 }
 
 static void aw88258_stop(struct aw88258 *aw)
 {
+	int ret;
+
 	aw->running = false;
-	aw88258_power_down(aw);
+	aw->lost = false;
+	ret = aw88258_power_down(aw);
+	if (ret) {
+		dev_err(aw->dev, "not switched off (%d): amplifier reset\n", ret);
+		aw88258_silence(aw);
+	}
+}
+
+/* Try to get the amplifier back after a reset; it stays silent until this succeeds. */
+static void aw88258_recover(struct aw88258 *aw)
+{
+	int ret;
+
+	if (!aw->stream_on || !aw->spk_switch) {
+		aw->lost = false;
+		return;
+	}
+
+	aw->recoveries++;
+	ret = aw88258_load_profile(aw);
+	if (!ret)
+		ret = aw88258_apply_format(aw);
+	if (!ret)
+		ret = aw88258_start(aw);
+	if (ret) {
+		aw->profile_loaded = false;
+		if (aw->recoveries < AW_RECOVER_MAX)
+			aw88258_poll(aw, AW_FAULT_POLL_MS);
+		else
+			dev_err(aw->dev, "amplifier stays silent: %d\n", ret);
+		return;
+	}
+	dev_info(aw->dev, "amplifier plays again\n");
 }
 
 static void aw88258_fault_work(struct work_struct *work)
@@ -327,22 +457,31 @@ static void aw88258_fault_work(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&aw->lock);
-	if (!aw->running || aw->suspended)
+	if (aw->suspended)
+		goto out;
+	if (aw->lost)
+		aw88258_recover(aw);
+	if (!aw->running)
 		goto out;
 
 	ret = regmap_read(aw->regmap, AW_REG_SYSST, &sysst);
 	if (ret) {
 		/*
-		 * The state of the amplifier is unknown, and it could not be
-		 * powered down over the failing bus either.
+		 * A single failure says nothing about the amplifier. When it
+		 * lasts, nobody knows any more what the amplifier does.
 		 */
 		if (!aw->bus_error)
 			dev_warn(aw->dev, "status not readable: %d\n", ret);
 		aw->bus_error = ret;
 		aw->bus_errors++;
 		aw->bus_error_time = ktime_get_boottime();
+		if (++aw->bus_failures >= AW_BUS_ERRORS_MAX) {
+			aw88258_lose(aw, ret);
+			goto out;
+		}
 		goto poll;
 	}
+	aw->bus_failures = 0;
 	if (aw->bus_error) {
 		dev_info(aw->dev, "status readable again, SYSST 0x%04x\n", sysst);
 		aw->bus_error = 0;
@@ -422,16 +561,11 @@ static int aw88258_hw_params(struct snd_pcm_substream *substream,
 	 */
 	if (!aw->profile_loaded && aw88258_load_profile(aw))
 		dev_warn(aw->dev, "no profile: amplifier stays powered down\n");
-	ret = regmap_update_bits(aw->regmap, AW_REG_I2SCTRL,
-				 AW_CHSEL_MASK | AW_I2SFS_MASK | AW_I2SBCK_MASK | AW_I2SSR_MASK,
-				 FIELD_PREP(AW_CHSEL_MASK, aw->chsel) |
-				 FIELD_PREP(AW_I2SFS_MASK, fs) | FIELD_PREP(AW_I2SBCK_MASK, bck) |
-				 FIELD_PREP(AW_I2SSR_MASK, sr));
-	if (!ret)
-		/* vendor: CCO_MUX 0 for 8/16/32 kHz, 1 otherwise */
-		ret = regmap_update_bits(aw->regmap, AW_REG_PLLCTRL1, AW_CCO_MUX,
-					 (rate == 8000 || rate == 16000 || rate == 32000) ?
-					 0 : AW_CCO_MUX);
+	aw->i2sctrl = FIELD_PREP(AW_I2SFS_MASK, fs) | FIELD_PREP(AW_I2SBCK_MASK, bck) |
+		      FIELD_PREP(AW_I2SSR_MASK, sr);
+	/* vendor: CCO_MUX 0 for 8/16/32 kHz, 1 otherwise */
+	aw->pllctrl1 = rate == 8000 || rate == 16000 || rate == 32000 ? 0 : AW_CCO_MUX;
+	ret = aw88258_apply_format(aw);
 	mutex_unlock(&aw->lock);
 	return ret;
 }
@@ -514,8 +648,7 @@ static int aw88258_vol_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 	if (aw->vol != v) {
 		aw->vol = v;
 		ret = 1;
-		if (aw->running)
-			aw88258_apply_volume(aw);
+		aw88258_update_volume(aw);
 	}
 	mutex_unlock(&aw->lock);
 	return ret;
@@ -633,7 +766,7 @@ static const struct snd_soc_component_driver aw88258_component = {
 int aw88258_set_volume_limit(struct snd_soc_component *component, unsigned int limit)
 {
 	struct aw88258 *aw;
-	int ret = 0;
+	int ret;
 
 	if (component->driver != &aw88258_component)
 		return -ENODEV;
@@ -641,8 +774,7 @@ int aw88258_set_volume_limit(struct snd_soc_component *component, unsigned int l
 	aw = snd_soc_component_get_drvdata(component);
 	mutex_lock(&aw->lock);
 	aw->vol_limit = min(limit, AW_VOL_STEPS);
-	if (aw->running)
-		ret = aw88258_apply_volume(aw);
+	ret = aw88258_update_volume(aw);
 	mutex_unlock(&aw->lock);
 	return ret;
 }
@@ -660,8 +792,8 @@ static int aw88258_status_show(struct seq_file *s, void *data)
 	unsigned int i, v;
 
 	mutex_lock(&aw->lock);
-	seq_printf(s, "profile %s, running %d, fault %d, switch %d, volume step %u (-%u.%u dB), limit %u\n",
-		   aw->profile_loaded ? "loaded" : "not loaded", aw->running, aw->fault,
+	seq_printf(s, "profile %s, running %d, fault %d, lost %d, switch %d, volume step %u (-%u.%u dB), limit %u\n",
+		   aw->profile_loaded ? "loaded" : "not loaded", aw->running, aw->fault, aw->lost,
 		   aw->spk_switch, aw->vol, (AW_MAX_ATTEN_HALF_DB - aw->vol) / 2,
 		   (AW_MAX_ATTEN_HALF_DB - aw->vol) % 2 ? 5 : 0, aw->vol_limit);
 	seq_printf(s, "status read errors %u, last at %lld ms, now %d, last SYSST 0x%04x\n",
@@ -707,15 +839,11 @@ static int aw88258_probe(struct i2c_client *i2c)
 	if (IS_ERR(aw->regmap))
 		return dev_err_probe(dev, PTR_ERR(aw->regmap), "regmap\n");
 
-	/* vendor: reset low 1 ms, high, 2 ms */
 	aw->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(aw->reset))
 		return dev_err_probe(dev, PTR_ERR(aw->reset), "reset gpio\n");
-	if (aw->reset) {
-		usleep_range(1000, 1500);
-		gpiod_set_value_cansleep(aw->reset, 0);
-		usleep_range(2000, 2500);
-	}
+	if (aw->reset)
+		aw88258_reset(aw);
 
 	for (i = 0; i < 5; i++) {
 		ret = regmap_read(aw->regmap, AW_REG_ID, &id);
