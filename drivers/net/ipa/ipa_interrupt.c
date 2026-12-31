@@ -37,12 +37,14 @@
  * @ipa:		IPA pointer
  * @irq:		Linux IRQ number used for IPA interrupts
  * @enabled:		Mask indicating which interrupts are enabled
+ * @system_slept:	No interrupt was handled since the last system suspend
  * @suspend_enabled:	Bitmap of endpoints with the SUSPEND interrupt enabled
  */
 struct ipa_interrupt {
 	struct ipa *ipa;
 	u32 irq;
 	u32 enabled;
+	bool system_slept;
 	unsigned long *suspend_enabled;
 };
 
@@ -130,6 +132,17 @@ static irqreturn_t ipa_isr_thread(int irq, void *dev_id)
 	reg = ipa_reg(ipa, IPA_IRQ_STTS);
 	offset = reg_offset(reg);
 	pending = ioread32(ipa->reg_virt + offset);
+
+	/* An endpoint that got data while the system was suspended woke it
+	 * up.  The wakeup IRQ alone is not counted for the device; report
+	 * the event, so that user space can tell why the system woke.
+	 */
+	if (interrupt->system_slept) {
+		interrupt->system_slept = false;
+		if (pending & BIT(IPA_IRQ_TX_SUSPEND))
+			pm_wakeup_event(dev, 0);
+	}
+
 	while ((mask = pending & enabled)) {
 		do {
 			u32 irq_id = __ffs(mask);
@@ -180,6 +193,7 @@ void ipa_interrupt_disable(struct ipa *ipa, enum ipa_irq_id ipa_irq)
 void ipa_interrupt_irq_disable(struct ipa *ipa)
 {
 	disable_irq(ipa->interrupt->irq);
+	ipa->interrupt->system_slept = true;
 }
 
 void ipa_interrupt_irq_enable(struct ipa *ipa)

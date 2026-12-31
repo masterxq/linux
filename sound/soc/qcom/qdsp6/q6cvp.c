@@ -4,6 +4,7 @@
 
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6cvp.h"
 #include "q6voice-common.h"
@@ -41,10 +42,14 @@
 #define VSS_PARAM_VOCPROC_TX_CHANNEL_INFO		0x0001328E
 #define VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO		0x00013254
 #define VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO		0x00013253
+#define VSS_PARAM_VOCPROC_EC_REF_CHANNEL_INFO		0x00013290
+#define VSS_PARAM_EC_REF_PORT_ENDPOINT_MEDIA_INFO	0x00013255
 
-#define VOC_SET_MEDIA_FORMAT_PARAM_TOKEN		2
-
-#define VSS_NUM_CHANNELS_MAX 8
+/* Format converter and channel mixer at the output of the RX path */
+#define AUDPROC_MODULE_ID_MFC				0x00010912
+#define AUDPROC_PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT	0x00010913
+#define AUDPROC_CHMIXER_PARAM_ID_COEFF			0x00010342
+#define CHMIXER_UNITY_GAIN				0x4000	/* Q14 */
 
 struct vss_ivocproc_cmd_create_full_control_session_v2_cmd {
 	struct apr_hdr hdr;
@@ -107,57 +112,70 @@ struct vss_ivocproc_cmd_create_full_control_session_v2_cmd {
 	char name[20];
 } __packed;
 
+#define VSS_IVOLUME_CMD_MUTE_V2				0x0001138B
+#define VSS_IVOLUME_DIRECTION_TX			0
+#define VSS_IVOLUME_MUTE_OFF				0
+#define VSS_IVOLUME_MUTE_ON				1
+#define MUTE_RAMP_MS					20
+
+struct vss_ivolume_cmd_mute_v2_cmd {
+	struct apr_hdr hdr;
+	u16 direction;
+	u16 mute_flag;
+	u16 ramp_duration_ms;
+} __packed;
+
 struct vss_param_endpoint_media_format_info {
 	u32 port_id;
 	u16 num_channels;
 	u16 bits_per_sample;
 	u32 sample_rate;
-	u8 channel_mapping[VSS_NUM_CHANNELS_MAX];
+	u8 channel_mapping[Q6CVP_MAX_CHANNELS];
 } __packed;
 
 struct vss_param_vocproc_dev_channel_info {
 	u32 num_channels;
 	u32 bits_per_sample;
-	u8 channel_mapping[VSS_NUM_CHANNELS_MAX];
+	u8 channel_mapping[Q6CVP_MAX_CHANNELS];
+} __packed;
+
+/* One input channel to two output channels */
+struct vss_param_channel_mixer_info {
+	u32 index;
+	u16 num_output_channels;
+	u16 num_input_channels;
+	u16 out_channel_map[2];
+	u16 in_channel_map[1];
+	u16 channel_weight_coeff[2][1];
+	u16 reserved;
+} __packed;
+
+struct vss_param_mfc_config_info {
+	u32 sample_rate;
+	u16 bits_per_sample;
+	u16 num_channels;
+	u16 channel_type[Q6CVP_MAX_CHANNELS];
 } __packed;
 
 struct vss_icommon_param_data {
 	u32 module_id;
 	u32 param_id;
+	/* Size of the data, a multiple of 4 */
 	u16 param_size;
 	u16 reserved;
-
-	union {
-		struct vss_param_endpoint_media_format_info media_format_info;
-		struct vss_param_vocproc_dev_channel_info channel_info;
-	};
+	u8 data[];
 } __packed;
 
 struct vss_icommon_cmd_set_param_v2_cmd {
 	struct apr_hdr hdr;
 
-	/*
-	 * Pointer to the unique identifier for an address. What type of
-	 * address? DMA? Device-specific memory? Please direct inquiries of
-	 * this type to the SoC manufacturer.
-	 *
-	 * Anyway, the most important information for this parameter is that
-	 * this field is set to zero if the data is in-band, i.e. in the same
-	 * packet.
-	 */
+	/* Handle of the shared memory that holds the data, 0 if it follows here */
 	u32 mem_handle;
 
-	/*
-	 * This field is ignored if you are only paying attention to this
-	 * documentation of the fields. Otherwise, refer to your own
-	 * documentation. I did not ask for this, and will not fully document
-	 * it if its accuracy cannot be measured.
-	 */
+	/* Address in the shared memory, ignored for data in the packet */
 	u64 mem_address;
 
-	/*
-	 * Just set this to the size of the parameter data.
-	 */
+	/* Size of param_data in bytes */
 	u32 mem_size;
 
 	struct vss_icommon_param_data param_data;
@@ -167,7 +185,7 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
 					     u16 tx_port, u16 rx_port,
 					     u32 tx_topo, u32 rx_topo)
 {
-	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd;
+	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd = {};
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2;
@@ -187,120 +205,207 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
 EXPORT_SYMBOL_GPL(q6cvp_session_create);
 
 struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
-						u16 tx_port, u16 rx_port,
-						u32 tx_topo, u32 rx_topo)
+						const struct q6cvp_config *cfg)
 {
 	/*
 	 * According to downstream, the v3 parameters are the exact same, with
 	 * the only difference being the opcode.
 	 */
-	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd;
+	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd = {};
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3;
 
-	cmd.tx_topology_id = tx_topo;
-	cmd.rx_topology_id = rx_topo;
+	cmd.tx_topology_id = cfg->tx_topo;
+	cmd.rx_topology_id = cfg->rx_topo;
 
 	cmd.direction = VSS_IVOCPROC_DIRECTION_RX_TX;
-	cmd.tx_port_id = tx_port;
-	cmd.rx_port_id = rx_port;
+	cmd.tx_port_id = cfg->tx_port;
+	cmd.rx_port_id = cfg->rx_port;
 	cmd.profile_id = VSS_ICOMMON_CAL_NETWORK_ID_NONE;
-	cmd.vocproc_mode = VSS_IVOCPROC_VOCPROC_MODE_EC_INT_MIXING;
-	cmd.ec_ref_port_id = VSS_IVOCPROC_PORT_ID_NONE;
+	if (cfg->ec_ref) {
+		cmd.vocproc_mode = VSS_IVOCPROC_VOCPROC_MODE_EC_EXT_MIXING;
+		cmd.ec_ref_port_id = cfg->rx_port;
+	} else {
+		cmd.vocproc_mode = VSS_IVOCPROC_VOCPROC_MODE_EC_INT_MIXING;
+		cmd.ec_ref_port_id = VSS_IVOCPROC_PORT_ID_NONE;
+	}
 
 	return q6voice_session_create(Q6VOICE_SERVICE_CVP, path, &cmd.hdr);
 }
 EXPORT_SYMBOL_GPL(q6cvp_session_create_v3);
 
-int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
+/**
+ * q6cvp_set_param() - Set a parameter of a module of the vocproc
+ * @cvp: vocproc session
+ * @module_id: module in the vocproc
+ * @param_id: parameter of the module
+ * @data: value of the parameter
+ * @size: size of @data in bytes, at most Q6CVP_MAX_PARAM_SIZE
+ *
+ * The value goes along in the packet, padded with zeros to a multiple of 4.
+ *
+ * Return: 0 on success, -EIO if the DSP refused the parameter, another
+ * negative error code if there was no answer.
+ */
+int q6cvp_set_param(struct q6voice_session *cvp, u32 module_id, u32 param_id,
+		    const void *data, size_t size)
 {
-	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+	struct vss_icommon_cmd_set_param_v2_cmd *cmd;
+	size_t param_size = ALIGN(size, 4);
+	int ret;
 
-	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
-				    param_data.channel_info)
-			 + sizeof(struct vss_param_vocproc_dev_channel_info);
-	cmd.hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
+	if (size > Q6CVP_MAX_PARAM_SIZE)
+		return -EINVAL;
 
-	cmd.mem_handle = 0;
-	cmd.mem_size = offsetof(struct vss_icommon_param_data, channel_info)
-		     + sizeof(struct vss_param_vocproc_dev_channel_info);
+	cmd = kzalloc_flex(*cmd, param_data.data, param_size);
+	if (!cmd)
+		return -ENOMEM;
 
-	cmd.param_data.module_id = VSS_MODULE_CVD_GENERIC;
-	cmd.param_data.param_id = is_tx ? VSS_PARAM_VOCPROC_TX_CHANNEL_INFO
-					: VSS_PARAM_VOCPROC_RX_CHANNEL_INFO;
-	cmd.param_data.param_size = sizeof(struct vss_param_vocproc_dev_channel_info);
-	cmd.param_data.reserved = 0;
+	cmd->hdr.pkt_size = sizeof(*cmd) + param_size;
+	cmd->hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
+	cmd->mem_size = sizeof(cmd->param_data) + param_size;
+	cmd->param_data.module_id = module_id;
+	cmd->param_data.param_id = param_id;
+	cmd->param_data.param_size = param_size;
+	memcpy(cmd->param_data.data, data, size);
 
-	if (is_tx)
-		cmd.param_data.channel_info.num_channels = 1;
-	else
-		cmd.param_data.channel_info.num_channels = 2;
+	ret = q6voice_common_send(cvp, &cmd->hdr);
+	if (ret == -EIO)
+		dev_warn(cvp->dev,
+			 "module %#x refused parameter %#x (%zu bytes): status %#x\n",
+			 module_id, param_id, size, cvp->result);
 
-	cmd.param_data.channel_info.bits_per_sample = 16;
-	cmd.param_data.channel_info.channel_mapping[0] = 1;
+	kfree(cmd);
 
-	if (is_tx)
-		cmd.param_data.channel_info.channel_mapping[1] = 0;
-	else
-		cmd.param_data.channel_info.channel_mapping[1] = 1;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_param);
 
-	cmd.param_data.channel_info.channel_mapping[2] = 0;
-	cmd.param_data.channel_info.channel_mapping[3] = 0;
-	cmd.param_data.channel_info.channel_mapping[4] = 0;
-	cmd.param_data.channel_info.channel_mapping[5] = 0;
-	cmd.param_data.channel_info.channel_mapping[6] = 0;
-	cmd.param_data.channel_info.channel_mapping[7] = 0;
+/**
+ * q6cvp_send_channel_info() - Set the channels one end of the vocproc works on
+ * @cvp: vocproc session
+ * @dir: end of the vocproc
+ * @fmt: format, the rate does not matter here
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int q6cvp_send_channel_info(struct q6voice_session *cvp,
+			    enum q6cvp_direction dir,
+			    const struct q6cvp_format *fmt)
+{
+	static const u32 params[] = {
+		[Q6CVP_RX] = VSS_PARAM_VOCPROC_RX_CHANNEL_INFO,
+		[Q6CVP_TX] = VSS_PARAM_VOCPROC_TX_CHANNEL_INFO,
+		[Q6CVP_EC_REF] = VSS_PARAM_VOCPROC_EC_REF_CHANNEL_INFO,
+	};
+	struct vss_param_vocproc_dev_channel_info info = {
+		.num_channels = fmt->num_channels,
+		.bits_per_sample = 16,
+	};
 
-	return q6voice_common_send(cvp, &cmd.hdr);
+	memcpy(info.channel_mapping, fmt->channel_map,
+	       sizeof(info.channel_mapping));
+
+	return q6cvp_set_param(cvp, VSS_MODULE_CVD_GENERIC, params[dir],
+			       &info, sizeof(info));
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_channel_info);
 
-int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx)
+/**
+ * q6cvp_send_media_format() - Set the format of a port of the vocproc
+ * @cvp: vocproc session
+ * @dir: end of the vocproc
+ * @port_id: AFE port at this end
+ * @fmt: format of the port
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int q6cvp_send_media_format(struct q6voice_session *cvp,
+			    enum q6cvp_direction dir, u16 port_id,
+			    const struct q6cvp_format *fmt)
 {
-	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+	static const u32 params[] = {
+		[Q6CVP_RX] = VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO,
+		[Q6CVP_TX] = VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO,
+		[Q6CVP_EC_REF] = VSS_PARAM_EC_REF_PORT_ENDPOINT_MEDIA_INFO,
+	};
+	struct vss_param_endpoint_media_format_info info = {
+		.port_id = port_id,
+		.num_channels = fmt->num_channels,
+		.bits_per_sample = 16,
+		.sample_rate = fmt->rate,
+	};
 
-	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
-				    param_data.media_format_info)
-			 + sizeof(struct vss_param_endpoint_media_format_info);
-	cmd.hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
+	memcpy(info.channel_mapping, fmt->channel_map,
+	       sizeof(info.channel_mapping));
 
-	cmd.mem_handle = 0;
-	cmd.mem_size = offsetof(struct vss_icommon_param_data, media_format_info)
-		     + sizeof(struct vss_param_endpoint_media_format_info);
+	return q6cvp_set_param(cvp, VSS_MODULE_CVD_GENERIC, params[dir],
+			       &info, sizeof(info));
+}
+EXPORT_SYMBOL_GPL(q6cvp_send_media_format);
 
-	cmd.param_data.module_id = VSS_MODULE_CVD_GENERIC;
-	cmd.param_data.param_id = is_tx ? VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO
-					: VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO;
-	cmd.param_data.param_size = sizeof(struct vss_param_endpoint_media_format_info);
-	cmd.param_data.reserved = 0;
+/**
+ * q6cvp_send_rx_mixer() - Play the call on both channels of a stereo port
+ * @cvp: vocproc session with a committed topology
+ * @fmt: format of the RX port, two channels
+ *
+ * The vocproc processes the downlink in mono.
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int q6cvp_send_rx_mixer(struct q6voice_session *cvp,
+			const struct q6cvp_format *fmt)
+{
+	struct vss_param_channel_mixer_info mixer = {
+		.num_output_channels = 2,
+		.num_input_channels = 1,
+		.out_channel_map = { fmt->channel_map[0], fmt->channel_map[1] },
+		.in_channel_map = { Q6CVP_CHANNEL_FL },
+		.channel_weight_coeff = {
+			{ CHMIXER_UNITY_GAIN }, { CHMIXER_UNITY_GAIN },
+		},
+	};
+	struct vss_param_mfc_config_info mfc = {
+		.sample_rate = fmt->rate,
+		.bits_per_sample = 16,
+		.num_channels = 2,
+		.channel_type = { fmt->channel_map[0], fmt->channel_map[1] },
+	};
+	int ret;
 
-	cmd.param_data.media_format_info.port_id = port_id;
+	ret = q6cvp_set_param(cvp, AUDPROC_MODULE_ID_MFC,
+			      AUDPROC_CHMIXER_PARAM_ID_COEFF,
+			      &mixer, sizeof(mixer));
+	if (ret)
+		return ret;
 
-	if (is_tx)
-		cmd.param_data.media_format_info.num_channels = 1;
-	else
-		cmd.param_data.media_format_info.num_channels = 2;
+	return q6cvp_set_param(cvp, AUDPROC_MODULE_ID_MFC,
+			       AUDPROC_PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT,
+			       &mfc, sizeof(mfc));
+}
+EXPORT_SYMBOL_GPL(q6cvp_send_rx_mixer);
 
-	cmd.param_data.media_format_info.bits_per_sample = 16;
-	cmd.param_data.media_format_info.sample_rate = 48000;
-	cmd.param_data.media_format_info.channel_mapping[0] = 1;
-
-	if (is_tx)
-		cmd.param_data.media_format_info.channel_mapping[1] = 0;
-	else
-		cmd.param_data.media_format_info.channel_mapping[1] = 1;
-
-	cmd.param_data.media_format_info.channel_mapping[2] = 0;
-	cmd.param_data.media_format_info.channel_mapping[3] = 0;
-	cmd.param_data.media_format_info.channel_mapping[4] = 0;
-	cmd.param_data.media_format_info.channel_mapping[5] = 0;
-	cmd.param_data.media_format_info.channel_mapping[6] = 0;
-	cmd.param_data.media_format_info.channel_mapping[7] = 0;
+/**
+ * q6cvp_mute_tx() - Mute the uplink of a vocproc
+ * @cvp: vocproc session
+ * @mute: true for silence, false for the microphone
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int q6cvp_mute_tx(struct q6voice_session *cvp, bool mute)
+{
+	struct vss_ivolume_cmd_mute_v2_cmd cmd = {
+		.hdr.pkt_size = sizeof(cmd),
+		.hdr.opcode = VSS_IVOLUME_CMD_MUTE_V2,
+		.direction = VSS_IVOLUME_DIRECTION_TX,
+		.mute_flag = mute ? VSS_IVOLUME_MUTE_ON : VSS_IVOLUME_MUTE_OFF,
+		.ramp_duration_ms = MUTE_RAMP_MS,
+	};
 
 	return q6voice_common_send(cvp, &cmd.hdr);
 }
-EXPORT_SYMBOL_GPL(q6cvp_send_media_format);
+EXPORT_SYMBOL_GPL(q6cvp_mute_tx);
 
 int q6cvp_topology_commit(struct q6voice_session *cvp)
 {

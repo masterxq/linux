@@ -44,6 +44,14 @@ struct apr_rx_buf {
 	uint8_t buf[] __counted_by(len);
 };
 
+static void apr_fill_hdr(struct apr_device *adev, struct apr_hdr *hdr)
+{
+	hdr->src_domain = APR_DOMAIN_APPS;
+	hdr->src_svc = adev->svc.id;
+	hdr->dest_domain = adev->domain_id;
+	hdr->dest_svc = adev->svc.id;
+}
+
 /**
  * apr_send_pkt() - Send a apr message from apr device
  *
@@ -62,10 +70,7 @@ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 	spin_lock_irqsave(&adev->svc.lock, flags);
 
 	hdr = &pkt->hdr;
-	hdr->src_domain = APR_DOMAIN_APPS;
-	hdr->src_svc = adev->svc.id;
-	hdr->dest_domain = adev->domain_id;
-	hdr->dest_svc = adev->svc.id;
+	apr_fill_hdr(adev, hdr);
 
 	ret = rpmsg_trysend(apr->ch, pkt, hdr->pkt_size);
 	spin_unlock_irqrestore(&adev->svc.lock, flags);
@@ -73,6 +78,30 @@ int apr_send_pkt(struct apr_device *adev, struct apr_pkt *pkt)
 	return ret ? ret : hdr->pkt_size;
 }
 EXPORT_SYMBOL_GPL(apr_send_pkt);
+
+/**
+ * apr_send_pkt_wait() - Send an apr message, wait for a receive buffer
+ *
+ * @adev: Pointer to previously registered apr device.
+ * @pkt: Pointer to apr packet to send
+ *
+ * Unlike apr_send_pkt() this may sleep: it asks the remote side for a buffer
+ * when none of the announced ones is free and large enough.
+ *
+ * Return: packet size on success, a negative error code otherwise.
+ */
+int apr_send_pkt_wait(struct apr_device *adev, struct apr_pkt *pkt)
+{
+	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+	int ret;
+
+	apr_fill_hdr(adev, &pkt->hdr);
+
+	ret = rpmsg_send(apr->ch, pkt, pkt->hdr.pkt_size);
+
+	return ret ? ret : pkt->hdr.pkt_size;
+}
+EXPORT_SYMBOL_GPL(apr_send_pkt_wait);
 
 void gpr_free_port(gpr_port_t *port)
 {

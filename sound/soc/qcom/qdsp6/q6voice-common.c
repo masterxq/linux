@@ -247,18 +247,25 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 	spin_unlock_irqrestore(&s->lock, flags);
 
 	ret = apr_send_pkt(s->svc->adev, (struct apr_pkt *)hdr);
-	if (ret < 0)
+	if (ret == -EBUSY || ret == -EAGAIN)
+		ret = apr_send_pkt_wait(s->svc->adev, (struct apr_pkt *)hdr);
+	if (ret < 0) {
+		dev_err(s->dev, "failed to send command %#x (%u bytes): %d\n",
+			hdr->opcode, hdr->pkt_size, ret);
+		s->expected_opcode = 0;
 		return ret;
+	}
 
 	ret = wait_event_timeout(s->wait, (s->expected_opcode == 0),
 				 msecs_to_jiffies(TIMEOUT_MS));
 	if (!ret) {
+		dev_err(s->dev, "no reply to command %#x\n", hdr->opcode);
 		s->expected_opcode = 0;
 		return -ETIMEDOUT;
 	}
 
 	if (s->result > 0) {
-		dev_err(s->dev, "command %#x failed with error %d\n",
+		dev_err(s->dev, "command %#x failed with error %#x\n",
 			hdr->opcode, s->result);
 		return -EIO;
 	}
