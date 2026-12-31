@@ -79,6 +79,15 @@ static_assert(SPK_FRAMES * SPK_FRAME <= MT6785_DSP_RING_BYTES);
 #define SPK_DELAY_VOICE		(486 + 228)
 
 #define SPK_CHECK_MS		500
+/*
+ * After an error the firmware restarts its interfaces itself. Until DL4 plays
+ * again it stands still for 30 ms.
+ */
+#define SPK_STILL_MS		100
+/* The place of VUL4 in its ring is this exact against the clock, a restart moves it. */
+#define SPK_PHASE_FRAMES	24
+/* So many checks in a row with a restart: the firmware does not get going. */
+#define SPK_RESTARTS_MAX	3
 #define SPK_FIRST_CHECK_MS	100
 /* After this many failed starts in a row the firmware gets a break. */
 #define SPK_FAILURES_MAX	3
@@ -179,6 +188,8 @@ struct mt6785_afe_spk {
 	enum spk_mode run_mode;
 	bool session;			/* the core is requested */
 	bool checked;			/* the session was seen playing */
+	u32 phase;			/* where VUL4 was, against the clock, in frames */
+	unsigned int restarts_row;	/* checks in a row that found a restart */
 	bool sense;			/* the session has the speaker protection */
 	u8 scene;
 	const char *reason;		/* why the direct way is used */
@@ -188,6 +199,7 @@ struct mt6785_afe_spk {
 	u32 fallbacks;
 	u32 crashes;
 	u32 withdrawn;			/* protection lost without a change of the way */
+	u32 restarts;			/* of the interfaces by the firmware */
 	struct mt6785_spk_guard guard;
 
 	enum spk_approval approval;	/* of this session */
@@ -595,6 +607,7 @@ static int spk_session_start(struct mt6785_afe_spk *spk)
 	}
 	spk->session = true;
 	spk->checked = false;
+	spk->restarts_row = 0;
 	spk_event(spk, "core", link->boots, 0, 0);
 
 	spk->reason = "open failed";
@@ -829,22 +842,55 @@ static void spk_judge(struct mt6785_afe_spk *spk)
 	}
 }
 
-/* The ring takes 21.3 ms: a delay of that length looks like a standstill, but not twice. */
+/* Whether both interfaces run. A restart by the firmware does not count as a standstill. */
 static bool spk_moves(struct mt6785_afe_spk *spk)
 {
-	unsigned int i;
+	ktime_t end = ktime_add_ms(ktime_get(), SPK_STILL_MS);
 	u32 out, in;
 
-	for (i = 0; i < 2; i++) {
+	do {
 		in = spk_position(spk, SPK_IN_MEMIF);
 		out = spk_position(spk, SPK_OUT_MEMIF);
 		usleep_range(2000, 3000);
 		if (in != spk_position(spk, SPK_IN_MEMIF) &&
 		    out != spk_position(spk, SPK_OUT_MEMIF))
 			return true;
-	}
+	} while (ktime_before(ktime_get(), end));
+
 	spk_event(spk, "stuck at", in, out, 0);
 	return false;
+}
+
+/*
+ * The firmware tells nobody when it restarted the interfaces, but that is a gap
+ * in the sound. VUL4 fills its ring at a constant rate from the same crystal as
+ * the raw clock: when it is not where it should be, it was started again. The
+ * other clocks run faster or slower while the time is set.
+ */
+static bool spk_restarted(struct mt6785_afe_spk *spk)
+{
+	unsigned int tries = 3;
+	u32 phase, moved;
+	u64 before, now;
+
+	do {
+		before = ktime_get_raw_ns();
+		phase = spk_position(spk, SPK_IN_MEMIF);
+		now = ktime_get_raw_ns();
+	} while (now - before > 100 * NSEC_PER_USEC && --tries);
+	if (!tries)
+		return false;
+
+	phase -= (u32)div_u64(before * (SPK_RATE / 1000), NSEC_PER_MSEC);
+	phase %= SPK_FRAMES;
+	moved = (phase - spk->phase) % SPK_FRAMES;
+	spk->phase = phase;
+	if (!spk->checked || min(moved, SPK_FRAMES - moved) <= SPK_PHASE_FRAMES)
+		return false;
+
+	spk->restarts++;
+	spk_event(spk, "restarted", moved, spk->restarts, 0);
+	return true;
 }
 
 /*
@@ -866,6 +912,11 @@ static void spk_check_work(struct work_struct *work)
 
 	if (!spk_moves(spk)) {
 		spk_fall_back(spk, "firmware does not play");
+		return;
+	}
+	spk->restarts_row = spk_restarted(spk) ? spk->restarts_row + 1 : 0;
+	if (spk->restarts_row >= SPK_RESTARTS_MAX) {
+		spk_fall_back(spk, "firmware restarts again and again");
 		return;
 	}
 
@@ -1176,6 +1227,7 @@ static int spk_status_show(struct seq_file *m, void *unused)
 		   spk->reduction.steps * 50, spk->withdrawn);
 	seq_printf(m, "sessions: %u\nfallbacks: %u\ncrashes: %u\nfailures: %u\ncore boots: %u\n",
 		   spk->sessions, spk->fallbacks, spk->crashes, spk->failures, link->boots);
+	seq_printf(m, "restarts: %u\n", spk->restarts);
 	seq_printf(m, "unexpected messages: %u\n", link->unexpected);
 	/* Without power the registers read as cached or not at all. */
 	if (pm_runtime_get_if_active(spk->afe->dev) > 0) {
