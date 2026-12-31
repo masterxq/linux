@@ -40,31 +40,30 @@ struct q6voice {
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
 
-static inline struct q6voice_session *session_create(enum q6voice_path_type type,
-						     int tx_port, int rx_port,
-						     u32 tx_topo, u32 rx_topo)
-{
-	return q6cvp_session_create(type, tx_port, rx_port, tx_topo, rx_topo);
-}
-
 static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
-						 int tx_port, int rx_port,
-						 u32 tx_topo, u32 rx_topo)
+						 const struct q6cvp_config *cfg)
 {
 	struct q6voice_session *cvp;
 	int ret;
 
-	cvp = q6cvp_session_create_v3(type, tx_port, rx_port, tx_topo, rx_topo);
+	cvp = q6cvp_session_create_v3(type, cfg);
 	if (IS_ERR(cvp))
 		return cvp;
 
-	ret = q6cvp_send_channel_info(cvp, false);
+	ret = q6cvp_send_channel_info(cvp, Q6CVP_RX, &cfg->rx);
 	if (!ret)
-		ret = q6cvp_send_channel_info(cvp, true);
+		ret = q6cvp_send_channel_info(cvp, Q6CVP_TX, &cfg->tx);
+	if (!ret && cfg->ec_ref)
+		ret = q6cvp_send_channel_info(cvp, Q6CVP_EC_REF, &cfg->rx);
 	if (!ret)
-		ret = q6cvp_send_media_format(cvp, rx_port, false);
+		ret = q6cvp_send_media_format(cvp, Q6CVP_RX, cfg->rx_port,
+					      &cfg->rx);
 	if (!ret)
-		ret = q6cvp_send_media_format(cvp, tx_port, true);
+		ret = q6cvp_send_media_format(cvp, Q6CVP_TX, cfg->tx_port,
+					      &cfg->tx);
+	if (!ret && cfg->ec_ref)
+		ret = q6cvp_send_media_format(cvp, Q6CVP_EC_REF, cfg->rx_port,
+					      &cfg->rx);
 	if (!ret)
 		ret = q6cvp_topology_commit(cvp);
 	if (ret) {
@@ -73,6 +72,33 @@ static struct q6voice_session *session_create_v3(enum q6voice_path_type type,
 	}
 
 	return cvp;
+}
+
+/* The vocproc with the topologies set for the path, without calibration */
+static struct q6voice_session *q6voice_create_default_cvp(struct q6voice_path *p)
+{
+	struct q6cvp_config cfg = {
+		.tx_port = q6afe_get_port_id(p->tx_port),
+		.rx_port = q6afe_get_port_id(p->rx_port),
+		.tx_topo = p->tx_topo,
+		.rx_topo = p->rx_topo,
+		.tx = {
+			.rate = 48000,
+			.num_channels = 1,
+			.channel_map = { Q6CVP_CHANNEL_FL },
+		},
+		.rx = {
+			.rate = 48000,
+			.num_channels = 2,
+			.channel_map = { Q6CVP_CHANNEL_FL, Q6CVP_CHANNEL_FL },
+		},
+	};
+
+	if (p->v->cvd_v2_3)
+		return session_create_v3(p->type, &cfg);
+
+	return q6cvp_session_create(p->type, cfg.tx_port, cfg.rx_port,
+				    cfg.tx_topo, cfg.rx_topo);
 }
 
 /*
@@ -98,16 +124,7 @@ static int q6voice_path_start(struct q6voice_path *p)
 		rt->sessions[Q6VOICE_SERVICE_MVM] = mvm;
 	}
 
-	if (p->v->cvd_v2_3)
-		cvp = session_create_v3(p->type,
-					q6afe_get_port_id(p->tx_port),
-					q6afe_get_port_id(p->rx_port),
-					p->tx_topo, p->rx_topo);
-	else
-		cvp = session_create(p->type,
-				     q6afe_get_port_id(p->tx_port),
-				     q6afe_get_port_id(p->rx_port),
-				     p->tx_topo, p->rx_topo);
+	cvp = q6voice_create_default_cvp(p);
 	if (IS_ERR(cvp))
 		return PTR_ERR(cvp);
 
