@@ -4,6 +4,7 @@
 
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6cvp.h"
 #include "q6voice-common.h"
@@ -41,8 +42,6 @@
 #define VSS_PARAM_VOCPROC_TX_CHANNEL_INFO		0x0001328E
 #define VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO		0x00013254
 #define VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO		0x00013253
-
-#define VOC_SET_MEDIA_FORMAT_PARAM_TOKEN		2
 
 #define VSS_NUM_CHANNELS_MAX 8
 
@@ -124,40 +123,22 @@ struct vss_param_vocproc_dev_channel_info {
 struct vss_icommon_param_data {
 	u32 module_id;
 	u32 param_id;
+	/* Size of the data, a multiple of 4 */
 	u16 param_size;
 	u16 reserved;
-
-	union {
-		struct vss_param_endpoint_media_format_info media_format_info;
-		struct vss_param_vocproc_dev_channel_info channel_info;
-	};
+	u8 data[];
 } __packed;
 
 struct vss_icommon_cmd_set_param_v2_cmd {
 	struct apr_hdr hdr;
 
-	/*
-	 * Pointer to the unique identifier for an address. What type of
-	 * address? DMA? Device-specific memory? Please direct inquiries of
-	 * this type to the SoC manufacturer.
-	 *
-	 * Anyway, the most important information for this parameter is that
-	 * this field is set to zero if the data is in-band, i.e. in the same
-	 * packet.
-	 */
+	/* Handle of the shared memory that holds the data, 0 if it follows here */
 	u32 mem_handle;
 
-	/*
-	 * This field is ignored if you are only paying attention to this
-	 * documentation of the fields. Otherwise, refer to your own
-	 * documentation. I did not ask for this, and will not fully document
-	 * it if its accuracy cannot be measured.
-	 */
+	/* Address in the shared memory, ignored for data in the packet */
 	u64 mem_address;
 
-	/*
-	 * Just set this to the size of the parameter data.
-	 */
+	/* Size of param_data in bytes */
 	u32 mem_size;
 
 	struct vss_icommon_param_data param_data;
@@ -167,7 +148,7 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
 					     u16 tx_port, u16 rx_port,
 					     u32 tx_topo, u32 rx_topo)
 {
-	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd;
+	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd = {};
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2;
@@ -194,7 +175,7 @@ struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
 	 * According to downstream, the v3 parameters are the exact same, with
 	 * the only difference being the opcode.
 	 */
-	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd;
+	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd = {};
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3;
@@ -213,92 +194,82 @@ struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
 }
 EXPORT_SYMBOL_GPL(q6cvp_session_create_v3);
 
+/**
+ * q6cvp_set_param() - Set a parameter of a module of the vocproc
+ * @cvp: vocproc session
+ * @module_id: module in the vocproc
+ * @param_id: parameter of the module
+ * @data: value of the parameter
+ * @size: size of @data in bytes, at most Q6CVP_MAX_PARAM_SIZE
+ *
+ * The value goes along in the packet, padded with zeros to a multiple of 4.
+ *
+ * Return: 0 on success, -EIO if the DSP refused the parameter, another
+ * negative error code if there was no answer.
+ */
+int q6cvp_set_param(struct q6voice_session *cvp, u32 module_id, u32 param_id,
+		    const void *data, size_t size)
+{
+	struct vss_icommon_cmd_set_param_v2_cmd *cmd;
+	size_t param_size = ALIGN(size, 4);
+	int ret;
+
+	if (size > Q6CVP_MAX_PARAM_SIZE)
+		return -EINVAL;
+
+	cmd = kzalloc_flex(*cmd, param_data.data, param_size);
+	if (!cmd)
+		return -ENOMEM;
+
+	cmd->hdr.pkt_size = sizeof(*cmd) + param_size;
+	cmd->hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
+	cmd->mem_size = sizeof(cmd->param_data) + param_size;
+	cmd->param_data.module_id = module_id;
+	cmd->param_data.param_id = param_id;
+	cmd->param_data.param_size = param_size;
+	memcpy(cmd->param_data.data, data, size);
+
+	ret = q6voice_common_send(cvp, &cmd->hdr);
+	if (ret == -EIO)
+		dev_warn(cvp->dev,
+			 "module %#x refused parameter %#x (%zu bytes): status %#x\n",
+			 module_id, param_id, size, cvp->result);
+
+	kfree(cmd);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_param);
+
 int q6cvp_send_channel_info(struct q6voice_session *cvp, bool is_tx)
 {
-	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+	struct vss_param_vocproc_dev_channel_info info = {
+		.num_channels = is_tx ? 1 : 2,
+		.bits_per_sample = 16,
+		.channel_mapping = { 1, is_tx ? 0 : 1 },
+	};
 
-	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
-				    param_data.channel_info)
-			 + sizeof(struct vss_param_vocproc_dev_channel_info);
-	cmd.hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
-
-	cmd.mem_handle = 0;
-	cmd.mem_size = offsetof(struct vss_icommon_param_data, channel_info)
-		     + sizeof(struct vss_param_vocproc_dev_channel_info);
-
-	cmd.param_data.module_id = VSS_MODULE_CVD_GENERIC;
-	cmd.param_data.param_id = is_tx ? VSS_PARAM_VOCPROC_TX_CHANNEL_INFO
-					: VSS_PARAM_VOCPROC_RX_CHANNEL_INFO;
-	cmd.param_data.param_size = sizeof(struct vss_param_vocproc_dev_channel_info);
-	cmd.param_data.reserved = 0;
-
-	if (is_tx)
-		cmd.param_data.channel_info.num_channels = 1;
-	else
-		cmd.param_data.channel_info.num_channels = 2;
-
-	cmd.param_data.channel_info.bits_per_sample = 16;
-	cmd.param_data.channel_info.channel_mapping[0] = 1;
-
-	if (is_tx)
-		cmd.param_data.channel_info.channel_mapping[1] = 0;
-	else
-		cmd.param_data.channel_info.channel_mapping[1] = 1;
-
-	cmd.param_data.channel_info.channel_mapping[2] = 0;
-	cmd.param_data.channel_info.channel_mapping[3] = 0;
-	cmd.param_data.channel_info.channel_mapping[4] = 0;
-	cmd.param_data.channel_info.channel_mapping[5] = 0;
-	cmd.param_data.channel_info.channel_mapping[6] = 0;
-	cmd.param_data.channel_info.channel_mapping[7] = 0;
-
-	return q6voice_common_send(cvp, &cmd.hdr);
+	return q6cvp_set_param(cvp, VSS_MODULE_CVD_GENERIC,
+			       is_tx ? VSS_PARAM_VOCPROC_TX_CHANNEL_INFO
+				     : VSS_PARAM_VOCPROC_RX_CHANNEL_INFO,
+			       &info, sizeof(info));
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_channel_info);
 
 int q6cvp_send_media_format(struct q6voice_session *cvp, int port_id, bool is_tx)
 {
-	struct vss_icommon_cmd_set_param_v2_cmd cmd;
+	struct vss_param_endpoint_media_format_info info = {
+		.port_id = port_id,
+		.num_channels = is_tx ? 1 : 2,
+		.bits_per_sample = 16,
+		.sample_rate = 48000,
+		.channel_mapping = { 1, is_tx ? 0 : 1 },
+	};
 
-	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
-				    param_data.media_format_info)
-			 + sizeof(struct vss_param_endpoint_media_format_info);
-	cmd.hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
-
-	cmd.mem_handle = 0;
-	cmd.mem_size = offsetof(struct vss_icommon_param_data, media_format_info)
-		     + sizeof(struct vss_param_endpoint_media_format_info);
-
-	cmd.param_data.module_id = VSS_MODULE_CVD_GENERIC;
-	cmd.param_data.param_id = is_tx ? VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO
-					: VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO;
-	cmd.param_data.param_size = sizeof(struct vss_param_endpoint_media_format_info);
-	cmd.param_data.reserved = 0;
-
-	cmd.param_data.media_format_info.port_id = port_id;
-
-	if (is_tx)
-		cmd.param_data.media_format_info.num_channels = 1;
-	else
-		cmd.param_data.media_format_info.num_channels = 2;
-
-	cmd.param_data.media_format_info.bits_per_sample = 16;
-	cmd.param_data.media_format_info.sample_rate = 48000;
-	cmd.param_data.media_format_info.channel_mapping[0] = 1;
-
-	if (is_tx)
-		cmd.param_data.media_format_info.channel_mapping[1] = 0;
-	else
-		cmd.param_data.media_format_info.channel_mapping[1] = 1;
-
-	cmd.param_data.media_format_info.channel_mapping[2] = 0;
-	cmd.param_data.media_format_info.channel_mapping[3] = 0;
-	cmd.param_data.media_format_info.channel_mapping[4] = 0;
-	cmd.param_data.media_format_info.channel_mapping[5] = 0;
-	cmd.param_data.media_format_info.channel_mapping[6] = 0;
-	cmd.param_data.media_format_info.channel_mapping[7] = 0;
-
-	return q6voice_common_send(cvp, &cmd.hdr);
+	return q6cvp_set_param(cvp, VSS_MODULE_CVD_GENERIC,
+			       is_tx ? VSS_PARAM_TX_PORT_ENDPOINT_MEDIA_INFO
+				     : VSS_PARAM_RX_PORT_ENDPOINT_MEDIA_INFO,
+			       &info, sizeof(info));
 }
 EXPORT_SYMBOL_GPL(q6cvp_send_media_format);
 
