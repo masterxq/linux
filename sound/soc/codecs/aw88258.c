@@ -12,7 +12,8 @@
 //  - the amplifier starts muted and powered down, and is only powered up with "Amp Switch" on
 //  - "Amp Volume" covers the full attenuation range down to 0 dB, as the vendor driver runs it
 //    during a speakerphone call; it starts at the mute end. A lower limit for media playback is
-//    a policy of the user of the control (UCM, sound server), not of this driver
+//    a policy of the user of the control (UCM, sound server), not of this driver. The driver of
+//    the speaker path can set a hard limit with aw88258_set_volume_limit()
 //  - the profile cannot raise the speaker gain or the boost peak current above the caps below
 //  - while playing, the status flags (over-temperature, over-current, boost over-current,
 //    over/under voltage) are polled; any of them powers the amplifier down until the next start.
@@ -37,6 +38,8 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
+
+#include "aw88258.h"
 
 #define AW_REG_ID		0x00
 #define AW_REG_SYSST		0x01
@@ -112,7 +115,7 @@ enum {
 #define AW_BST_IPEAK_MAX	8	/* 3.5 A */
 
 /* "Amp Volume": 0.5 dB steps from 90 dB attenuation (step 0, treated as mute) to 0 dB */
-#define AW_MAX_ATTEN_HALF_DB	180	/* 90 dB */
+#define AW_MAX_ATTEN_HALF_DB	AW88258_VOLUME_MAX
 #define AW_VOL_STEPS		AW_MAX_ATTEN_HALF_DB
 
 #define AW_FAULT_POLL_MS	1000
@@ -133,6 +136,7 @@ struct aw88258 {
 	bool spk_switch;		/* "Amp Switch", default off */
 	unsigned int chsel;		/* "Amp Channel": I2S slot(s) played, AW_CHSEL_* */
 	unsigned int vol;		/* "Amp Volume" steps, starts at 0 = 90 dB attenuation */
+	unsigned int vol_limit;		/* upper bound of the steps that reach the amplifier */
 	unsigned int last_sysst;
 	bool suspended;			/* system sleep: no status polling */
 	int bus_error;			/* result of the last status read */
@@ -157,9 +161,11 @@ static unsigned int aw88258_vol_reg(unsigned int steps)
 
 static int aw88258_apply_volume(struct aw88258 *aw)
 {
-	unsigned int vol = aw->spk_switch ? aw88258_vol_reg(aw->vol) : AW_VOL_MUTE;
+	unsigned int vol = AW_VOL_MUTE;
 	int ret;
 
+	if (aw->spk_switch)
+		vol = aw88258_vol_reg(min(aw->vol, aw->vol_limit));
 	ret = regmap_update_bits(aw->regmap, AW_REG_HAGCCFG4, AW_VOL_MASK, vol << 8);
 	if (ret)
 		return ret;
@@ -515,6 +521,14 @@ static int aw88258_vol_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 	return ret;
 }
 
+static int aw88258_vol_limit_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
+{
+	struct aw88258 *aw = snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+
+	uc->value.integer.value[0] = aw->vol_limit;
+	return 0;
+}
+
 static int aw88258_switch_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
 {
 	struct aw88258 *aw = snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
@@ -581,6 +595,14 @@ static const DECLARE_TLV_DB_SCALE(aw88258_vol_tlv, -9000, 50, 1);
 static const struct snd_kcontrol_new aw88258_controls[] = {
 	SOC_SINGLE_EXT_TLV("Amp Volume", SND_SOC_NOPM, 0, AW_VOL_STEPS, 0,
 			   aw88258_vol_get, aw88258_vol_put, aw88258_vol_tlv),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Amp Volume Limit",
+		.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+		.info = snd_soc_info_volsw,
+		.get = aw88258_vol_limit_get,
+		.private_value = SOC_SINGLE_VALUE(SND_SOC_NOPM, 0, 0, AW_VOL_STEPS, 0, 0),
+	},
 	SOC_SINGLE_BOOL_EXT("Amp Switch", 0, aw88258_switch_get, aw88258_switch_put),
 	SOC_ENUM_EXT("Amp Channel", aw88258_chsel_enum, aw88258_chsel_get, aw88258_chsel_put),
 };
@@ -604,6 +626,28 @@ static const struct snd_soc_component_driver aw88258_component = {
 	.endianness = 1,
 };
 
+/*
+ * Keep the amplifier at or below @limit steps, whatever "Amp Volume" says. The
+ * driver of the speaker path knows whether something protects the speaker.
+ */
+int aw88258_set_volume_limit(struct snd_soc_component *component, unsigned int limit)
+{
+	struct aw88258 *aw;
+	int ret = 0;
+
+	if (component->driver != &aw88258_component)
+		return -ENODEV;
+
+	aw = snd_soc_component_get_drvdata(component);
+	mutex_lock(&aw->lock);
+	aw->vol_limit = min(limit, AW_VOL_STEPS);
+	if (aw->running)
+		ret = aw88258_apply_volume(aw);
+	mutex_unlock(&aw->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(aw88258_set_volume_limit);
+
 static int aw88258_status_show(struct seq_file *s, void *data)
 {
 	struct aw88258 *aw = s->private;
@@ -616,10 +660,10 @@ static int aw88258_status_show(struct seq_file *s, void *data)
 	unsigned int i, v;
 
 	mutex_lock(&aw->lock);
-	seq_printf(s, "profile %s, running %d, fault %d, switch %d, volume step %u (-%u.%u dB)\n",
+	seq_printf(s, "profile %s, running %d, fault %d, switch %d, volume step %u (-%u.%u dB), limit %u\n",
 		   aw->profile_loaded ? "loaded" : "not loaded", aw->running, aw->fault,
 		   aw->spk_switch, aw->vol, (AW_MAX_ATTEN_HALF_DB - aw->vol) / 2,
-		   (AW_MAX_ATTEN_HALF_DB - aw->vol) % 2 ? 5 : 0);
+		   (AW_MAX_ATTEN_HALF_DB - aw->vol) % 2 ? 5 : 0, aw->vol_limit);
 	seq_printf(s, "status read errors %u, last at %lld ms, now %d, last SYSST 0x%04x\n",
 		   aw->bus_errors, ktime_to_ms(aw->bus_error_time), aw->bus_error,
 		   aw->last_sysst);
@@ -651,6 +695,7 @@ static int aw88258_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 	aw->dev = dev;
 	aw->chsel = AW_CHSEL_MONO;
+	aw->vol_limit = AW_VOL_STEPS;
 	mutex_init(&aw->lock);
 	INIT_DELAYED_WORK(&aw->fault_work, aw88258_fault_work);
 	i2c_set_clientdata(i2c, aw);
