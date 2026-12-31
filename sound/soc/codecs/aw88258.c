@@ -7,22 +7,23 @@
 // later), aw882xx.[ch] and aw882xx_reg.h. The chip itself only reports the ID 0x1852.
 //
 // The vendor design protects the loudspeaker with a DSP algorithm (excursion and temperature
-// via the I/V sense feedback). There is no such DSP here, so there is no loudspeaker
-// protection; the driver only keeps the hardware within the vendor settings:
+// via the I/V sense feedback). That is up to the driver of the speaker path; this driver only
+// keeps the hardware within the vendor settings:
 //  - the amplifier starts muted and powered down, and is only powered up with "Amp Switch" on
 //  - "Amp Volume" covers the full attenuation range down to 0 dB, as the vendor driver runs it
 //    during a speakerphone call; it starts at the mute end. A lower limit for media playback is
 //    a policy of the user of the control (UCM, sound server), not of this driver. The driver of
 //    the speaker path can set a hard limit with aw88258_set_volume_limit()
 //  - the profile cannot raise the speaker gain or the boost peak current above the caps below
+//  - a low battery and a cold chip lower the level and the boost peak current while playing, as
+//    the tables of the vendor say (aw882xx_monitor.bin)
 //  - while playing, the status flags (over-temperature, over-current, boost over-current,
 //    over/under voltage) are polled; any of them powers the amplifier down until the next start.
 //    A status that cannot be read says nothing about the amplifier and is only read again; the
 //    polling pauses while the system sleeps, when the I2C controller is not available
 //  - when the bus stays away or a volume cannot be confirmed, the amplifier is silenced with its
 //    reset line and set up again when the bus works
-// The vendor register profile (aw882xx_spk_reg.bin) is loaded with request_firmware() and is
-// not part of this driver.
+// The vendor files are loaded with request_firmware() and are not part of this driver.
 
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
@@ -117,11 +118,12 @@ enum {
 };
 
 /*
- * Caps on the register profile. The vendor profile uses SPK_GAIN 4, BST_IPEAK 9 (3.75 A) and
- * 0 dB attenuation; the vendor monitor lowers the peak current to 2.5 A in the cold.
+ * Caps on the register profile. The tables for battery and temperature replace the peak
+ * current; above its cap only for a stream with a protection of the speaker.
  */
 #define AW_SPK_GAIN_MAX		4
 #define AW_BST_IPEAK_MAX	8	/* 3.5 A */
+#define AW_BST_IPEAK_TABLE_MAX	10	/* 4 A */
 
 /* "Amp Volume": 0.5 dB steps from 90 dB attenuation (step 0, treated as mute) to 0 dB */
 #define AW_MAX_ATTEN_HALF_DB	AW88258_VOLUME_MAX
@@ -133,6 +135,75 @@ enum {
 /* So often a stream tries to get a lost amplifier back, once per poll. */
 #define AW_RECOVER_MAX		30
 #define AW_PROFILE_MAX_LEN	512
+/* The first look at battery and temperature, when the converter had time for them */
+#define AW_FIRST_POLL_MS	100
+
+/* File with the limits for a low battery and for the cold */
+#define AW_MONITOR_FILE		"aw882xx_monitor.bin"
+#define AW_MONITOR_VERSION	0x00010000
+#define AW_MONITOR_LEVELS	8
+#define AW_MONITOR_ALPHA	1000	/* no smoothing over the mean value */
+
+struct aw88258_monitor_table {
+	__le32 enable;
+	__le32 alpha;
+	__le32 count;
+	__le32 size;
+	__le32 offset;
+};
+
+struct aw88258_monitor_file {
+	__le32 checksum;		/* of all bytes after it */
+	__le32 version;
+	char chip[8];
+	__le32 tool;
+	__le32 enable;
+	__le32 interval;		/* ms */
+	__le32 samples;			/* for a mean value */
+	__le32 use_ipeak;
+	__le32 use_volume;
+	__le32 use_headroom;
+	struct aw88258_monitor_table temperature;	/* degrees */
+	struct aw88258_monitor_table battery;		/* mV */
+};
+
+struct aw88258_monitor_entry {
+	__le16 min;
+	__le16 max;
+	__le16 ipeak;
+	__le16 volume;			/* like the VOL field */
+	__le32 headroom;
+};
+
+static_assert(sizeof(struct aw88258_monitor_file) == 0x54);
+static_assert(sizeof(struct aw88258_monitor_entry) == 12);
+
+/* A range of the battery or the temperature. Between two ranges the last one holds. */
+struct aw88258_level {
+	int min;
+	int max;
+	unsigned int ipeak;
+	unsigned int steps;		/* attenuation, 0.5 dB */
+	s32 headroom;			/* dB, Q20, for the protection of the speaker */
+};
+
+struct aw88258_monitor {
+	enum aw88258_file file;
+	bool reported;
+	unsigned int interval_ms;
+	int samples;
+	struct aw88258_level battery[AW_MONITOR_LEVELS];
+	struct aw88258_level temperature[AW_MONITOR_LEVELS];
+	unsigned int batteries, temperatures;
+
+	unsigned int fresh;		/* so many samples count at once, without hysteresis */
+	ktime_t next;
+	int count;			/* samples in the sums */
+	int sum_mv, sum_celsius;
+	int mv, celsius;		/* last mean values */
+	const struct aw88258_level *by_battery, *by_temperature;
+	struct aw88258_level now;	/* the stricter value of both, ipeak 0: none yet */
+};
 
 struct aw88258 {
 	struct device *dev;
@@ -150,6 +221,7 @@ struct aw88258 {
 	unsigned int chsel;		/* "Amp Channel": I2S slot(s) played, AW_CHSEL_* */
 	unsigned int vol;		/* "Amp Volume" steps, starts at 0 = 90 dB attenuation */
 	unsigned int vol_limit;		/* upper bound of the steps that reach the amplifier */
+	struct aw88258_monitor monitor;
 	unsigned int last_sysst;
 	bool protected;			/* see aw88258_set_protected() */
 	bool sense;			/* return current and voltage over I2S */
@@ -172,6 +244,17 @@ static const struct regmap_config aw88258_regmap = {
 	.cache_type = REGCACHE_NONE,
 };
 
+/* vendor conversions */
+static int aw88258_millivolt(unsigned int reg)
+{
+	return (reg & 0x3ff) * 6025 / 1023;
+}
+
+static int aw88258_celsius(unsigned int reg)
+{
+	return sign_extend32(reg & 0x3ff, 9);
+}
+
 /* attenuation in 0.5 dB steps -> VOL field: upper nibble 6 dB, lower nibble 0.5 dB (0..11) */
 static unsigned int aw88258_vol_reg(unsigned int steps)
 {
@@ -180,13 +263,19 @@ static unsigned int aw88258_vol_reg(unsigned int steps)
 	return ((att / 12) << 4) | (att % 12);
 }
 
+/* The limits do not add up: the lowest of them holds. */
+static unsigned int aw88258_limit(struct aw88258 *aw)
+{
+	return min(aw->vol_limit, AW_VOL_STEPS - aw->monitor.now.steps);
+}
+
 static int aw88258_apply_volume(struct aw88258 *aw)
 {
 	unsigned int vol = AW_VOL_MUTE, val;
 	int ret;
 
 	if (aw->spk_switch)
-		vol = aw88258_vol_reg(min(aw->vol, aw->vol_limit));
+		vol = aw88258_vol_reg(min(aw->vol, aw88258_limit(aw)));
 	ret = regmap_update_bits(aw->regmap, AW_REG_HAGCCFG4, AW_VOL_MASK, vol << 8);
 	if (!ret)
 		ret = regmap_read(aw->regmap, AW_REG_HAGCCFG4, &val);
@@ -225,6 +314,18 @@ static int aw88258_calibrate_sense(struct aw88258 *aw)
 	voltage_dev = sign_extend32(FIELD_GET(AW_EF_SENSE_MASK, v), 9);
 	return regmap_write(aw->regmap, AW_REG_VTMCTRL3,
 			    AW_SENSE_UNITY * (1000 + current_dev) / (1000 + voltage_dev));
+}
+
+/* Before the first look at the battery the peak current of the capped profile holds. */
+static int aw88258_apply_ipeak(struct aw88258 *aw)
+{
+	unsigned int ipeak = aw->monitor.now.ipeak;
+
+	if (!ipeak)
+		return 0;
+	if (!aw->protected)
+		ipeak = min(ipeak, AW_BST_IPEAK_MAX);
+	return regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_BST_IPEAK_MASK, ipeak);
 }
 
 static unsigned int aw88258_chsel(struct aw88258 *aw)
@@ -388,6 +489,164 @@ static int aw88258_update_volume(struct aw88258 *aw)
 	return 1;
 }
 
+/* Battery and temperature */
+
+static int aw88258_parse_table(const struct firmware *fw,
+			       const struct aw88258_monitor_table *table,
+			       struct aw88258_level *levels, unsigned int *levels_count)
+{
+	u32 count = le32_to_cpu(table->count), offset = le32_to_cpu(table->offset), i;
+	const struct aw88258_monitor_entry *entry = (const void *)(fw->data + offset);
+
+	if (le32_to_cpu(table->enable) != 1 || le32_to_cpu(table->alpha) != AW_MONITOR_ALPHA ||
+	    le32_to_cpu(table->size) != sizeof(*entry) || !count || count > AW_MONITOR_LEVELS ||
+	    !IS_ALIGNED(offset, sizeof(u32)) || offset > fw->size ||
+	    fw->size - offset < count * sizeof(*entry))
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		unsigned int volume = le16_to_cpu(entry[i].volume);
+
+		levels[i] = (struct aw88258_level) {
+			.min = (s16)le16_to_cpu(entry[i].min),
+			.max = (s16)le16_to_cpu(entry[i].max),
+			.ipeak = le16_to_cpu(entry[i].ipeak),
+			.steps = (volume >> 4) * 12 + (volume & 0xf),
+			.headroom = (s32)le32_to_cpu(entry[i].headroom),
+		};
+		/* from good to bad, and no value that would raise anything */
+		if (levels[i].min > levels[i].max || (i && levels[i].max >= levels[i - 1].min) ||
+		    !levels[i].ipeak || levels[i].ipeak > AW_BST_IPEAK_TABLE_MAX ||
+		    volume > AW_VOL_MUTE || (volume & 0xf) >= 12 || levels[i].headroom > 0)
+			return -EINVAL;
+	}
+	*levels_count = count;
+	return 0;
+}
+
+static int aw88258_parse_monitor(struct aw88258_monitor *monitor, const struct firmware *fw)
+{
+	const struct aw88258_monitor_file *file = (const void *)fw->data;
+	u32 sum = 0;
+	size_t i;
+	int ret;
+
+	if (fw->size < sizeof(*file) || le32_to_cpu(file->version) != AW_MONITOR_VERSION)
+		return -EINVAL;
+	for (i = sizeof(file->checksum); i < fw->size; i++)
+		sum += fw->data[i];
+	monitor->interval_ms = le32_to_cpu(file->interval);
+	monitor->samples = le32_to_cpu(file->samples);
+	/* Limits that are switched off in part are none. */
+	if (sum != le32_to_cpu(file->checksum) || le32_to_cpu(file->enable) != 1 ||
+	    le32_to_cpu(file->use_ipeak) != 1 || le32_to_cpu(file->use_volume) != 1 ||
+	    le32_to_cpu(file->use_headroom) != 1 || !monitor->interval_ms ||
+	    monitor->interval_ms > 60 * MSEC_PER_SEC ||
+	    monitor->samples <= 0 || monitor->samples > 60)
+		return -EINVAL;
+
+	ret = aw88258_parse_table(fw, &file->battery, monitor->battery, &monitor->batteries);
+	if (ret)
+		return ret;
+	return aw88258_parse_table(fw, &file->temperature, monitor->temperature,
+				   &monitor->temperatures);
+}
+
+/* The file may appear long after the driver: try again with each stream. */
+static void aw88258_load_monitor(struct aw88258 *aw)
+{
+	struct aw88258_monitor *monitor = &aw->monitor;
+	const struct firmware *fw;
+
+	if (monitor->file == AW88258_FILE_VALID)
+		return;
+	if (firmware_request_nowarn(&fw, AW_MONITOR_FILE, aw->dev)) {
+		monitor->file = AW88258_FILE_MISSING;
+	} else {
+		monitor->file = aw88258_parse_monitor(monitor, fw) ? AW88258_FILE_INVALID :
+								     AW88258_FILE_VALID;
+		release_firmware(fw);
+	}
+	if (monitor->file != AW88258_FILE_VALID && !monitor->reported) {
+		dev_warn(aw->dev, "no limits for battery and cold: %s %s\n", AW_MONITOR_FILE,
+			 monitor->file == AW88258_FILE_MISSING ? "missing" : "invalid");
+		monitor->reported = true;
+	}
+}
+
+static const struct aw88258_level *aw88258_find_level(const struct aw88258_level *levels,
+						      unsigned int count, int value,
+						      const struct aw88258_level *last)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		if (value >= levels[i].min && (!last || value <= levels[i].max))
+			return &levels[i];
+	return last ?: &levels[count - 1];
+}
+
+/* Take over new mean values. */
+static void aw88258_monitor_set(struct aw88258 *aw, int mv, int celsius)
+{
+	struct aw88258_monitor *monitor = &aw->monitor;
+	const struct aw88258_level *a, *b;
+	struct aw88258_level old = monitor->now;
+
+	monitor->mv = mv;
+	monitor->celsius = celsius;
+	a = aw88258_find_level(monitor->battery, monitor->batteries, mv,
+			       monitor->fresh ? NULL : monitor->by_battery);
+	b = aw88258_find_level(monitor->temperature, monitor->temperatures, celsius,
+			       monitor->fresh ? NULL : monitor->by_temperature);
+	if (monitor->fresh)
+		monitor->fresh--;
+	monitor->by_battery = a;
+	monitor->by_temperature = b;
+	monitor->now.ipeak = min(a->ipeak, b->ipeak);
+	monitor->now.steps = max(a->steps, b->steps);
+	monitor->now.headroom = min(a->headroom, b->headroom);
+
+	if (monitor->now.ipeak != old.ipeak) {
+		int ret = aw88258_apply_ipeak(aw);
+
+		/* While it is off, the next start does this again. */
+		if (ret && aw->running) {
+			aw88258_lose(aw, ret);
+			return;
+		}
+	}
+	if (monitor->now.steps != old.steps)
+		aw88258_update_volume(aw);
+}
+
+/* Called with every poll while the amplifier plays; the values need its converter. */
+static void aw88258_monitor_poll(struct aw88258 *aw)
+{
+	struct aw88258_monitor *monitor = &aw->monitor;
+	unsigned int battery, temperature;
+	ktime_t now = ktime_get();
+
+	if (monitor->file != AW88258_FILE_VALID ||
+	    (!monitor->fresh && ktime_before(now, monitor->next)))
+		return;
+	if (regmap_read(aw->regmap, AW_REG_VBAT, &battery) ||
+	    regmap_read(aw->regmap, AW_REG_TEMP, &temperature))
+		return;
+
+	monitor->next = ktime_add_ms(now, monitor->interval_ms);
+	monitor->sum_mv += aw88258_millivolt(battery);
+	monitor->sum_celsius += aw88258_celsius(temperature);
+	monitor->count++;
+	if (!monitor->fresh && monitor->count < monitor->samples)
+		return;
+	aw88258_monitor_set(aw, monitor->sum_mv / monitor->count,
+			    monitor->sum_celsius / monitor->count);
+	monitor->count = 0;
+	monitor->sum_mv = 0;
+	monitor->sum_celsius = 0;
+}
+
 static int aw88258_apply_format(struct aw88258 *aw)
 {
 	int ret;
@@ -400,6 +659,11 @@ static int aw88258_apply_format(struct aw88258 *aw)
 	return regmap_update_bits(aw->regmap, AW_REG_PLLCTRL1, AW_CCO_MUX, aw->pllctrl1);
 }
 
+/*
+ * After a pause battery and temperature may be anything: the first sample
+ * counts at once, and so does the second in case the converter was not ready
+ * for the first. Until then the last limits hold.
+ */
 static int aw88258_start(struct aw88258 *aw)
 {
 	unsigned int sysst = 0;
@@ -419,7 +683,10 @@ static int aw88258_start(struct aw88258 *aw)
 
 	regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_HMUTE, AW_HMUTE);
 	aw88258_apply_sense(aw);
-	ret = regmap_update_bits(aw->regmap, AW_REG_I2SCTRL, AW_CHSEL_MASK, aw88258_chsel(aw));
+	ret = aw88258_apply_ipeak(aw);
+	if (!ret)
+		ret = regmap_update_bits(aw->regmap, AW_REG_I2SCTRL, AW_CHSEL_MASK,
+					 aw88258_chsel(aw));
 	if (!ret)
 		ret = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL, AW_PWDN, 0);
 	if (ret) {
@@ -459,7 +726,11 @@ static int aw88258_start(struct aw88258 *aw)
 	aw->lost = false;
 	aw->bus_error = 0;
 	aw->bus_failures = 0;
-	aw88258_poll(aw, AW_FAULT_POLL_MS);
+	aw->monitor.fresh = 2;
+	aw->monitor.count = 0;
+	aw->monitor.sum_mv = 0;
+	aw->monitor.sum_celsius = 0;
+	aw88258_poll(aw, AW_FIRST_POLL_MS);
 	return 0;
 }
 
@@ -547,6 +818,7 @@ static void aw88258_fault_work(struct work_struct *work)
 		aw88258_stop(aw);
 		goto out;
 	}
+	aw88258_monitor_poll(aw);
 poll:
 	aw88258_poll(aw, AW_FAULT_POLL_MS);
 out:
@@ -614,6 +886,7 @@ static int aw88258_hw_params(struct snd_pcm_substream *substream,
 	 */
 	if (!aw->profile_loaded && aw88258_load_profile(aw))
 		dev_warn(aw->dev, "no profile: amplifier stays powered down\n");
+	aw88258_load_monitor(aw);
 	aw->i2sctrl = FIELD_PREP(AW_I2SFS_MASK, fs) | FIELD_PREP(AW_I2SBCK_MASK, bck) |
 		      FIELD_PREP(AW_I2SSR_MASK, sr);
 	/* vendor: CCO_MUX 0 for 8/16/32 kHz, 1 otherwise */
@@ -711,7 +984,7 @@ static int aw88258_vol_limit_get(struct snd_kcontrol *kc, struct snd_ctl_elem_va
 {
 	struct aw88258 *aw = snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
 
-	uc->value.integer.value[0] = aw->vol_limit;
+	uc->value.integer.value[0] = aw88258_limit(aw);
 	return 0;
 }
 
@@ -833,6 +1106,25 @@ int aw88258_set_volume_limit(struct snd_soc_component *component, unsigned int l
 }
 EXPORT_SYMBOL_GPL(aw88258_set_volume_limit);
 
+/* What battery and temperature take away now. The tables are loaded with the first stream. */
+int aw88258_get_reduction(struct snd_soc_component *component,
+			  struct aw88258_reduction *reduction)
+{
+	struct aw88258 *aw;
+
+	if (component->driver != &aw88258_component)
+		return -ENODEV;
+
+	aw = snd_soc_component_get_drvdata(component);
+	mutex_lock(&aw->lock);
+	reduction->file = aw->monitor.file;
+	reduction->steps = aw->monitor.now.steps;
+	reduction->headroom = aw->monitor.now.headroom;
+	mutex_unlock(&aw->lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(aw88258_get_reduction);
+
 /*
  * The stream comes from a protection of the speaker. Play its left slot,
  * whatever "Amp Channel" says: the protection mixes the channels itself and
@@ -853,6 +1145,8 @@ int aw88258_set_protected(struct snd_soc_component *component, bool on)
 		aw->protected = on;
 		ret = regmap_update_bits(aw->regmap, AW_REG_I2SCTRL, AW_CHSEL_MASK,
 					 aw88258_chsel(aw));
+		if (!ret)
+			ret = aw88258_apply_ipeak(aw);
 		if (ret && aw->running)
 			aw88258_lose(aw, ret);
 	}
@@ -895,7 +1189,7 @@ static int aw88258_status_show(struct seq_file *s, void *data)
 	seq_printf(s, "profile %s, running %d, fault %d, lost %d, switch %d, volume step %u (-%u.%u dB), limit %u\n",
 		   aw->profile_loaded ? "loaded" : "not loaded", aw->running, aw->fault, aw->lost,
 		   aw->spk_switch, aw->vol, (AW_MAX_ATTEN_HALF_DB - aw->vol) / 2,
-		   (AW_MAX_ATTEN_HALF_DB - aw->vol) % 2 ? 5 : 0, aw->vol_limit);
+		   (AW_MAX_ATTEN_HALF_DB - aw->vol) % 2 ? 5 : 0, aw88258_limit(aw));
 	seq_printf(s, "status read errors %u, last at %lld ms, now %d, last SYSST 0x%04x\n",
 		   aw->bus_errors, ktime_to_ms(aw->bus_error_time), aw->bus_error,
 		   aw->last_sysst);
@@ -905,11 +1199,15 @@ static int aw88258_status_show(struct seq_file *s, void *data)
 		else
 			seq_printf(s, "0x%02x %-9s 0x%04x\n", regs[i].reg, regs[i].name, v);
 	}
-	/* vendor monitor conversions: VBAT mV = raw * 6025 / 1023, TEMP = signed 10 bit in C */
+	seq_printf(s, "limits for battery and cold: %s, %d mV, %d C, -%u.%u dB, headroom %d mdB\n",
+		   aw->monitor.file == AW88258_FILE_VALID ? "loaded" : "none", aw->monitor.mv,
+		   aw->monitor.celsius, aw->monitor.now.steps / 2,
+		   aw->monitor.now.steps % 2 ? 5 : 0,
+		   (int)((s64)aw->monitor.now.headroom * 1000 >> 20));
 	if (!regmap_read(aw->regmap, AW_REG_VBAT, &v))
-		seq_printf(s, "VBAT %u mV\n", (v & 0x3ff) * 6025 / 1023);
+		seq_printf(s, "VBAT %d mV\n", aw88258_millivolt(v));
 	if (!regmap_read(aw->regmap, AW_REG_TEMP, &v))
-		seq_printf(s, "TEMP %d C\n", sign_extend32(v & 0x3ff, 9));
+		seq_printf(s, "TEMP %d C\n", aw88258_celsius(v));
 	mutex_unlock(&aw->lock);
 	return 0;
 }
@@ -965,7 +1263,7 @@ static int aw88258_probe(struct i2c_client *i2c)
 		goto err_reset;
 
 	aw->debugfs = debugfs_create_file(dev_name(dev), 0444, NULL, aw, &aw88258_status_fops);
-	dev_info(dev, "AW88258 (ID 0x%04x), muted; no DSP speaker protection\n", id);
+	dev_info(dev, "AW88258 (ID 0x%04x), muted\n", id);
 	return 0;
 
 err_reset:
