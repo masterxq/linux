@@ -30,6 +30,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
+#include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -67,6 +68,15 @@ static_assert(SPK_FRAMES * SPK_FRAME <= MT6785_DSP_RING_BYTES);
  * takes a block of 0x2d8 bytes or less for a broken one and stops.
  */
 #define SPK_PROCESS_BYTES	0x2e0
+
+/*
+ * What the library adds to SPK_START_FRAMES from VUL4 to DL4, in frames,
+ * measured by the position of known noise in both rings. The first part is its
+ * look-ahead, the second the time it takes for a block, by which the firmware
+ * starts DL4 later. Both are properties of the tuning.
+ */
+#define SPK_DELAY_MUSIC		(1441 + 400)
+#define SPK_DELAY_VOICE		(486 + 228)
 
 #define SPK_CHECK_MS		500
 #define SPK_FIRST_CHECK_MS	100
@@ -857,14 +867,6 @@ static const struct snd_soc_dapm_route spk_routes[] = {
 
 /* Front ends that touch this path */
 
-/* Frames between DL1 and the speaker that the position of DL1 does not cover */
-static snd_pcm_sframes_t spk_delay(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
-{
-	enum spk_state state = READ_ONCE(spk_of(snd_soc_dai_get_drvdata(dai))->state);
-
-	return state == SPK_UNPROTECTED || state == SPK_PROTECTED ? SPK_START_FRAMES : 0;
-}
-
 static int spk_capture_startup(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 {
 	struct mt6785_afe_spk *spk = spk_of(snd_soc_dai_get_drvdata(dai));
@@ -907,6 +909,21 @@ const struct snd_soc_dai_ops mt6785_afe_fe_ops = {
 	.prepare	= mtk_afe_fe_prepare,
 	.trigger	= spk_fe_trigger,
 };
+
+/* What the firmware adds to the way of DL1, for the synchronisation with a picture */
+static snd_pcm_sframes_t spk_delay(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	struct mt6785_afe_spk *spk = spk_of(snd_soc_dai_get_drvdata(dai));
+	enum spk_state state = READ_ONCE(spk->state);
+	unsigned int frames = SPK_START_FRAMES;
+
+	if (state != SPK_UNPROTECTED && state != SPK_PROTECTED)
+		return 0;
+	if (READ_ONCE(spk->sense))
+		frames += READ_ONCE(spk->run_mode) == SPK_MODE_CALL ? SPK_DELAY_VOICE :
+								     SPK_DELAY_MUSIC;
+	return mult_frac(frames, substream->runtime->rate, SPK_RATE);
+}
 
 const struct snd_soc_dai_ops mt6785_afe_spk_dl_ops = {
 	.startup	= mtk_afe_fe_startup,
