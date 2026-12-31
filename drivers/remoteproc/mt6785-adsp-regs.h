@@ -23,6 +23,9 @@
 #define MT6785_ADSP_SPM_RESOURCES	GENMASK(3, 0)
 #define MT6785_ADSP_SPM_ACK		0x004c
 #define MT6785_ADSP_SPM_ACK_DDR		BIT(4)
+/* Two request bits per semaphore, core and host; the first guards AFE registers. */
+#define MT6785_ADSP_SEMAPHORE		0x0058
+#define MT6785_ADSP_SEM_AFE_HOST	BIT(1)
 #define MT6785_ADSP_SPM_WAKE		0x005c
 #define MT6785_ADSP_SPM_WAKE_EN		BIT(0)
 #define MT6785_ADSP_WDT		0x007c
@@ -49,6 +52,9 @@
 #define MT6785_ADSP_STATUS_SUSPENDED	1
 #define MT6785_ADSP_RX_END_OFFSET	0x0280
 #define MT6785_ADSP_IPI_BYTES		288
+#define MT6785_ADSP_IPI_LOG_ENABLE	2
+#define MT6785_ADSP_IPI_LOG_INIT	4
+#define MT6785_ADSP_IPI_AUDIO		9
 #define MT6785_ADSP_IPI_READY		13
 #define MT6785_ADSP_IPI_SUSPEND		21
 #define MT6785_ADSP_CORE_ID		0
@@ -58,6 +64,18 @@
 /* Core addresses of the TCMs; the core leaves reset at the start of the ITCM. */
 #define MT6785_ADSP_ITCM_DA		0x4ffe0000
 #define MT6785_ADSP_DTCM_DA		0x4ffb0000
+
+/* Areas at the end of the shared memory: log, debug data, crash record. */
+#define MT6785_ADSP_LOG_BYTES		0x80000
+#define MT6785_ADSP_LOG_MAGIC		0x504c5402
+#define MT6785_ADSP_LOG_INFO		0x80
+#define MT6785_ADSP_LOG_WRITE_POS	(MT6785_ADSP_LOG_INFO + 0x80)
+#define MT6785_ADSP_LOG_TEXT		(MT6785_ADSP_LOG_INFO + 0x100)
+#define MT6785_ADSP_DEBUG_OFFSET	MT6785_ADSP_LOG_BYTES
+#define MT6785_ADSP_DEBUG_BYTES		0x80000
+#define MT6785_ADSP_CRASH_OFFSET	(MT6785_ADSP_DEBUG_OFFSET + MT6785_ADSP_DEBUG_BYTES)
+#define MT6785_ADSP_CRASH_BYTES		0x400
+#define MT6785_ADSP_TAIL_BYTES		(MT6785_ADSP_CRASH_OFFSET + 0x1000)
 
 /* Shared DTCM window used by the voice processing firmware. */
 #define MT6785_VOICE_MBOX_OFFSET	0x6000

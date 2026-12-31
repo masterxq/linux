@@ -30,9 +30,29 @@ struct mt6785_adsp_voice_stream {
 	u32 render_frames;
 };
 
+/**
+ * struct mt6785_adsp_client_ops - callbacks of the user of the audio tasks
+ * @message: the core sent a message; the buffer is only valid during the call
+ * @crashed: the watchdog of the core fired
+ *
+ * Both run in interrupt context.
+ */
+struct mt6785_adsp_client_ops {
+	void (*message)(void *priv, const void *msg, size_t len);
+	void (*crashed)(void *priv);
+};
+
 #if IS_ENABLED(CONFIG_MT6785_ADSP)
 struct mt6785_adsp *mt6785_adsp_get(struct device_node *np);
 void mt6785_adsp_put(struct mt6785_adsp *dsp);
+int mt6785_adsp_set_client(struct mt6785_adsp *dsp, const struct mt6785_adsp_client_ops *ops,
+			   void *priv);
+int mt6785_adsp_request(struct mt6785_adsp *dsp, u32 *boots);
+void mt6785_adsp_release(struct mt6785_adsp *dsp, bool failed);
+int mt6785_adsp_audio_message(struct mt6785_adsp *dsp, const void *msg, size_t len);
+void *mt6785_adsp_shared_memory(struct mt6785_adsp *dsp, dma_addr_t *addr, size_t *size);
+void mt6785_adsp_lock_registers(struct mt6785_adsp *dsp, unsigned long *flags);
+void mt6785_adsp_unlock_registers(struct mt6785_adsp *dsp, unsigned long flags);
 int mt6785_adsp_voice_open(struct mt6785_adsp *dsp);
 void mt6785_adsp_voice_close(struct mt6785_adsp *dsp);
 int mt6785_adsp_voice_start(struct mt6785_adsp *dsp,
@@ -48,6 +68,34 @@ static inline struct mt6785_adsp *mt6785_adsp_get(struct device_node *np)
 }
 
 static inline void mt6785_adsp_put(struct mt6785_adsp *dsp) { }
+
+static inline int mt6785_adsp_set_client(struct mt6785_adsp *dsp,
+					 const struct mt6785_adsp_client_ops *ops, void *priv)
+{
+	return -ENODEV;
+}
+
+static inline int mt6785_adsp_request(struct mt6785_adsp *dsp, u32 *boots)
+{
+	return -ENODEV;
+}
+
+static inline void mt6785_adsp_release(struct mt6785_adsp *dsp, bool failed) { }
+
+static inline int mt6785_adsp_audio_message(struct mt6785_adsp *dsp, const void *msg, size_t len)
+{
+	return -ENODEV;
+}
+
+static inline void *mt6785_adsp_shared_memory(struct mt6785_adsp *dsp, dma_addr_t *addr,
+					      size_t *size)
+{
+	return NULL;
+}
+
+static inline void mt6785_adsp_lock_registers(struct mt6785_adsp *dsp, unsigned long *flags) { }
+
+static inline void mt6785_adsp_unlock_registers(struct mt6785_adsp *dsp, unsigned long flags) { }
 
 static inline int mt6785_adsp_voice_open(struct mt6785_adsp *dsp)
 {
