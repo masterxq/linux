@@ -2,25 +2,45 @@
 // Copyright (c) 2012-2017, The Linux Foundation. All rights reserved.
 // Copyright (c) 2020, Stephan Gerhold
 
+#include <linux/cleanup.h>
 #include <linux/device.h>
+#include <linux/firmware.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include "q6afe.h"
 #include "q6cvp.h"
 #include "q6cvs.h"
 #include "q6mvm.h"
+#include "q6voice-cal.h"
 #include "q6voice-common.h"
 
 #define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS		0x00010F71
+#define VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS_V2		0x00010F89
+#define VSS_IVOCPROC_TOPOLOGY_ID_TX_DM_FLUENCE		0x00010F72
 #define VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT		0x00010F77
+
+/*
+ * Userspace switches the output and its port one after the other. Wait for
+ * both before a running call gets another calibration.
+ */
+#define Q6VOICE_RETUNE_DELAY_MS		500
+
+struct q6voice_tuning {
+	unsigned int settings[Q6VOICE_NUM_SETTINGS];
+};
 
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
 	unsigned int started;
 	/* the vocproc is attached to the ports and the voice session runs */
 	bool active;
+	/* what the running vocproc was asked for, and its calibration if any */
+	struct q6voice_tuning tuning;
+	const struct firmware *cal_fw;
+	struct q6voice_cal cal;
 };
 
 struct q6voice_path {
@@ -32,11 +52,19 @@ struct q6voice_path {
 	/* Serialize access to voice path session */
 	struct mutex lock;
 	struct q6voice_path_runtime *runtime;
+	struct delayed_work retune_work;
 };
 
 struct q6voice {
 	struct device *dev;
 	bool cvd_v2_3;
+	/* Directory of the calibration files, NULL if there are none */
+	const char *cal_path;
+	q6voice_port_format_fn port_format;
+	void *port_format_priv;
+	/* Protects the settings, taken inside the lock of a path */
+	struct mutex settings_lock;
+	struct q6voice_tuning tuning;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
 
@@ -101,32 +129,213 @@ static struct q6voice_session *q6voice_create_default_cvp(struct q6voice_path *p
 				    cfg.tx_topo, cfg.rx_topo);
 }
 
-/*
- * The vocproc (CVP session) is created for a fixed pair of AFE ports. It is
- * created whenever the path starts and released whenever it stops, so that a
- * path started again after a port change uses the current ports.
- */
-static int q6voice_path_start(struct q6voice_path *p)
+static const char * const q6voice_output_names[] = {
+	[Q6VOICE_OUTPUT_EARPIECE] = "earpiece",
+	[Q6VOICE_OUTPUT_SPEAKER] = "speaker",
+	[Q6VOICE_OUTPUT_HEADPHONES] = "headphones",
+	[Q6VOICE_OUTPUT_HEADSET] = "headset",
+	[Q6VOICE_OUTPUT_BLUETOOTH] = "bluetooth",
+};
+
+static const char * const q6voice_band_names[] = {
+	[Q6VOICE_BAND_NARROW] = "nb",
+	[Q6VOICE_BAND_WIDE] = "wb",
+};
+
+/* The current settings, without differences that do not matter */
+static void q6voice_get_tuning(struct q6voice *v, struct q6voice_tuning *t)
+{
+	mutex_lock(&v->settings_lock);
+	*t = v->tuning;
+	mutex_unlock(&v->settings_lock);
+
+	switch (t->settings[Q6VOICE_OUTPUT]) {
+	case Q6VOICE_OUTPUT_NONE:
+		memset(t, 0, sizeof(*t));
+		break;
+	case Q6VOICE_OUTPUT_HEADSET:
+	case Q6VOICE_OUTPUT_BLUETOOTH:
+		/* These have a single microphone of their own */
+		t->settings[Q6VOICE_MICROPHONES] = Q6VOICE_MICROPHONES_ONE;
+		break;
+	}
+}
+
+static void q6voice_put_cal(struct q6voice_path_runtime *rt)
+{
+	release_firmware(rt->cal_fw);
+	rt->cal_fw = NULL;
+}
+
+static int q6voice_load_cal(struct q6voice_path *p, unsigned int num_mics)
 {
 	struct q6voice_path_runtime *rt = p->runtime;
+	const unsigned int *settings = rt->tuning.settings;
 	struct device *dev = p->v->dev;
-	struct q6voice_session *mvm, *cvp;
+	const struct firmware *fw;
 	int ret;
 
-	dev_dbg(dev, "start path %d: tx port %d, rx port %d\n",
-		p->type, p->tx_port, p->rx_port);
+	char *name __free(kfree) =
+		kasprintf(GFP_KERNEL, "%s/%s-%umic-%s.bin", p->v->cal_path,
+			  q6voice_output_names[settings[Q6VOICE_OUTPUT]],
+			  num_mics,
+			  q6voice_band_names[settings[Q6VOICE_BAND]]);
+	if (!name)
+		return -ENOMEM;
 
-	mvm = rt->sessions[Q6VOICE_SERVICE_MVM];
-	if (!mvm) {
-		mvm = q6mvm_session_create(p->type);
-		if (IS_ERR(mvm))
-			return PTR_ERR(mvm);
-		rt->sessions[Q6VOICE_SERVICE_MVM] = mvm;
+	/* Never wait for userspace here, the call is starting */
+	ret = request_firmware_direct(&fw, name, dev);
+	if (ret) {
+		dev_warn(dev, "path %d: calibration %s not loaded: %d\n",
+			 p->type, name, ret);
+		return ret;
 	}
 
-	cvp = q6voice_create_default_cvp(p);
-	if (IS_ERR(cvp))
-		return PTR_ERR(cvp);
+	ret = q6voice_cal_init(&rt->cal, fw->data, fw->size);
+	if (ret) {
+		dev_warn(dev, "path %d: calibration %s (%zu bytes) is invalid\n",
+			 p->type, name, fw->size);
+		release_firmware(fw);
+		return ret;
+	}
+
+	dev_dbg(dev, "path %d: calibration %s has %u parameters\n",
+		p->type, name, rt->cal.num_params);
+	rt->cal_fw = fw;
+
+	return 0;
+}
+
+/*
+ * A module that refuses a parameter keeps its default, that is no reason to
+ * give up on the others. No answer at all is.
+ */
+static int q6voice_send_cal(struct q6voice_path *p, struct q6voice_session *cvp)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	struct q6voice_cal_iter iter = {};
+	struct q6voice_cal_param param;
+	unsigned int accepted = 0;
+	int ret;
+
+	while (q6voice_cal_next(&rt->cal, &iter, &param)) {
+		ret = q6cvp_set_param(cvp, param.module_id, param.param_id,
+				      param.data, param.size);
+		if (!ret)
+			accepted++;
+		else if (ret != -EIO)
+			return ret;
+	}
+
+	dev_dbg(p->v->dev, "path %d: DSP took %u of %u parameters\n",
+		p->type, accepted, rt->cal.num_params);
+
+	return accepted ? 0 : -EIO;
+}
+
+static int q6voice_port_format(struct q6voice_path *p, int port,
+			       unsigned int *rate, unsigned int *channels)
+{
+	struct q6voice *v = p->v;
+	int ret = -ENODEV;
+
+	*rate = 48000;
+	*channels = 2;
+
+	if (v->port_format)
+		ret = v->port_format(v->port_format_priv, port, rate, channels);
+	if (ret)
+		dev_dbg(v->dev, "path %d: format of port %d unknown: %d\n",
+			p->type, port, ret);
+
+	return ret;
+}
+
+static void q6voice_init_format(struct q6cvp_format *fmt, unsigned int rate,
+				unsigned int channels)
+{
+	fmt->rate = rate;
+	if (channels < 2) {
+		fmt->num_channels = 1;
+		fmt->channel_map[0] = Q6CVP_CHANNEL_FC;
+	} else {
+		fmt->num_channels = 2;
+		fmt->channel_map[0] = Q6CVP_CHANNEL_FL;
+		fmt->channel_map[1] = Q6CVP_CHANNEL_FR;
+	}
+}
+
+/*
+ * The vocproc with a calibration and the topology that belongs to it. The RX
+ * port serves as echo reference: with the internal one the echo canceller of
+ * these topologies gets no reference signal.
+ */
+static struct q6voice_session *
+q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics)
+{
+	struct q6cvp_config cfg = {
+		.tx_port = q6afe_get_port_id(p->tx_port),
+		.rx_port = q6afe_get_port_id(p->rx_port),
+		.tx_topo = num_mics == 2 ? VSS_IVOCPROC_TOPOLOGY_ID_TX_DM_FLUENCE
+					 : VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS_V2,
+		.rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT,
+		.ec_ref = true,
+	};
+	struct device *dev = p->v->dev;
+	struct q6voice_session *cvp;
+	unsigned int rate, channels;
+	int ret;
+
+	ret = q6voice_load_cal(p, num_mics);
+	if (ret)
+		return ERR_PTR(ret);
+
+	q6voice_port_format(p, p->tx_port, &rate, &channels);
+	q6voice_init_format(&cfg.tx, rate, num_mics);
+	q6voice_port_format(p, p->rx_port, &rate, &channels);
+	q6voice_init_format(&cfg.rx, rate, channels);
+
+	dev_dbg(dev, "path %d: tx port %#x topology %#x %u Hz %u ch, rx port %#x topology %#x %u Hz %u ch\n",
+		p->type, cfg.tx_port, cfg.tx_topo, cfg.tx.rate,
+		cfg.tx.num_channels, cfg.rx_port, cfg.rx_topo, cfg.rx.rate,
+		cfg.rx.num_channels);
+
+	cvp = session_create_v3(p->type, &cfg);
+	if (IS_ERR(cvp)) {
+		dev_warn(dev, "path %d: no vocproc with topology %#x: %pe\n",
+			 p->type, cfg.tx_topo, cvp);
+		goto put_cal;
+	}
+
+	if (cfg.rx.num_channels == 2) {
+		/* When refused, the call may be on one side only */
+		ret = q6cvp_send_rx_mixer(cvp, &cfg.rx);
+		if (ret && ret != -EIO)
+			goto release;
+	}
+
+	ret = q6voice_send_cal(p, cvp);
+	if (ret)
+		goto release;
+
+	return cvp;
+
+release:
+	dev_warn(dev, "path %d: calibration failed: %d\n", p->type, ret);
+	q6voice_session_release(cvp);
+	cvp = ERR_PTR(ret);
+put_cal:
+	q6voice_put_cal(p->runtime);
+	return cvp;
+}
+
+/* Run the voice session with @cvp, release it on failure */
+static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	struct q6voice_session *mvm = rt->sessions[Q6VOICE_SERVICE_MVM];
+	struct device *dev = p->v->dev;
+	int ret;
 
 	ret = q6cvp_enable(cvp, true);
 	if (ret) {
@@ -158,6 +367,87 @@ disable:
 release:
 	q6voice_session_release(cvp);
 	return ret;
+}
+
+/*
+ * The file and the topology always change together. Without a second channel
+ * on the port, without the file or when the DSP refuses it, one microphone
+ * has to do.
+ */
+static int q6voice_path_start_tuned(struct q6voice_path *p)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	const unsigned int *settings = rt->tuning.settings;
+	unsigned int num_mics = 1, rate, channels;
+	struct device *dev = p->v->dev;
+	struct q6voice_session *cvp;
+	int ret;
+
+	if (settings[Q6VOICE_MICROPHONES] == Q6VOICE_MICROPHONES_TWO) {
+		if (q6voice_port_format(p, p->tx_port, &rate, &channels) ||
+		    channels == 2)
+			num_mics = 2;
+		else
+			dev_warn(dev, "path %d: port %d has %u channel(s), using one microphone\n",
+				 p->type, p->tx_port, channels);
+	}
+
+	do {
+		cvp = q6voice_create_tuned_cvp(p, num_mics);
+		if (IS_ERR(cvp)) {
+			ret = PTR_ERR(cvp);
+			continue;
+		}
+
+		ret = q6voice_path_run(p, cvp);
+		if (!ret) {
+			dev_info(dev, "path %d: calibrated for %s, %u microphone(s), %s\n",
+				 p->type,
+				 q6voice_output_names[settings[Q6VOICE_OUTPUT]],
+				 num_mics,
+				 q6voice_band_names[settings[Q6VOICE_BAND]]);
+			return 0;
+		}
+		q6voice_put_cal(rt);
+	} while (--num_mics);
+
+	dev_warn(dev, "path %d: running without calibration\n", p->type);
+
+	return ret;
+}
+
+/*
+ * The vocproc (CVP session) is created for a fixed pair of AFE ports. It is
+ * created whenever the path starts and released whenever it stops, so that a
+ * path started again after a port change uses the current ports.
+ */
+static int q6voice_path_start(struct q6voice_path *p)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	struct device *dev = p->v->dev;
+	struct q6voice_session *mvm, *cvp;
+
+	dev_dbg(dev, "start path %d: tx port %d, rx port %d\n",
+		p->type, p->tx_port, p->rx_port);
+
+	mvm = rt->sessions[Q6VOICE_SERVICE_MVM];
+	if (!mvm) {
+		mvm = q6mvm_session_create(p->type);
+		if (IS_ERR(mvm))
+			return PTR_ERR(mvm);
+		rt->sessions[Q6VOICE_SERVICE_MVM] = mvm;
+	}
+
+	q6voice_get_tuning(p->v, &rt->tuning);
+	if (rt->tuning.settings[Q6VOICE_OUTPUT] != Q6VOICE_OUTPUT_NONE &&
+	    !q6voice_path_start_tuned(p))
+		return 0;
+
+	cvp = q6voice_create_default_cvp(p);
+	if (IS_ERR(cvp))
+		return PTR_ERR(cvp);
+
+	return q6voice_path_run(p, cvp);
 }
 
 /*
@@ -236,6 +526,7 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	q6voice_session_release(cvp);
 	rt->sessions[Q6VOICE_SERVICE_CVP] = NULL;
 	rt->active = false;
+	q6voice_put_cal(rt);
 }
 
 static void q6voice_path_destroy(struct q6voice_path *p)
@@ -275,6 +566,35 @@ out:
 }
 EXPORT_SYMBOL_GPL(q6voice_stop);
 
+/*
+ * A calibration belongs to one topology, so a running path gets a new vocproc
+ * for another calibration. Its ports keep running.
+ */
+static void q6voice_retune_work(struct work_struct *work)
+{
+	struct q6voice_path *p = container_of(to_delayed_work(work),
+					      struct q6voice_path, retune_work);
+	struct q6voice_tuning tuning;
+	int ret;
+
+	mutex_lock(&p->lock);
+	if (!p->runtime || !p->runtime->active)
+		goto out;
+
+	q6voice_get_tuning(p->v, &tuning);
+	if (!memcmp(&tuning, &p->runtime->tuning, sizeof(tuning)))
+		goto out;
+
+	dev_dbg(p->v->dev, "path %d: new settings\n", p->type);
+	q6voice_path_stop(p);
+	ret = q6voice_path_start(p);
+	if (ret)
+		dev_err(p->v->dev, "failed to restart path %d: %d\n",
+			p->type, ret);
+out:
+	mutex_unlock(&p->lock);
+}
+
 static void q6voice_free(void *data)
 {
 	struct q6voice *v = data;
@@ -294,11 +614,22 @@ static void q6voice_free(void *data)
 			q6voice_path_destroy(p);
 		}
 		mutex_unlock(&p->lock);
+		cancel_delayed_work_sync(&p->retune_work);
 		mutex_destroy(&p->lock);
 	}
+	mutex_destroy(&v->settings_lock);
 }
 
-struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
+/**
+ * q6voice_create() - Create a q6voice instance
+ * @dev: device of the voice DAIs
+ * @cvd_v2_3: set up the vocproc like for CVD 2.3 also without calibration
+ * @cal_path: firmware directory of the calibration files or NULL
+ *
+ * Return: the instance, freed with @dev, or an error pointer.
+ */
+struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3,
+			       const char *cal_path)
 {
 	struct q6voice *v;
 	enum q6voice_path_type path;
@@ -310,6 +641,9 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 
 	v->dev = dev;
 	v->cvd_v2_3 = cvd_v2_3;
+	v->cal_path = cal_path;
+	v->tuning.settings[Q6VOICE_BAND] = Q6VOICE_BAND_WIDE;
+	mutex_init(&v->settings_lock);
 
 	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path) {
 		struct q6voice_path *p = &v->paths[path];
@@ -319,6 +653,7 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 		p->tx_topo = VSS_IVOCPROC_TOPOLOGY_ID_TX_SM_ECNS;
 		p->rx_topo = VSS_IVOCPROC_TOPOLOGY_ID_RX_DEFAULT;
 		mutex_init(&p->lock);
+		INIT_DELAYED_WORK(&p->retune_work, q6voice_retune_work);
 	}
 
 	ret = devm_add_action(dev, q6voice_free, v);
@@ -328,6 +663,20 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 	return v;
 }
 EXPORT_SYMBOL_GPL(q6voice_create);
+
+/**
+ * q6voice_set_port_format_fn() - Set the source of the port formats
+ * @v: q6voice instance
+ * @fn: function called whenever a calibrated path starts
+ * @priv: passed to @fn
+ */
+void q6voice_set_port_format_fn(struct q6voice *v, q6voice_port_format_fn fn,
+				void *priv)
+{
+	v->port_format_priv = priv;
+	v->port_format = fn;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_port_format_fn);
 
 int q6voice_get_port(struct q6voice *v, enum q6voice_path_type path,
 		     bool capture)
@@ -428,6 +777,58 @@ void q6voice_set_topology(struct q6voice *v, enum q6voice_path_type path,
 		p->rx_topo = topo;
 }
 EXPORT_SYMBOL_GPL(q6voice_set_topology);
+
+bool q6voice_has_calibration(struct q6voice *v)
+{
+	return !!v->cal_path;
+}
+EXPORT_SYMBOL_GPL(q6voice_has_calibration);
+
+unsigned int q6voice_get_setting(struct q6voice *v,
+				 enum q6voice_setting setting)
+{
+	unsigned int value;
+
+	mutex_lock(&v->settings_lock);
+	value = v->tuning.settings[setting];
+	mutex_unlock(&v->settings_lock);
+
+	return value;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_setting);
+
+/**
+ * q6voice_change_setting() - Change what the voice processing is tuned for
+ * @v: q6voice instance
+ * @setting: setting to change
+ * @value: value out of the enum of @setting
+ *
+ * A running call follows shortly after the last change.
+ *
+ * Return: true if the setting changed.
+ */
+bool q6voice_change_setting(struct q6voice *v, enum q6voice_setting setting,
+			    unsigned int value)
+{
+	enum q6voice_path_type path;
+	bool changed;
+
+	mutex_lock(&v->settings_lock);
+	changed = v->tuning.settings[setting] != value;
+	v->tuning.settings[setting] = value;
+	mutex_unlock(&v->settings_lock);
+
+	if (!changed)
+		return false;
+
+	for (path = 0; path < Q6VOICE_PATH_COUNT; ++path)
+		mod_delayed_work(system_dfl_long_wq,
+				 &v->paths[path].retune_work,
+				 msecs_to_jiffies(Q6VOICE_RETUNE_DELAY_MS));
+
+	return true;
+}
+EXPORT_SYMBOL_GPL(q6voice_change_setting);
 
 MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 MODULE_DESCRIPTION("Q6Voice driver");

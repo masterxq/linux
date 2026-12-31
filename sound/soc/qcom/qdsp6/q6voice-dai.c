@@ -5,12 +5,16 @@
 #include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6voice.h>
 #include "q6voice.h"
 
 #define DRV_NAME	"q6voice-dai"
+
+/* Channels a codec can have on its SLIMbus interface, per direction */
+#define SLIM_MAX_PORTS	16
 
 static enum q6voice_path_type q6voice_get_path(unsigned int dai_id)
 {
@@ -332,6 +336,68 @@ static const struct snd_kcontrol_new q6voice_kcontrols[] = {
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode2 RX Topology", VOICEMMODE2, 0, S32_MAX, 0,
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
+};
+
+static const char * const q6voice_output_text[] = {
+	[Q6VOICE_OUTPUT_NONE] = "None",
+	[Q6VOICE_OUTPUT_EARPIECE] = "Earpiece",
+	[Q6VOICE_OUTPUT_SPEAKER] = "Speaker",
+	[Q6VOICE_OUTPUT_HEADPHONES] = "Headphones",
+	[Q6VOICE_OUTPUT_HEADSET] = "Headset",
+	[Q6VOICE_OUTPUT_BLUETOOTH] = "Bluetooth",
+};
+
+static const char * const q6voice_microphones_text[] = {
+	[Q6VOICE_MICROPHONES_ONE] = "One",
+	[Q6VOICE_MICROPHONES_TWO] = "Two",
+};
+
+static const char * const q6voice_band_text[] = {
+	[Q6VOICE_BAND_NARROW] = "Narrow",
+	[Q6VOICE_BAND_WIDE] = "Wide",
+};
+
+static SOC_ENUM_SINGLE_DECL(q6voice_output_enum, Q6VOICE_OUTPUT, 0,
+			    q6voice_output_text);
+static SOC_ENUM_SINGLE_DECL(q6voice_microphones_enum, Q6VOICE_MICROPHONES, 0,
+			    q6voice_microphones_text);
+static SOC_ENUM_SINGLE_DECL(q6voice_band_enum, Q6VOICE_BAND, 0,
+			    q6voice_band_text);
+
+static int q6voice_get_setting_kctrl(struct snd_kcontrol *kcontrol,
+				     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.enumerated.item[0] = q6voice_get_setting(v, e->reg);
+
+	return 0;
+}
+
+static int q6voice_put_setting_kctrl(struct snd_kcontrol *kcontrol,
+				     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	unsigned int item = ucontrol->value.enumerated.item[0];
+
+	if (item >= e->items)
+		return -EINVAL;
+
+	return q6voice_change_setting(v, e->reg, item);
+}
+
+/* Only with calibration files */
+static const struct snd_kcontrol_new q6voice_tuning_controls[] = {
+	SOC_ENUM_EXT("Voice Output", q6voice_output_enum,
+		     q6voice_get_setting_kctrl, q6voice_put_setting_kctrl),
+	SOC_ENUM_EXT("Voice Microphones", q6voice_microphones_enum,
+		     q6voice_get_setting_kctrl, q6voice_put_setting_kctrl),
+	SOC_ENUM_EXT("Voice Band", q6voice_band_enum,
+		     q6voice_get_setting_kctrl, q6voice_put_setting_kctrl),
 };
 
 static const struct snd_kcontrol_new cs_voice_tx_mixer_controls[] = {
@@ -1884,8 +1950,70 @@ static int q6voice_reg_write(struct snd_soc_component *component,
 	return 0;
 }
 
+/*
+ * The voice path starts when the front end opens, before the back ends get
+ * their parameters. Ask the machine driver what it will set. The channels of
+ * a SLIMbus capture port are those routed in the codec, 0 without a route.
+ */
+static int q6voice_dai_port_format(void *priv, int port, unsigned int *rate,
+				   unsigned int *channels)
+{
+	struct snd_soc_component *component = priv;
+	struct snd_soc_pcm_runtime *rtd;
+
+	for_each_card_rtds(component->card, rtd) {
+		struct snd_soc_dai_link *link = rtd->dai_link;
+		struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+		unsigned int tx_ch[SLIM_MAX_PORTS], rx_ch[SLIM_MAX_PORTS];
+		unsigned int tx_num = 0, rx_num = 0;
+		struct snd_pcm_hw_params params;
+		int ret;
+
+		if (!link->no_pcm || !link->be_hw_params_fixup ||
+		    cpu_dai->id != port)
+			continue;
+
+		/* The front end is always at 8 kHz and mono */
+		_snd_pcm_hw_params_any(&params);
+		hw_param_interval(&params, SNDRV_PCM_HW_PARAM_RATE)->min = 8000;
+		hw_param_interval(&params, SNDRV_PCM_HW_PARAM_RATE)->max = 8000;
+		hw_param_interval(&params, SNDRV_PCM_HW_PARAM_CHANNELS)->min = 1;
+		hw_param_interval(&params, SNDRV_PCM_HW_PARAM_CHANNELS)->max = 1;
+
+		ret = link->be_hw_params_fixup(rtd, &params);
+		if (ret)
+			return ret;
+
+		*rate = params_rate(&params);
+		*channels = params_channels(&params);
+
+		if (cpu_dai->driver->capture.channels_min &&
+		    !snd_soc_dai_get_channel_map(snd_soc_rtd_to_codec(rtd, 0),
+						 &tx_num, tx_ch, &rx_num, rx_ch))
+			*channels = tx_num;
+
+		return 0;
+	}
+
+	return -ENODEV;
+}
+
+static int q6voice_dai_component_probe(struct snd_soc_component *component)
+{
+	struct q6voice *v = snd_soc_component_get_drvdata(component);
+
+	if (!q6voice_has_calibration(v))
+		return 0;
+
+	q6voice_set_port_format_fn(v, q6voice_dai_port_format, component);
+
+	return snd_soc_add_component_controls(component, q6voice_tuning_controls,
+					      ARRAY_SIZE(q6voice_tuning_controls));
+}
+
 static const struct snd_soc_component_driver q6voice_dai_component = {
 	.name = DRV_NAME,
+	.probe = q6voice_dai_component_probe,
 	.open = q6voice_dai_open,
 
 	.controls = q6voice_kcontrols,
@@ -1906,11 +2034,13 @@ static int q6voice_dai_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct q6voice *v;
 	struct device_node *np = dev_of_node(dev);
+	const char *cal_path = NULL;
 	bool cvd_v2_3;
 
 	cvd_v2_3 = of_property_read_bool(np, "qcom,cvd-v2.3");
+	of_property_read_string(np, "qcom,voice-calibration-path", &cal_path);
 
-	v = q6voice_create(dev, cvd_v2_3);
+	v = q6voice_create(dev, cvd_v2_3, cal_path);
 	if (IS_ERR(v))
 		return PTR_ERR(v);
 
