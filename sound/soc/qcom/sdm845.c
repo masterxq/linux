@@ -5,6 +5,7 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
@@ -35,6 +36,8 @@
 #define WCN3990_SCO_TX_CH	161
 /* WCD934x RXn Digital Volume: 1 dB steps from -84 dB, step 84 is 0 dB */
 #define WCD934X_RX_VOL_0DB		84
+/* Headphones of the OnePlus 6 and 6T, -4 dB */
+#define ONEPLUS6_HPH_VOL_MAX		80
 
 struct sdm845_snd_data {
 	struct snd_soc_jack jack;
@@ -254,6 +257,7 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 	unsigned int tx_ch[SLIM_MAX_TX_PORTS] = {128, 129, 130, 131, 132, 133,
 					    134, 135, 136, 137, 138, 139,
 					    140, 141, 142, 143};
+	int hph_vol_max = WCD934X_RX_VOL_0DB;
 	int rval, i;
 
 
@@ -329,10 +333,12 @@ static int sdm845_dai_init(struct snd_soc_pcm_runtime *rtd)
 		 */
 		snd_soc_limit_volume(card, "RX0 Digital Volume",
 				     WCD934X_RX_VOL_0DB);
-		snd_soc_limit_volume(card, "RX1 Digital Volume",
-				     WCD934X_RX_VOL_0DB);
-		snd_soc_limit_volume(card, "RX2 Digital Volume",
-				     WCD934X_RX_VOL_0DB);
+		/* The headphones of these phones do not need the range above */
+		if (of_machine_is_compatible("oneplus,enchilada") ||
+		    of_machine_is_compatible("oneplus,fajita"))
+			hph_vol_max = ONEPLUS6_HPH_VOL_MAX;
+		snd_soc_limit_volume(card, "RX1 Digital Volume", hph_vol_max);
+		snd_soc_limit_volume(card, "RX2 Digital Volume", hph_vol_max);
 
 		pdata->slim_port_setup = true;
 
