@@ -38,7 +38,11 @@ enum mt6785_dsp_msg_id {
 	MT6785_DSP_MEMIF_HW_PARAMS = 0x201,
 	MT6785_DSP_MEMIF_HW_FREE = 0x202,
 	MT6785_DSP_MEMIF_PREPARE = 0x203,
+	/* processing library of a task */
+	MT6785_DSP_SET_BUFFER = 0x204,
+	MT6785_DSP_GET_BUFFER = 0x205,
 	/* controller */
+	MT6785_DSP_LIBRARY_TABLE = 0xada0,
 	MT6785_DSP_DMA_INIT = 0xadd0,
 	MT6785_DSP_DMA_UPDATE = 0xadd1,
 };
@@ -117,6 +121,7 @@ struct mt6785_dsp_link {
 	spinlock_t lock;		/* fields below, against the interrupt */
 	struct completion answered;
 	struct mt6785_dsp_msg answer;
+	u32 answer_data[4];
 	bool waiting;
 	bool lost;
 	u32 unexpected;
@@ -135,6 +140,8 @@ int mt6785_dsp_send_pcm(struct mt6785_dsp_link *link, u8 scene, u16 id,
 			const struct mt6785_dsp_pcm *pcm);
 int mt6785_dsp_send_data(struct mt6785_dsp_link *link, u8 scene, u16 id,
 			 const void *data, u32 size);
+int mt6785_dsp_query(struct mt6785_dsp_link *link, u8 scene, const void *request,
+		     u32 request_size, void *reply, u32 reply_size);
 
 /* Audio rings for the memory interfaces, in the memory shared with the core. */
 void *mt6785_dsp_link_ring(struct mt6785_dsp_link *link, unsigned int index, dma_addr_t *addr);

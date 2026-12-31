@@ -8,11 +8,14 @@
  *   DSP:	DL1 -> VUL4 -> firmware -> DL4 -> I2S3
  *   direct:	DL1 -> I2S3
  *
- * VUL4 and DL4 have no PCM here; the firmware switches them itself. Both ways
- * look the same to ASoC, which only sees a route from DL1 to I2S3. This file
- * sets the interconnection behind that route. When the firmware fails, the
- * sound moves to the direct way while the stream goes on, and stays there
- * until the speaker is started the next time.
+ * AWB2 records the current and the voltage of the amplifier from I2S0 for the
+ * speaker protection in the firmware. VUL4, AWB2 and DL4 have no PCM here;
+ * the firmware switches them itself.
+ *
+ * Both ways look the same to ASoC, which only sees a route from DL1 to I2S3.
+ * This file sets the interconnection behind that route. When the firmware
+ * fails, the sound moves to the direct way while the stream goes on, and stays
+ * there until the speaker is started the next time.
  *
  * All steps of a session run in one work item. The DAPM event and the control
  * only record what is wanted and wait for the work, so the work must take
@@ -37,6 +40,7 @@
 #include "mt6785-afe-common.h"
 #include "mt6785-dsp-link.h"
 #include "mt6785-interconnection.h"
+#include "mt6785-spk-guard.h"
 
 #define SPK_IN_MEMIF		MT6785_MEMIF_VUL4
 #define SPK_OUT_MEMIF		MT6785_MEMIF_DL4
@@ -59,7 +63,7 @@ static_assert(SPK_FRAMES * SPK_FRAME <= MT6785_DSP_RING_BYTES);
  */
 #define SPK_PROCESS_BYTES	0x2e0
 
-#define SPK_CHECK_MS		1000
+#define SPK_CHECK_MS		500
 #define SPK_FIRST_CHECK_MS	100
 /* After this many failed starts in a row the firmware gets a break. */
 #define SPK_FAILURES_MAX	3
@@ -90,6 +94,9 @@ static const unsigned int spk_limits[] = {
 static const char * const spk_mode_texts[] = { "Off", "Media", "Call" };
 static const char * const spk_state_texts[] = { "Idle", "Direct", "Unprotected", "Protected" };
 
+static const char spk_to_dsp[] = "to DSP";
+static const char spk_from_dsp[] = "from DSP";
+
 /* Kinds of the interfaces in the messages of the firmware */
 enum {
 	SPK_DIR_OUT = 1,
@@ -100,6 +107,8 @@ enum {
 struct spk_event {
 	u64 time;		/* boot time, ns */
 	const char *name;
+	const char *detail;
+	bool hex;
 	u32 value[3];
 };
 
@@ -121,6 +130,7 @@ struct mt6785_afe_spk {
 	enum spk_state state;
 	enum spk_mode run_mode;
 	bool session;			/* the core is requested */
+	bool sense;			/* the session has the speaker protection */
 	u8 scene;
 	const char *reason;		/* why the direct way is used */
 	unsigned int failures;
@@ -128,6 +138,8 @@ struct mt6785_afe_spk {
 	u32 sessions;
 	u32 fallbacks;
 	u32 crashes;
+	u32 withdrawn;			/* protection lost without a change of the way */
+	struct mt6785_spk_guard guard;
 
 	struct snd_soc_component *amp;
 	unsigned int limit;
@@ -155,8 +167,9 @@ static struct mt6785_afe_spk *spk_of_kcontrol(struct snd_kcontrol *kcontrol)
 	return spk_of(snd_soc_component_get_drvdata(component));
 }
 
-/* @name must be a string constant. */
-static void spk_event(struct mt6785_afe_spk *spk, const char *name, u32 a, u32 b, u32 c)
+/* @name and @detail must be string constants. */
+static void spk_event_detail(struct mt6785_afe_spk *spk, const char *name, const char *detail,
+			     u32 a, u32 b, u32 c)
 {
 	struct spk_event *event;
 
@@ -164,9 +177,16 @@ static void spk_event(struct mt6785_afe_spk *spk, const char *name, u32 a, u32 b
 	event = &spk->events[spk->event_count++ % SPK_EVENTS];
 	event->time = ktime_get_boottime_ns();
 	event->name = name;
+	event->detail = detail;
+	event->hex = name == spk_to_dsp || name == spk_from_dsp;
 	event->value[0] = a;
 	event->value[1] = b;
 	event->value[2] = c;
+}
+
+static void spk_event(struct mt6785_afe_spk *spk, const char *name, u32 a, u32 b, u32 c)
+{
+	spk_event_detail(spk, name, "", a, b, c);
 }
 
 /*
@@ -200,10 +220,14 @@ static void spk_connect(struct mt6785_afe_spk *spk, enum spk_state state, enum s
 	unsigned int all_right = BIT(I_DL1_CH2) | BIT(I_PCM_2_CAP_CH1);
 	bool dsp = state == SPK_UNPROTECTED || state == SPK_PROTECTED;
 	bool direct = state == SPK_DIRECT;
+	bool sense = dsp && spk->sense;
 
 	/* the firmware reads VUL4 ... */
 	regmap_update_bits(regmap, AFE_CONN46, all_left, dsp ? left : 0);
 	regmap_update_bits(regmap, AFE_CONN47, all_right, dsp ? right : 0);
+	/* ... and the current (left) and voltage (right) of the speaker from AWB2 */
+	regmap_update_bits(regmap, AFE_CONN38, BIT(I_I2S0_CH1), sense ? BIT(I_I2S0_CH1) : 0);
+	regmap_update_bits(regmap, AFE_CONN39, BIT(I_I2S0_CH2), sense ? BIT(I_I2S0_CH2) : 0);
 	/* ... and writes DL4; never both ways at a time */
 	if (!dsp) {
 		regmap_update_bits(regmap, AFE_CONN0_1, BIT(I_DL4_CH1), 0);
@@ -351,12 +375,30 @@ static int spk_request(struct mt6785_afe_spk *spk, u16 id, u32 param1)
 	return mt6785_dsp_command(&spk->link, spk->scene, id, MT6785_DSP_ACK_REQUEST, param1, 0);
 }
 
+/* Describe an interface to the task and let the firmware take its interrupt. */
+static int spk_give_memif(struct mt6785_afe_spk *spk, int id, unsigned int ring, u32 direction,
+			  struct mt6785_dsp_pcm *pcm)
+{
+	int ret;
+
+	ret = spk_setup_memif(spk, id, ring, direction, pcm);
+	if (!ret)
+		ret = mt6785_dsp_send_pcm(&spk->link, spk->scene, MT6785_DSP_MEMIF_HW_PARAMS, pcm);
+	if (!ret)
+		ret = mt6785_dsp_send_pcm(&spk->link, spk->scene, MT6785_DSP_MEMIF_PREPARE, pcm);
+	return ret;
+}
+
 static int spk_session_start(struct mt6785_afe_spk *spk)
 {
 	static const u8 no_process[SPK_PROCESS_BYTES];
 	struct mt6785_dsp_link *link = &spk->link;
-	struct mt6785_dsp_pcm out, in;
+	struct mt6785_dsp_pcm out, in, sense;
 	int ret;
+
+	spk->guard.active = false;
+	spk->guard.reason = "no tuning";
+	spk->sense = mt6785_spk_guard_load(&spk->guard);
 
 	ret = mt6785_dsp_link_start(link);
 	if (ret) {
@@ -368,30 +410,33 @@ static int spk_session_start(struct mt6785_afe_spk *spk)
 
 	spk->reason = "open failed";
 	ret = spk_request(spk, MT6785_DSP_OPEN, 0);
-	if (!ret)
+	if (ret)
+		return ret;
+
+	spk->reason = "library setup failed";
+	if (spk->sense) {
+		ret = mt6785_spk_guard_setup(&spk->guard, spk->scene);
+		if (ret && mt6785_dsp_link_lost(link))
+			mt6785_spk_guard_reject(&spk->guard);
+	} else {
 		ret = mt6785_dsp_send_data(link, spk->scene, MT6785_DSP_PROCESS_INIT, no_process,
 					   sizeof(no_process));
+	}
 	if (ret)
 		return ret;
 
 	spk->reason = "interface setup failed";
-	ret = spk_setup_memif(spk, SPK_OUT_MEMIF, 0, SPK_DIR_OUT, &out);
+	/* A smaller prefetch runs dry while the memory leaves its low power states. */
+	ret = regmap_update_bits(spk->afe->regmap, AFE_DL4_CON0,
+				 DL4_MINLEN_MASK_SFT | DL4_PBUF_SIZE_MASK_SFT,
+				 MT6785_MEMIF_PBUF_SIZE_256_BYTES << DL4_MINLEN_SFT |
+				 MT6785_MEMIF_PBUF_SIZE_256_BYTES << DL4_PBUF_SIZE_SFT);
 	if (!ret)
-		/* A smaller prefetch runs dry while the memory leaves its low power states. */
-		ret = regmap_update_bits(spk->afe->regmap, AFE_DL4_CON0,
-					 DL4_MINLEN_MASK_SFT | DL4_PBUF_SIZE_MASK_SFT,
-					 MT6785_MEMIF_PBUF_SIZE_256_BYTES << DL4_MINLEN_SFT |
-					 MT6785_MEMIF_PBUF_SIZE_256_BYTES << DL4_PBUF_SIZE_SFT);
+		ret = spk_give_memif(spk, SPK_OUT_MEMIF, 0, SPK_DIR_OUT, &out);
+	if (!ret && spk->sense)
+		ret = spk_give_memif(spk, SPK_SENSE_MEMIF, 2, SPK_DIR_SENSE, &sense);
 	if (!ret)
-		ret = mt6785_dsp_send_pcm(link, spk->scene, MT6785_DSP_MEMIF_HW_PARAMS, &out);
-	if (!ret)
-		ret = mt6785_dsp_send_pcm(link, spk->scene, MT6785_DSP_MEMIF_PREPARE, &out);
-	if (!ret)
-		ret = spk_setup_memif(spk, SPK_IN_MEMIF, 1, SPK_DIR_IN, &in);
-	if (!ret)
-		ret = mt6785_dsp_send_pcm(link, spk->scene, MT6785_DSP_MEMIF_HW_PARAMS, &in);
-	if (!ret)
-		ret = mt6785_dsp_send_pcm(link, spk->scene, MT6785_DSP_MEMIF_PREPARE, &in);
+		ret = spk_give_memif(spk, SPK_IN_MEMIF, 1, SPK_DIR_IN, &in);
 	/* The firmware only keeps this one for its log. */
 	if (!ret)
 		ret = mt6785_dsp_send_pcm(link, spk->scene, MT6785_DSP_HW_PARAMS, &in);
@@ -400,13 +445,22 @@ static int spk_session_start(struct mt6785_afe_spk *spk)
 	if (ret)
 		return ret;
 
+	/* Without an answer of the library the sound goes on unprotected. */
+	if (spk->sense) {
+		spk->reason = "library setup failed";
+		ret = mt6785_spk_guard_begin(&spk->guard, spk->scene);
+		spk_event_detail(spk, "protection", spk->guard.reason, -ret, 0, 0);
+		if (mt6785_dsp_link_lost(link))
+			return -EIO;
+	}
+
 	spk->reason = "start failed";
 	spk_set_state(spk, SPK_UNPROTECTED, spk->run_mode);
 	ret = mt6785_dsp_command(link, spk->scene, MT6785_DSP_START, MT6785_DSP_ACK_DIRECT, 1, 0);
 	if (ret)
 		return ret;
 
-	spk->reason = "";
+	spk->reason = spk->guard.reason;
 	spk->sessions++;
 	mod_delayed_work(spk->wq, &spk->check_work, msecs_to_jiffies(SPK_FIRST_CHECK_MS));
 	return 0;
@@ -423,6 +477,8 @@ static void spk_session_stop(struct mt6785_afe_spk *spk)
 	cancel_delayed_work(&spk->check_work);
 	mt6785_dsp_command(link, spk->scene, MT6785_DSP_STOP, MT6785_DSP_ACK_DIRECT, 1, 0);
 	spk_request(spk, MT6785_DSP_MEMIF_HW_FREE, SPK_DIR_OUT);
+	if (spk->sense)
+		spk_request(spk, MT6785_DSP_MEMIF_HW_FREE, SPK_DIR_SENSE);
 	spk_request(spk, MT6785_DSP_MEMIF_HW_FREE, SPK_DIR_IN);
 	spk_request(spk, MT6785_DSP_HW_FREE, 1);
 	spk_request(spk, MT6785_DSP_PROCESS_DEINIT, 0);
@@ -430,6 +486,8 @@ static void spk_session_stop(struct mt6785_afe_spk *spk)
 	mt6785_dsp_link_stop(link);
 	spk_release_memifs(spk);
 	spk->session = false;
+	spk->guard.active = false;
+	spk->guard.signal = false;
 	spk_event(spk, "closed", mt6785_dsp_link_lost(link), 0, 0);
 }
 
@@ -520,6 +578,27 @@ static void spk_work(struct work_struct *work)
 }
 
 /*
+ * Grant or withdraw the state "Protected". Silence changes nothing: a sound
+ * after it is measured again within two seconds.
+ */
+static void spk_judge(struct mt6785_afe_spk *spk)
+{
+	enum mt6785_spk_verdict verdict = mt6785_spk_guard_check(&spk->guard, spk->scene);
+
+	if (verdict == MT6785_SPK_GOOD && spk->state == SPK_UNPROTECTED) {
+		spk_event_detail(spk, "granted", "", spk->guard.permille, spk->guard.temperature,
+				 0);
+		spk_set_state(spk, SPK_PROTECTED, spk->run_mode);
+	} else if (verdict == MT6785_SPK_BAD && spk->state == SPK_PROTECTED) {
+		spk->withdrawn++;
+		spk_event_detail(spk, "withdrawn", spk->guard.reason, spk->guard.permille,
+				 spk->guard.temperature, 0);
+		spk_set_state(spk, SPK_UNPROTECTED, spk->run_mode);
+	}
+	spk->reason = spk->guard.reason;
+}
+
+/*
  * The ring takes 21.3 ms: a delay of that length looks like a standstill, but
  * not twice.
  */
@@ -542,10 +621,10 @@ static bool spk_moves(struct mt6785_afe_spk *spk)
 
 /*
  * The firmware restarts the interfaces itself after an error. This finds a
- * firmware that neither plays nor stops; it never wakes the system. The
+ * firmware that neither plays nor stops and watches the protection. The
  * interfaces go round in their rings without the task, so it has to answer,
- * too: a request that changes nothing. A missing answer ends the session like
- * a crash.
+ * too: the requests of the protection, or else one that changes nothing. A
+ * missing answer ends the session like a crash.
  */
 static void spk_check_work(struct work_struct *work)
 {
@@ -559,10 +638,12 @@ static void spk_check_work(struct work_struct *work)
 		return;
 	}
 
-	/* A core that got lost meanwhile has queued the other work. */
-	if (spk_request(spk, MT6785_DSP_RECORD, 0))
-		return;
 	spk->failures = 0;
+	if (spk->sense)
+		spk_judge(spk);
+	if (!spk->guard.active)
+		spk_request(spk, MT6785_DSP_RECORD, 0);
+	/* A core that got lost meanwhile has queued the other work. */
 	mod_delayed_work(spk->wq, &spk->check_work, msecs_to_jiffies(SPK_CHECK_MS));
 }
 
@@ -582,7 +663,7 @@ static void spk_trace(void *priv, const struct mt6785_dsp_msg *msg, bool receive
 	struct mt6785_afe_spk *spk = priv;
 
 	if (READ_ONCE(spk->verbose))
-		spk_event(spk, received ? "from DSP" : "to DSP", msg->scene << 16 | msg->id,
+		spk_event(spk, received ? spk_from_dsp : spk_to_dsp, msg->scene << 16 | msg->id,
 			  msg->ack_type, msg->param1);
 }
 
@@ -649,11 +730,16 @@ void mt6785_afe_spk_sleep(struct mtk_base_afe *afe, bool asleep)
 	flush_work(&spk->work);
 }
 
-static void spk_set_limit(struct mt6785_afe_spk *spk, unsigned int limit)
+/* The event tells whether the amplifier confirmed the limit (1) or was off (0). */
+static void spk_set_limit(struct mt6785_afe_spk *spk, unsigned int limit, const char *reason)
 {
+	unsigned int old = spk->limit;
+	int ret = -ENODEV;
+
 	spk->limit = limit;
 	if (spk->amp)
-		aw88258_set_volume_limit(spk->amp, limit);
+		ret = aw88258_set_volume_limit(spk->amp, limit);
+	spk_event_detail(spk, "limit", reason, old, limit, ret);
 }
 
 static int spk_mode_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
@@ -679,7 +765,11 @@ static int spk_mode_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value
 
 	/* The lower limit of both modes holds until the new one is in use. */
 	if (spk_limits[mode] < spk->limit)
-		spk_set_limit(spk, spk_limits[mode]);
+		spk_set_limit(spk, spk_limits[mode], spk_mode_texts[mode]);
+
+	/* The amplifier returns current and voltage as long as this path may use them. */
+	if (spk->amp)
+		aw88258_enable_sense(spk->amp, mode != SPK_MODE_OFF);
 
 	spk_event(spk, "mode", mode, 0, 0);
 	scoped_guard(spinlock_irqsave, &spk->lock)
@@ -693,7 +783,7 @@ static int spk_mode_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value
 	flush_work(&spk->work);
 
 	if (spk_limits[mode] > spk->limit)
-		spk_set_limit(spk, spk_limits[mode]);
+		spk_set_limit(spk, spk_limits[mode], spk_mode_texts[mode]);
 	return ret < 0 ? ret : 1;
 }
 
@@ -731,6 +821,7 @@ static const struct snd_soc_dapm_route spk_routes[] = {
 	{ "Speaker DSP Mode", "Call", "DL1" },
 	{ "Speaker DSP Mode", "Call", "Hostless Speech DL" },
 	{ "I2S3", NULL, "Speaker DSP Mode" },
+	{ "Speaker DSP Mode", NULL, "I2S0_EN" },
 };
 
 /* Front ends that touch this path */
@@ -814,6 +905,8 @@ static void spk_show_registers(struct mt6785_afe_spk *spk, struct seq_file *m)
 		{ "CONN0", AFE_CONN0 }, { "CONN1", AFE_CONN1 },
 		{ "CONN0_1", AFE_CONN0_1 }, { "CONN1_1", AFE_CONN1_1 },
 		{ "CONN46", AFE_CONN46 }, { "CONN47", AFE_CONN47 },
+		{ "CONN38", AFE_CONN38 }, { "CONN39", AFE_CONN39 },
+		{ "I2S_CON", AFE_I2S_CON }, { "I2S_CON3", AFE_I2S_CON3 },
 		{ "DL4_CON0", AFE_DL4_CON0 }, { "DL4_BASE", AFE_DL4_BASE },
 		{ "DL4_CUR", AFE_DL4_CUR }, { "DL4_END", AFE_DL4_END },
 		{ "VUL4_CON0", AFE_VUL4_CON0 }, { "VUL4_BASE", AFE_VUL4_BASE },
@@ -833,21 +926,33 @@ static void spk_show_registers(struct mt6785_afe_spk *spk, struct seq_file *m)
 static int spk_status_show(struct seq_file *m, void *unused)
 {
 	struct mt6785_afe_spk *spk = m->private;
+	static const char * const file[] = { "missing", "invalid", "valid" };
 	struct mt6785_dsp_link *link = &spk->link;
+	struct mt6785_spk_guard *guard = &spk->guard;
 
 	seq_printf(m, "mode: %s\nstate: %s\nreason: %s\nscene: %u\nlimit: %u\n",
 		   spk_mode_texts[spk->mode], spk_state_texts[spk->state],
 		   spk->reason ?: "", spk->session ? spk->scene : 0, spk->limit);
-	seq_puts(m, "tuning: not used\ncalibration: not used\n");
+	/* All of this is what the last check found: reading asks nobody. */
+	seq_printf(m, "tuning: %s\ncalibration: %s\nsignal: %d\n", file[guard->tuning_state],
+		   file[guard->calibration_state], guard->signal);
+	if (guard->active && guard->permille)
+		seq_printf(m, "resistance: %u\nresistance now: %u\ntemperature: %d\nage: %lld\n",
+			   guard->permille, guard->permille_fast, guard->temperature,
+			   ktime_ms_delta(ktime_get(), guard->changed));
+	else
+		seq_puts(m, "resistance: none\ntemperature: none\nage: none\n");
+	seq_printf(m, "reduction: 0\nwithdrawn: %u\n", spk->withdrawn);
 	seq_printf(m, "sessions: %u\nfallbacks: %u\ncrashes: %u\nfailures: %u\ncore boots: %u\n",
 		   spk->sessions, spk->fallbacks, spk->crashes, spk->failures, link->boots);
 	seq_printf(m, "unexpected messages: %u\n", link->unexpected);
 	/* Without power the registers read as cached or not at all. */
 	if (pm_runtime_get_if_active(spk->afe->dev) > 0) {
 		if (spk->session)
-			seq_printf(m, "position in: %u\nposition out: %u\n",
+			seq_printf(m, "position in: %u\nposition out: %u\nposition sense: %u\n",
 				   spk_position(spk, SPK_IN_MEMIF),
-				   spk_position(spk, SPK_OUT_MEMIF));
+				   spk_position(spk, SPK_OUT_MEMIF),
+				   spk->sense ? spk_position(spk, SPK_SENSE_MEMIF) : 0);
 		if (spk->verbose)
 			spk_show_registers(spk, m);
 		pm_runtime_put(spk->afe->dev);
@@ -868,8 +973,11 @@ static int spk_events_show(struct seq_file *m, void *unused)
 		scoped_guard(spinlock_irqsave, &spk->event_lock)
 			event = spk->events[i % SPK_EVENTS];
 		event.time = div_u64_rem(div_u64(event.time, NSEC_PER_USEC), USEC_PER_SEC, &us);
-		seq_printf(m, "%llu.%06u %s %#x %#x %#x\n", event.time, us, event.name,
-			   event.value[0], event.value[1], event.value[2]);
+		seq_printf(m, event.hex ? "%llu.%06u %s %#x %#x %#x%s%s\n" :
+				       "%llu.%06u %s %d %d %d%s%s\n",
+			   event.time, us, event.name,
+			   event.value[0], event.value[1], event.value[2],
+			   *event.detail ? " " : "", event.detail);
 	}
 	return 0;
 }
@@ -886,7 +994,8 @@ int mt6785_afe_spk_init_link(struct snd_soc_pcm_runtime *rtd)
 	spk->amp = snd_soc_rtd_to_codec(rtd, 0)->component;
 	spk->card = rtd->card->snd_card;
 	spk->state_kctl = snd_soc_component_get_kcontrol(component, "Speaker DSP State");
-	if (aw88258_set_volume_limit(spk->amp, spk->limit))
+	mt6785_dai_i2s_setup_sense(spk->afe);
+	if (aw88258_set_volume_limit(spk->amp, spk->limit) < 0)
 		dev_info(spk->afe->dev, "speaker: amplifier without volume limit\n");
 	return 0;
 }
@@ -922,6 +1031,7 @@ static void spk_exit(void *data)
 	flush_work(&spk->work);
 	cancel_delayed_work_sync(&spk->check_work);
 	mt6785_dsp_link_exit(&spk->link);
+	mt6785_spk_guard_exit(&spk->guard);
 	destroy_workqueue(spk->wq);
 }
 
@@ -942,8 +1052,9 @@ int mt6785_afe_spk_register(struct mtk_base_afe *afe)
 	spin_lock_init(&spk->lock);
 	spin_lock_init(&spk->event_lock);
 	INIT_WORK(&spk->work, spk_work);
-	INIT_DEFERRABLE_WORK(&spk->check_work, spk_check_work);
+	INIT_DELAYED_WORK(&spk->check_work, spk_check_work);
 	mt6785_dsp_link_init(&spk->link, afe->dev, &spk_link_ops, spk);
+	mt6785_spk_guard_init(&spk->guard, afe->dev, &spk->link);
 	/* Not freezable: DAPM waits for the work while the system goes to sleep. */
 	spk->wq = alloc_ordered_workqueue("mt6785-speaker", 0);
 	if (!spk->wq)

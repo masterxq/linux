@@ -176,6 +176,7 @@ int mt6785_dai_i2s_register(struct mtk_base_afe *afe);
 int mt6785_dai_pcm_register(struct mtk_base_afe *afe);
 int mt6785_dai_hostless_register(struct mtk_base_afe *afe);
 
+void mt6785_dai_i2s_setup_sense(struct mtk_base_afe *afe);
 int mt6785_dai_i2s_set_share(struct mtk_base_afe *afe, const char *main_i2s_name,
 			     const char *secondary_i2s_name);
 

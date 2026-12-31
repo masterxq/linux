@@ -45,6 +45,13 @@ struct dsp_memory {
 	u64 host_ptr;
 };
 
+/* Buffer the core copies an answer to; it returns the length in the message. */
+struct dsp_reply {
+	u32 capacity;
+	u32 size;
+	u64 addr;
+};
+
 /* Ring of one task and direction. The positions lie in cache lines of their own. */
 struct dsp_ring {
 	u32 offset;
@@ -73,6 +80,7 @@ struct dsp_rings {
 
 static_assert(sizeof(struct dsp_block) == 56);
 static_assert(sizeof(struct dsp_memory) == 32);
+static_assert(sizeof(struct dsp_reply) == sizeof_field(struct mt6785_dsp_link, answer_data));
 static_assert(sizeof(struct dsp_ring) == 384);
 static_assert(offsetof(struct dsp_rings, task) == 128);
 static_assert(offsetof(struct dsp_rings, check) == 0x5d80);
@@ -80,6 +88,7 @@ static_assert(offsetof(struct dsp_rings, check) == 0x5d80);
 #define DSP_ALIGN		128
 #define DSP_SHARE_BYTES		0x400
 #define DSP_CORE_BYTES		0x400
+#define DSP_REPLY_BYTES		0x400
 #define DSP_SLOTS		2
 
 /* Ring sizes per task */
@@ -102,7 +111,8 @@ struct dsp_layout {
 		u8 to_host[DSP_SHARE_BYTES];
 	} share[DSP_SLOTS];
 	u8 core[DSP_CORE_BYTES];
-	u8 reserved[0xc00];
+	u8 reply[DSP_REPLY_BYTES];
+	u8 reserved[0x800];
 	u8 audio[MT6785_DSP_RINGS][MT6785_DSP_RING_BYTES];
 	u8 rings[sizeof(struct dsp_rings) + DSP_RING_POOL];
 };
@@ -155,6 +165,9 @@ static void dsp_link_message(void *priv, const void *buf, size_t len)
 	if (link->waiting && msg.ack_type == MT6785_DSP_ACK_REPLY &&
 	    msg.scene == link->answer.scene && msg.id == link->answer.id) {
 		link->answer = msg;
+		memset(link->answer_data, 0, sizeof(link->answer_data));
+		memcpy(link->answer_data, buf + sizeof(msg),
+		       min(len - sizeof(msg), sizeof(link->answer_data)));
 		link->waiting = false;
 		complete(&link->answered);
 	} else {
@@ -300,6 +313,43 @@ int mt6785_dsp_send_data(struct mt6785_dsp_link *link, u8 scene, u16 id,
 	ring->write = pos;
 
 	return dsp_link_send(link, &msg, &block, sizeof(block));
+}
+
+/*
+ * Ask the processing library of a task. Request and answer are two messages,
+ * and the library keeps one question at a time: all callers have to come from
+ * the same work queue. -EPROTO: the library did not answer as expected.
+ */
+int mt6785_dsp_query(struct mt6785_dsp_link *link, u8 scene, const void *request,
+		     u32 request_size, void *reply, u32 reply_size)
+{
+	u8 *buf = dsp_layout(link)->reply;
+	struct dsp_reply head = {
+		.capacity = reply_size,
+		.addr = dsp_addr(link, buf),
+	};
+	struct dsp_reply answer;
+	int ret;
+
+	if (reply_size > DSP_REPLY_BYTES)
+		return -EINVAL;
+
+	/* No old answer may pass for a new one. */
+	memset(buf, 0xa5, reply_size);
+	ret = mt6785_dsp_send_data(link, scene, MT6785_DSP_SET_BUFFER, request, request_size);
+	if (!ret)
+		ret = dsp_link_payload(link, scene, MT6785_DSP_GET_BUFFER,
+				       MT6785_DSP_ACK_REQUEST, &head, sizeof(head));
+	if (ret)
+		return ret;
+
+	memcpy(&answer, link->answer_data, sizeof(answer));
+	if (answer.size != reply_size)
+		return -EPROTO;
+	/* The answer was written before the interrupt of the message. */
+	rmb();
+	memcpy(reply, buf, reply_size);
+	return 0;
 }
 
 static int dsp_link_setup_rings(struct mt6785_dsp_link *link)
