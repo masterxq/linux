@@ -14,8 +14,13 @@
  *
  * Both ways look the same to ASoC, which only sees a route from DL1 to I2S3.
  * This file sets the interconnection behind that route. When the firmware
- * fails, the sound moves to the direct way while the stream goes on, and stays
- * there until the speaker is started the next time.
+ * fails, the sound moves to the direct way while the stream goes on. The driver
+ * tries the firmware again with the next start of the speaker or after a while.
+ *
+ * In a call the modem joins DL1, both ways. The modem gets what the firmware
+ * plays as the reference for its echo canceller; on the direct way there is no
+ * reference. User space tells the modem about that and follows the control
+ * "Speaker DSP State".
  *
  * All steps of a session run in one work item. The DAPM event and the control
  * only record what is wanted and wait for the work, so the work must take
@@ -68,6 +73,8 @@ static_assert(SPK_FRAMES * SPK_FRAME <= MT6785_DSP_RING_BYTES);
 /* After this many failed starts in a row the firmware gets a break. */
 #define SPK_FAILURES_MAX	3
 #define SPK_RETRY_SECS		60
+/* A stream that lost the firmware gets it back after this time. */
+#define SPK_RETURN_SECS		10
 
 #define SPK_EVENTS		256
 
@@ -130,6 +137,7 @@ struct mt6785_afe_spk {
 	enum spk_state state;
 	enum spk_mode run_mode;
 	bool session;			/* the core is requested */
+	bool checked;			/* the session was seen playing */
 	bool sense;			/* the session has the speaker protection */
 	u8 scene;
 	const char *reason;		/* why the direct way is used */
@@ -220,6 +228,7 @@ static void spk_connect(struct mt6785_afe_spk *spk, enum spk_state state, enum s
 	unsigned int all_right = BIT(I_DL1_CH2) | BIT(I_PCM_2_CAP_CH1);
 	bool dsp = state == SPK_UNPROTECTED || state == SPK_PROTECTED;
 	bool direct = state == SPK_DIRECT;
+	bool reference = dsp && mode == SPK_MODE_CALL;
 	bool sense = dsp && spk->sense;
 
 	/* the firmware reads VUL4 ... */
@@ -228,6 +237,9 @@ static void spk_connect(struct mt6785_afe_spk *spk, enum spk_state state, enum s
 	/* ... and the current (left) and voltage (right) of the speaker from AWB2 */
 	regmap_update_bits(regmap, AFE_CONN38, BIT(I_I2S0_CH1), sense ? BIT(I_I2S0_CH1) : 0);
 	regmap_update_bits(regmap, AFE_CONN39, BIT(I_I2S0_CH2), sense ? BIT(I_I2S0_CH2) : 0);
+	/* The modem cancels the echo of what the firmware plays. */
+	regmap_update_bits(regmap, AFE_CONN24_1, BIT(I_DL4_CH1), reference ? BIT(I_DL4_CH1) : 0);
+	regmap_update_bits(regmap, AFE_CONN25_1, BIT(I_DL4_CH2), reference ? BIT(I_DL4_CH2) : 0);
 	/* ... and writes DL4; never both ways at a time */
 	if (!dsp) {
 		regmap_update_bits(regmap, AFE_CONN0_1, BIT(I_DL4_CH1), 0);
@@ -406,6 +418,7 @@ static int spk_session_start(struct mt6785_afe_spk *spk)
 		return ret;
 	}
 	spk->session = true;
+	spk->checked = false;
 	spk_event(spk, "core", link->boots, 0, 0);
 
 	spk->reason = "open failed";
@@ -502,13 +515,14 @@ static void spk_fall_back(struct mt6785_afe_spk *spk, const char *reason)
 	spk_event(spk, reason, spk->failures, 0, 0);
 	dev_warn_ratelimited(spk->afe->dev, "speaker: %s, playing without DSP\n", reason);
 	spk_session_stop(spk);
+	mod_delayed_work(spk->wq, &spk->check_work,
+			 secs_to_jiffies(spk->failures < SPK_FAILURES_MAX ? SPK_RETURN_SECS :
+									    SPK_RETRY_SECS));
 }
 
 /* A reason not to try the firmware now, NULL if there is none */
 static const char *spk_refusal(struct mt6785_afe_spk *spk)
 {
-	if (spk->run_mode == SPK_MODE_CALL)
-		return "no DSP path for calls";
 	if (READ_ONCE(spk->capture_open))
 		return "VUL4 in use";
 	if (spk->failures >= SPK_FAILURES_MAX &&
@@ -517,24 +531,16 @@ static const char *spk_refusal(struct mt6785_afe_spk *spk)
 	return NULL;
 }
 
-static void spk_start(struct mt6785_afe_spk *spk, enum spk_mode mode)
+/* The direct way stays in use until the firmware is ready to play. */
+static void spk_try_session(struct mt6785_afe_spk *spk)
 {
-	const char *refusal;
+	const char *refusal = spk_refusal(spk);
 	int ret;
 
-	/* The firmware uses the interfaces without telling the host. */
-	ret = pm_runtime_resume_and_get(spk->afe->dev);
-	if (ret) {
-		dev_err_ratelimited(spk->afe->dev, "speaker: no power: %d\n", ret);
-		return;
-	}
-
-	spk->run_mode = mode;
-	spk->scene = MT6785_DSP_PLAYBACK;
-	refusal = spk_refusal(spk);
 	if (refusal) {
 		spk->reason = refusal;
-		spk_set_state(spk, SPK_DIRECT, mode);
+		spk_set_state(spk, SPK_DIRECT, spk->run_mode);
+		mod_delayed_work(spk->wq, &spk->check_work, secs_to_jiffies(SPK_RETURN_SECS));
 		return;
 	}
 
@@ -545,14 +551,34 @@ static void spk_start(struct mt6785_afe_spk *spk, enum spk_mode mode)
 	spk_event(spk, "error", -ret, 0, 0);
 	if (ret == -EOPNOTSUPP || ret == -ENODEV) {
 		/* There is no such firmware on this system: not a failure. */
-		spk_set_state(spk, SPK_DIRECT, mode);
+		spk_set_state(spk, SPK_DIRECT, spk->run_mode);
 		return;
 	}
 	spk_fall_back(spk, spk->reason);
 }
 
+static void spk_start(struct mt6785_afe_spk *spk, enum spk_mode mode)
+{
+	int ret;
+
+	/* The firmware uses the interfaces without telling the host. */
+	ret = pm_runtime_resume_and_get(spk->afe->dev);
+	if (ret) {
+		dev_err_ratelimited(spk->afe->dev, "speaker: no power: %d\n", ret);
+		return;
+	}
+
+	spk->run_mode = mode;
+	spk->scene = mode == SPK_MODE_CALL ? MT6785_DSP_CALL_FINAL : MT6785_DSP_PLAYBACK;
+	spk_try_session(spk);
+}
+
 static void spk_stop(struct mt6785_afe_spk *spk)
 {
+	/* A stream that ended well ends the row of failures. */
+	if (spk->session && spk->checked && !mt6785_dsp_link_lost(&spk->link))
+		spk->failures = 0;
+	cancel_delayed_work(&spk->check_work);
 	spk_session_stop(spk);
 	spk_set_state(spk, SPK_IDLE, spk->run_mode);
 	spk->run_mode = SPK_MODE_OFF;
@@ -630,15 +656,20 @@ static void spk_check_work(struct work_struct *work)
 {
 	struct mt6785_afe_spk *spk = container_of(work, struct mt6785_afe_spk, check_work.work);
 
-	if (!spk->session)
+	if (!spk->session) {
+		if (spk->state == SPK_DIRECT)
+			spk_try_session(spk);
 		return;
+	}
 
 	if (!spk_moves(spk)) {
 		spk_fall_back(spk, "firmware does not play");
 		return;
 	}
 
-	spk->failures = 0;
+	spk->checked = true;
+	if (ktime_get_boottime_seconds() > spk->failure_time + SPK_RETRY_SECS)
+		spk->failures = 0;
 	if (spk->sense)
 		spk_judge(spk);
 	if (!spk->guard.active)
@@ -905,6 +936,7 @@ static void spk_show_registers(struct mt6785_afe_spk *spk, struct seq_file *m)
 		{ "CONN0", AFE_CONN0 }, { "CONN1", AFE_CONN1 },
 		{ "CONN0_1", AFE_CONN0_1 }, { "CONN1_1", AFE_CONN1_1 },
 		{ "CONN46", AFE_CONN46 }, { "CONN47", AFE_CONN47 },
+		{ "CONN24_1", AFE_CONN24_1 }, { "CONN25_1", AFE_CONN25_1 },
 		{ "CONN38", AFE_CONN38 }, { "CONN39", AFE_CONN39 },
 		{ "I2S_CON", AFE_I2S_CON }, { "I2S_CON3", AFE_I2S_CON3 },
 		{ "DL4_CON0", AFE_DL4_CON0 }, { "DL4_BASE", AFE_DL4_BASE },
