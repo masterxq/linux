@@ -151,6 +151,7 @@ struct aw88258 {
 	unsigned int vol;		/* "Amp Volume" steps, starts at 0 = 90 dB attenuation */
 	unsigned int vol_limit;		/* upper bound of the steps that reach the amplifier */
 	unsigned int last_sysst;
+	bool protected;			/* see aw88258_set_protected() */
 	bool sense;			/* return current and voltage over I2S */
 	bool suspended;			/* system sleep: no status polling */
 	bool lost;			/* reset to be silent, waits for the bus */
@@ -226,6 +227,11 @@ static int aw88258_calibrate_sense(struct aw88258 *aw)
 			    AW_SENSE_UNITY * (1000 + current_dev) / (1000 + voltage_dev));
 }
 
+static unsigned int aw88258_chsel(struct aw88258 *aw)
+{
+	return FIELD_PREP(AW_CHSEL_MASK, aw->protected ? AW_CHSEL_LEFT : aw->chsel);
+}
+
 /* Tries every step, and returns the first error. */
 static int aw88258_power_down(struct aw88258 *aw)
 {
@@ -288,7 +294,7 @@ static int aw88258_load_profile(struct aw88258 *aw)
 			val |= AW_HMUTE;
 			break;
 		case AW_REG_I2SCTRL:
-			val = (val & ~AW_CHSEL_MASK) | FIELD_PREP(AW_CHSEL_MASK, aw->chsel);
+			val = (val & ~AW_CHSEL_MASK) | aw88258_chsel(aw);
 			break;
 		case AW_REG_I2SCFG1:
 			/* I/V sense feedback only while playing, see aw88258_apply_sense() */
@@ -388,7 +394,7 @@ static int aw88258_apply_format(struct aw88258 *aw)
 
 	ret = regmap_update_bits(aw->regmap, AW_REG_I2SCTRL,
 				 AW_CHSEL_MASK | AW_I2SFS_MASK | AW_I2SBCK_MASK | AW_I2SSR_MASK,
-				 FIELD_PREP(AW_CHSEL_MASK, aw->chsel) | aw->i2sctrl);
+				 aw88258_chsel(aw) | aw->i2sctrl);
 	if (ret)
 		return ret;
 	return regmap_update_bits(aw->regmap, AW_REG_PLLCTRL1, AW_CCO_MUX, aw->pllctrl1);
@@ -413,7 +419,9 @@ static int aw88258_start(struct aw88258 *aw)
 
 	regmap_update_bits(aw->regmap, AW_REG_SYSCTRL2, AW_HMUTE, AW_HMUTE);
 	aw88258_apply_sense(aw);
-	ret = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL, AW_PWDN, 0);
+	ret = regmap_update_bits(aw->regmap, AW_REG_I2SCTRL, AW_CHSEL_MASK, aw88258_chsel(aw));
+	if (!ret)
+		ret = regmap_update_bits(aw->regmap, AW_REG_SYSCTRL, AW_PWDN, 0);
 	if (ret) {
 		aw88258_lose(aw, ret);
 		return ret;
@@ -757,8 +765,7 @@ static int aw88258_chsel_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value 
 	mutex_lock(&aw->lock);
 	if (aw->chsel != item + AW_CHSEL_LEFT) {
 		aw->chsel = item + AW_CHSEL_LEFT;
-		regmap_update_bits(aw->regmap, AW_REG_I2SCTRL, AW_CHSEL_MASK,
-				   FIELD_PREP(AW_CHSEL_MASK, aw->chsel));
+		regmap_update_bits(aw->regmap, AW_REG_I2SCTRL, AW_CHSEL_MASK, aw88258_chsel(aw));
 		ret = 1;
 	}
 	mutex_unlock(&aw->lock);
@@ -825,6 +832,34 @@ int aw88258_set_volume_limit(struct snd_soc_component *component, unsigned int l
 	return ret;
 }
 EXPORT_SYMBOL_GPL(aw88258_set_volume_limit);
+
+/*
+ * The stream comes from a protection of the speaker. Play its left slot,
+ * whatever "Amp Channel" says: the protection mixes the channels itself and
+ * knows the speaker as the one of the left channel; half of the right one
+ * would pass by its limits.
+ */
+int aw88258_set_protected(struct snd_soc_component *component, bool on)
+{
+	struct aw88258 *aw;
+	int ret = 0;
+
+	if (component->driver != &aw88258_component)
+		return -ENODEV;
+
+	aw = snd_soc_component_get_drvdata(component);
+	mutex_lock(&aw->lock);
+	if (aw->protected != on) {
+		aw->protected = on;
+		ret = regmap_update_bits(aw->regmap, AW_REG_I2SCTRL, AW_CHSEL_MASK,
+					 aw88258_chsel(aw));
+		if (ret && aw->running)
+			aw88258_lose(aw, ret);
+	}
+	mutex_unlock(&aw->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(aw88258_set_protected);
 
 /* Return the current and the voltage of the speaker over I2S while playing. */
 int aw88258_enable_sense(struct snd_soc_component *component, bool on)

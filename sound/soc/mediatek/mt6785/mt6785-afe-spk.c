@@ -476,6 +476,9 @@ static int spk_session_start(struct mt6785_afe_spk *spk)
 		if (mt6785_dsp_link_lost(link))
 			return -EIO;
 	}
+	/* The library mixes the channels and protects the left one. */
+	if (spk->amp)
+		aw88258_set_protected(spk->amp, spk->guard.active);
 
 	spk->reason = "start failed";
 	spk_set_state(spk, SPK_UNPROTECTED, spk->run_mode);
@@ -522,6 +525,8 @@ static void spk_fall_back(struct mt6785_afe_spk *spk, const char *reason)
 	spk->failures++;
 	spk->failure_time = ktime_get_boottime_seconds();
 	spk_set_state(spk, SPK_DIRECT, spk->run_mode);
+	if (spk->amp)
+		aw88258_set_protected(spk->amp, false);
 	spk_event(spk, reason, spk->failures, 0, 0);
 	dev_warn_ratelimited(spk->afe->dev, "speaker: %s, playing without DSP\n", reason);
 	spk_session_stop(spk);
@@ -591,6 +596,8 @@ static void spk_stop(struct mt6785_afe_spk *spk)
 	cancel_delayed_work(&spk->check_work);
 	spk_session_stop(spk);
 	spk_set_state(spk, SPK_IDLE, spk->run_mode);
+	if (spk->amp)
+		aw88258_set_protected(spk->amp, false);
 	spk->run_mode = SPK_MODE_OFF;
 	pm_runtime_put(spk->afe->dev);
 }
