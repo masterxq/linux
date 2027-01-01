@@ -549,7 +549,7 @@ static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
 		goto release;
 	}
 
-	/* A new vocproc is not muted, mute it before it gets the microphone */
+	/* A new vocproc is not muted */
 	if (mute && !q6cvp_mute_tx(cvp, true))
 		mute = false;
 
@@ -557,6 +557,16 @@ static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
 	if (ret) {
 		dev_err(dev, "failed to attach cvp to mvm: %d\n", ret);
 		goto disable;
+	}
+
+	/* No call at all is better than one that is not muted as it should be */
+	if (mute) {
+		ret = q6cvp_mute_tx(cvp, true);
+		if (ret) {
+			dev_err(dev, "path %d: not started, failed to mute the microphone: %d\n",
+				p->type, ret);
+			goto detach;
+		}
 	}
 
 	ret = q6mvm_start(mvm, true);
@@ -568,9 +578,6 @@ static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
 	rt->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	rt->active = true;
 	rt->started_at = jiffies;
-
-	if (mute && q6cvp_mute_tx(cvp, true))
-		dev_err(dev, "path %d: the microphone is NOT muted\n", p->type);
 
 	if (q6voice_get_call_active(p->v))
 		q6voice_ec_schedule_restart(p);
