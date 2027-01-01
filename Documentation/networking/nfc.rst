@@ -140,6 +140,14 @@ SOCK_SEQPACKET and protocol NFC_SOCKPROTO_CE, which needs CAP_NET_ADMIN, and
 binds it to the device, with nfc_protocol set to NFC_PROTO_ISO14443 and
 target_idx to 0.
 
+Before binding, setsockopt(SOL_NFC, NFC_CE_NFCID1) can request a fixed
+NFC-A identifier for this socket. Pass 4, 7 or 10 bytes in RF order, or
+zero bytes to cancel the request. The controller default applies otherwise.
+A four-byte identifier cannot start with 08 (dynamic) or 88 (cascade tag).
+In a seven-byte identifier the fourth byte cannot be 88. Changing the
+identifier after bind fails with EBUSY. The controller can reject a request
+at bind time. A fixed identifier permits tracking across activations.
+
 The device listens for readers from 'bind' until the socket is closed. It has to
 be powered, can have only one such socket, and neither polls nor accepts
 START_POLL meanwhile. 'bind' fails with EBUSY if the device is in use or if the

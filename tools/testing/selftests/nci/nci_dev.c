@@ -1138,6 +1138,63 @@ static int ce_expect(int fd, const __u8 *pkt, int len)
 	       0 : -1;
 }
 
+#define CE_ID(a, b, c, d, status) \
+	{ { 0x20, 0x02, 0x07, 0x01, 0x33, 0x04, a, b, c, d }, \
+	  { { 0x40, 0x02, 0x02, status, 0x00 } } }
+
+TEST_F(NCI, ce_nfcid1)
+{
+	const struct nci_step start[] = {
+		CE_SEL_INFO(0x20),
+		CE_ID(2, 1, 2, 3, 0),
+		CE_FWI,
+		ce_start_steps[2],
+		CE_ROUTE_HOST,
+		CE_DISCOVER,
+	};
+	const struct nci_step stop[] = {
+		ce_stop_steps[0],
+		CE_ROUTE_NONE,
+		CE_ID(8, 0, 0, 0, 0),
+		CE_SEL_INFO(0x00),
+	};
+	const __u8 id[] = { 2, 1, 2, 3 };
+	int sock = ce_socket();
+
+	ASSERT_GE(sock, 0);
+	EXPECT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCID1, id, 3), -1);
+	EXPECT_EQ(errno, EINVAL);
+	ASSERT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCID1, id, sizeof(id)), 0);
+	ASSERT_EQ(CE_BIND(sock, self, start), 0);
+	EXPECT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCID1, NULL, 0), -1);
+	EXPECT_EQ(errno, EBUSY);
+	EXPECT_EQ(CE_CLOSE(sock, self, stop), 0);
+
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_steps), 0);
+}
+
+TEST_F(NCI, ce_nfcid1_rejected)
+{
+	const struct nci_step rejected[] = {
+		CE_SEL_INFO(0x20),
+		CE_ID(2, 1, 2, 3, 1),
+		CE_ID(8, 0, 0, 0, 0),
+		CE_SEL_INFO(0x00),
+	};
+	const __u8 id[] = { 2, 1, 2, 3 };
+	int sock = ce_socket();
+
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCID1, id, sizeof(id)), 0);
+	EXPECT_EQ(CE_BIND(sock, self, rejected), -EBUSY);
+	ASSERT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCID1, NULL, 0), 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_steps), 0);
+}
+
 TEST_F(NCI, ce_session)
 {
 	int fd = self->virtual_nci_fd;

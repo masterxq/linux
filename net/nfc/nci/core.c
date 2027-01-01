@@ -1147,6 +1147,26 @@ static int nci_ce_set_config(struct nci_dev *ndev, __u8 id, __u8 val)
 			   msecs_to_jiffies(NCI_SET_CONFIG_TIMEOUT));
 }
 
+static int nci_ce_set_id(struct nci_dev *ndev, const u8 *id, u8 len)
+{
+	static const u8 dynamic_id[] = { 0x08, 0, 0, 0 };
+	struct nci_set_config_param param = {
+		.id = NCI_LA_NFCID1,
+		.len = len ? len : sizeof(dynamic_id),
+		.val = len ? id : dynamic_id,
+	};
+	int rc;
+
+	/* A lost response may still mean the controller applied the ID. */
+	ndev->ce_fixed_id = true;
+	rc = nci_request(ndev, nci_set_config_req, &param,
+			 msecs_to_jiffies(NCI_SET_CONFIG_TIMEOUT));
+	if (!rc && !len)
+		ndev->ce_fixed_id = false;
+
+	return rc;
+}
+
 static void nci_get_routing_req(struct nci_dev *ndev, const void *opt)
 {
 	ndev->routing_offhost = false;
@@ -1214,7 +1234,7 @@ static int nci_set_routing(struct nci_dev *ndev, bool to_host)
  * The table is empty after the reset that opens the device. Do not replace it
  * if somebody else routes to a secure element.
  */
-static int nci_route_to_host(struct nci_dev *ndev)
+static int nci_route_to_host(struct nci_dev *ndev, bool *routing_changed)
 {
 	int rc;
 
@@ -1225,6 +1245,7 @@ static int nci_route_to_host(struct nci_dev *ndev)
 	if (ndev->routing_offhost)
 		return -EBUSY;
 
+	*routing_changed = true;
 	return nci_set_routing(ndev, true);
 }
 
@@ -1253,11 +1274,13 @@ static void nci_ce_discover_req(struct nci_dev *ndev, const void *opt)
 }
 
 /* Back to the state after the reset, an error leaves it to the next one */
-static void nci_ce_restore(struct nci_dev *ndev)
+static void nci_ce_restore(struct nci_dev *ndev, bool routing_changed)
 {
-	if (nci_has_routing(ndev) && !ndev->routing_offhost &&
-	    nci_clear_routing(ndev))
+	if (routing_changed && nci_clear_routing(ndev))
 		pr_err("failed to clear the listen mode routing\n");
+
+	if (ndev->ce_fixed_id && nci_ce_set_id(ndev, NULL, 0))
+		pr_err("failed to restore dynamic NFCID1\n");
 
 	if (nci_ce_set_config(ndev, NCI_LA_SEL_INFO, 0))
 		pr_err("failed to reset the listen parameters\n");
@@ -1266,6 +1289,9 @@ static void nci_ce_restore(struct nci_dev *ndev)
 static int nci_ce_start(struct nfc_dev *nfc_dev)
 {
 	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
+	bool routing_changed = false;
+	const u8 *id = NULL;
+	u8 len;
 	int rc;
 
 	if (!memchr(ndev->supported_rf_interfaces, NCI_RF_INTERFACE_ISO_DEP,
@@ -1286,12 +1312,19 @@ static int nci_ce_start(struct nfc_dev *nfc_dev)
 	if (rc)
 		return rc;
 
+	len = nfc_ce_get_nfcid1(nfc_dev, &id);
+	if (len || ndev->ce_fixed_id) {
+		rc = nci_ce_set_id(ndev, id, len);
+		if (rc)
+			goto restore;
+	}
+
 	rc = nci_ce_set_config(ndev, NCI_LI_A_RATS_TB1, NCI_CE_FWI);
 	if (rc)
 		goto restore;
 
 	if (nci_has_routing(ndev)) {
-		rc = nci_route_to_host(ndev);
+		rc = nci_route_to_host(ndev, &routing_changed);
 		if (rc)
 			goto restore;
 	}
@@ -1309,7 +1342,7 @@ static int nci_ce_start(struct nfc_dev *nfc_dev)
 	return 0;
 
 restore:
-	nci_ce_restore(ndev);
+	nci_ce_restore(ndev, routing_changed);
 	return rc;
 }
 
@@ -1323,7 +1356,7 @@ static void nci_ce_stop(struct nfc_dev *nfc_dev)
 		pr_err("failed to stop listening\n");
 
 	ndev->ce_running = false;
-	nci_ce_restore(ndev);
+	nci_ce_restore(ndev, nci_has_routing(ndev));
 }
 
 static int nci_ce_send(struct nfc_dev *nfc_dev, struct sk_buff *skb)

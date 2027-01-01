@@ -322,6 +322,9 @@ struct sockaddr_nfc_llcp {
 #define RAW_PAYLOAD_DIGITAL	3
 #define RAW_PAYLOAD_PROPRIETARY	4
 
+/* SOL_NFC option for NFC_SOCKPROTO_CE, before bind */
+#define NFC_CE_NFCID1		1
+
 /* socket option names */
 #define NFC_LLCP_RW		0
 #define NFC_LLCP_MIUX		1

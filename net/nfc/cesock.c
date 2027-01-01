@@ -21,6 +21,10 @@ struct nfc_cesock {
 	struct sock sk;
 	struct nfc_dev *dev;
 
+	/* Immutable while bound */
+	u8 nfcid1_len;
+	u8 nfcid1[NFC_NFCID1_MAXSIZE];
+
 	/* Protected by ce_lock of the device */
 	u32 session;		/* Counts the activations */
 	u32 cmd_session;	/* Session of the command to respond to */
@@ -227,6 +231,53 @@ static void nfc_ce_stop(struct nfc_dev *dev, struct sock *sk)
 	device_unlock(&dev->dev);
 }
 
+/* ce_start and resume hold the device lock, which pins the owner. */
+u8 nfc_ce_get_nfcid1(struct nfc_dev *dev, const u8 **id)
+{
+	device_lock_assert(&dev->dev);
+
+	if (!dev->ce_sk)
+		return 0;
+
+	*id = nfc_cesock(dev->ce_sk)->nfcid1;
+	return nfc_cesock(dev->ce_sk)->nfcid1_len;
+}
+EXPORT_SYMBOL_GPL(nfc_ce_get_nfcid1);
+
+static int cesock_setsockopt(struct socket *sock, int level, int optname,
+			     sockptr_t optval, unsigned int optlen)
+{
+	struct sock *sk = sock->sk;
+	struct nfc_cesock *ce = nfc_cesock(sk);
+	u8 id[NFC_NFCID1_MAXSIZE];
+	int rc = 0;
+
+	if (level != SOL_NFC || optname != NFC_CE_NFCID1)
+		return -ENOPROTOOPT;
+
+	if (optlen && optlen != 4 && optlen != 7 && optlen != 10)
+		return -EINVAL;
+	if (optlen && copy_from_sockptr(id, optval, optlen))
+		return -EFAULT;
+
+	/* A single-size ID starting with 08 requests a random identifier. */
+	if (optlen == 4 && (id[0] == 0x08 || id[0] == 0x88))
+		return -EINVAL;
+	if (optlen == 7 && id[3] == 0x88)
+		return -EINVAL;
+
+	lock_sock(sk);
+	if (ce->dev) {
+		rc = -EBUSY;
+	} else {
+		ce->nfcid1_len = optlen;
+		memcpy(ce->nfcid1, id, optlen);
+	}
+	release_sock(sk);
+
+	return rc;
+}
+
 static int cesock_bind(struct socket *sock, struct sockaddr_unsized *_addr,
 		       int len)
 {
@@ -386,6 +437,7 @@ static const struct proto_ops cesock_ops = {
 	.owner          = THIS_MODULE,
 	.release        = cesock_release,
 	.bind           = cesock_bind,
+	.setsockopt     = cesock_setsockopt,
 	.connect        = sock_no_connect,
 	.socketpair     = sock_no_socketpair,
 	.accept         = sock_no_accept,
