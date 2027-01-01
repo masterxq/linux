@@ -948,6 +948,24 @@ static int mtk_dai_i2s_config(struct mtk_base_afe *afe,
 	return ret;
 }
 
+/*
+ * I2S0 as the return path of the amplifier behind I2S3: 48 kHz, 16 bit, both
+ * driven by the AFE. The speaker path enables the port without a stream.
+ */
+void mt6785_dai_i2s_setup_sense(struct mtk_base_afe *afe)
+{
+	struct mt6785_afe_private *afe_priv = afe->platform_priv;
+	struct mtk_afe_i2s_priv *i2s_priv = afe_priv->dai_priv[MT6785_DAI_I2S_0];
+	unsigned int rate = mt6785_rate_transform(afe->dev, 48000, MT6785_DAI_I2S_0);
+
+	if (i2s_priv)
+		i2s_priv->rate = 48000;
+	regmap_update_bits(afe->regmap, AFE_I2S_CON, I2S_CON_LPBK_CFG_MASK,
+			   I2S_IN_PAD_IO_MUX << I2SIN_PAD_SEL_SFT | rate << I2S_OUT_MODE_SFT |
+			   I2S_FMT_I2S << I2S_FMT_SFT |
+			   get_i2s_wlen(SNDRV_PCM_FORMAT_S16_LE) << I2S_WLEN_SFT);
+}
+
 static int mtk_dai_i2s_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *params,
 				 struct snd_soc_dai *dai)

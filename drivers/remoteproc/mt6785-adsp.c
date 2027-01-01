@@ -5,6 +5,7 @@
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/elf.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
@@ -13,6 +14,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
@@ -21,7 +23,9 @@
 #include <linux/remoteproc.h>
 #include <linux/remoteproc/mt6785-adsp.h>
 #include <linux/soc/mediatek/dvfsrc.h>
+#include <linux/spinlock.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #include "mt6785-adsp-regs.h"
 
@@ -29,6 +33,10 @@
 #define MT6785_ADSP_SUSPEND_TIMEOUT_MS	2000
 #define MT6785_ADSP_IPI_TIMEOUT_US	1000
 #define MT6785_ADSP_SPM_TIMEOUT_US	10000
+/* The core sleeps this long after its last user is gone. */
+#define MT6785_ADSP_IDLE_MS		1000
+/* The core holds the register semaphore for a few register accesses. */
+#define MT6785_ADSP_SEM_TIMEOUT_US	200
 #define MT6785_VOICE_STOP_TIMEOUT_US	50000
 #define MT6785_VOIP_FIRMWARE		"mediatek/mt6785-voip.bin"
 
@@ -87,6 +95,33 @@ struct mt6785_adsp_ipi {
 
 static_assert(sizeof(struct mt6785_adsp_ipi) == MT6785_ADSP_IPI_BYTES);
 
+/*
+ * Head of the firmware log in the shared memory; the ring positions and the
+ * text follow at the offsets given here. The firmware checks magic and size.
+ */
+struct mt6785_adsp_log {
+	__le32 magic;
+	__le32 size;
+	__le32 enable;
+	__le32 info_offset;
+	__le32 text_offset;
+	__le32 text_size;
+};
+
+/* Record the firmware leaves in the shared memory before it stops on an error. */
+struct mt6785_adsp_crash {
+	__le32 reserved0[67];
+	__le32 pc;
+	__le32 cause;
+	__le32 address;
+	__le32 reserved1[7];
+	char task[16];
+	__le32 reserved2[47];
+	char text[512];
+};
+
+static_assert(sizeof(struct mt6785_adsp_crash) == MT6785_ADSP_CRASH_BYTES);
+
 enum {
 	MT6785_ADSP_CLOCK_INFRA,
 	MT6785_ADSP_CLOCK_26M,
@@ -107,7 +142,7 @@ struct mt6785_adsp {
 	const struct reserved_mem *shared;
 	void *itcm_image;
 	void *dtcm_image;
-	/* Shared memory as the native firmware's DRAM, write-combined. */
+	/* Shared memory, write-combined; the native firmware's DRAM. */
 	void *dram;
 	struct completion boot_done;
 	struct completion suspend_done;
@@ -128,6 +163,23 @@ struct mt6785_adsp {
 	bool wdt_fired;
 	bool running;
 	bool suspended;
+	/* The core does not answer: stop it without its help */
+	bool failed;
+
+	/* Users of the bootloader's firmware */
+	struct mutex power_lock;	/* users, boot and sleep of the core */
+	unsigned int users;
+	struct delayed_work idle_work;
+	u32 cold_boots;
+	struct mutex tx_lock;		/* the one message slot to the core */
+	const struct mt6785_adsp_client_ops *client;
+	void *client_priv;
+	spinlock_t sem_lock;		/* host side of the register semaphore */
+	bool sem_held;
+	u32 sem_timeouts;
+	bool log_enable;
+	struct mt6785_adsp_crash crash;
+	u32 crashes;
 };
 
 static void mt6785_adsp_update(struct mt6785_adsp *dsp, u32 offset, u32 mask, bool set)
@@ -150,8 +202,16 @@ static irqreturn_t mt6785_adsp_ipc(int irq, void *data)
 
 	id = le32_to_cpu(msg.id);
 	len = le32_to_cpu(msg.len);
-	if (len < sizeof(__le32) || len > sizeof(msg.payload) ||
-	    get_unaligned_le32(msg.payload) != MT6785_ADSP_CORE_ID)
+	if (len < sizeof(__le32) || len > sizeof(msg.payload))
+		return IRQ_HANDLED;
+
+	if (id == MT6785_ADSP_IPI_AUDIO) {
+		if (dsp->client)
+			dsp->client->message(dsp->client_priv, msg.payload, len);
+		return IRQ_HANDLED;
+	}
+
+	if (get_unaligned_le32(msg.payload) != MT6785_ADSP_CORE_ID)
 		return IRQ_HANDLED;
 
 	if (id == MT6785_ADSP_IPI_READY)
@@ -173,31 +233,96 @@ static irqreturn_t mt6785_adsp_watchdog(int irq, void *data)
 	complete(&dsp->boot_done);
 	complete(&dsp->suspend_done);
 	dev_err_ratelimited(&rproc->dev, "HiFi3 watchdog fired\n");
+	if (dsp->client)
+		dsp->client->crashed(dsp->client_priv);
 
 	return IRQ_HANDLED;
 }
 
-static int mt6785_adsp_send(struct mt6785_adsp *dsp, u32 id, u32 value)
+static int mt6785_adsp_send_buf(struct mt6785_adsp *dsp, u32 id, const void *buf, size_t len)
 {
 	void __iomem *tx = dsp->dtcm + MT6785_ADSP_DTCM_BYTES -
 			   MT6785_ADSP_RX_END_OFFSET + MT6785_ADSP_IPI_BYTES;
 	struct mt6785_adsp_ipi msg = {
 		.id = cpu_to_le32(id),
-		.len = cpu_to_le32(sizeof(value)),
+		.len = cpu_to_le32(len),
 	};
 	u32 pending;
 	int ret;
 
+	if (len > sizeof(msg.payload))
+		return -EINVAL;
+
+	guard(mutex)(&dsp->tx_lock);
 	ret = readl_poll_timeout(dsp->cfg + MT6785_ADSP_SW_INT_SET, pending,
 				 !(pending & MT6785_ADSP_IPI_IRQ), 10,
 				 MT6785_ADSP_IPI_TIMEOUT_US);
 	if (ret)
 		return ret;
 
-	put_unaligned_le32(value, msg.payload);
+	memcpy(msg.payload, buf, len);
 	memcpy_toio(tx, &msg, sizeof(msg));
 	writel(MT6785_ADSP_IPI_IRQ, dsp->cfg + MT6785_ADSP_SW_INT_SET);
 	return 0;
+}
+
+static int mt6785_adsp_send(struct mt6785_adsp *dsp, u32 id, u32 value)
+{
+	__le32 payload = cpu_to_le32(value);
+
+	return mt6785_adsp_send_buf(dsp, id, &payload, sizeof(payload));
+}
+
+/* The end of the shared memory holds the log, the debug area and the crash record. */
+static u32 mt6785_adsp_tail(struct mt6785_adsp *dsp)
+{
+	return dsp->shared->size - MT6785_ADSP_TAIL_BYTES;
+}
+
+static void mt6785_adsp_log_init(struct mt6785_adsp *dsp)
+{
+	u32 tail = mt6785_adsp_tail(dsp);
+	struct mt6785_adsp_log *log = dsp->dram + tail;
+	__le64 area[] = {
+		cpu_to_le64(dsp->shared->base + tail),
+		cpu_to_le64(MT6785_ADSP_LOG_BYTES),
+		cpu_to_le64(dsp->shared->base + tail + MT6785_ADSP_CRASH_OFFSET),
+		cpu_to_le64(MT6785_ADSP_CRASH_BYTES),
+		cpu_to_le64(dsp->shared->base + tail + MT6785_ADSP_DEBUG_OFFSET),
+		cpu_to_le64(MT6785_ADSP_DEBUG_BYTES),
+	};
+	int ret;
+
+	memset(dsp->dram + tail, 0, MT6785_ADSP_TAIL_BYTES);
+	log->magic = cpu_to_le32(MT6785_ADSP_LOG_MAGIC);
+	log->size = cpu_to_le32(sizeof(*log));
+	log->info_offset = cpu_to_le32(MT6785_ADSP_LOG_INFO);
+	log->text_offset = cpu_to_le32(MT6785_ADSP_LOG_TEXT);
+	log->text_size = cpu_to_le32(MT6785_ADSP_LOG_BYTES - MT6785_ADSP_LOG_TEXT);
+	/* The core reads the head after the interrupt of the message. */
+	wmb();
+
+	ret = mt6785_adsp_send_buf(dsp, MT6785_ADSP_IPI_LOG_INIT, area, sizeof(area));
+	if (!ret && dsp->log_enable)
+		ret = mt6785_adsp_send(dsp, MT6785_ADSP_IPI_LOG_ENABLE, 1);
+	if (ret)
+		dev_warn(&dsp->rproc->dev, "HiFi3 log not available: %d\n", ret);
+}
+
+/* Keep what the firmware wrote about its error; the next start clears the area. */
+static void mt6785_adsp_save_crash(struct mt6785_adsp *dsp)
+{
+	struct mt6785_adsp_crash *crash = &dsp->crash;
+
+	memcpy(crash, dsp->dram + mt6785_adsp_tail(dsp) + MT6785_ADSP_CRASH_OFFSET,
+	       sizeof(*crash));
+	dsp->crashes++;
+	dev_err_ratelimited(&dsp->rproc->dev,
+			    "HiFi3 stopped: pc %#x (last seen %#x) cause %#x address %#x task %*pE: %*pE\n",
+			    le32_to_cpu(crash->pc), readl(dsp->cfg + MT6785_ADSP_DEBUG_PC),
+			    le32_to_cpu(crash->cause), le32_to_cpu(crash->address),
+			    (int)strnlen(crash->task, sizeof(crash->task)), crash->task,
+			    (int)strnlen(crash->text, sizeof(crash->text)), crash->text);
 }
 
 static int mt6785_adsp_release_awake(struct mt6785_adsp *dsp)
@@ -490,19 +615,28 @@ static int mt6785_adsp_attach(struct rproc *rproc)
 		goto halt;
 	}
 
-	dsp->suspended = false;
 	ret = mt6785_adsp_release_awake(dsp);
 	if (ret)
 		dev_warn(&rproc->dev, "HiFi3 did not acknowledge the wake lock release\n");
 
+	/* A resumed core still knows everything it was told before. */
+	if (!dsp->suspended) {
+		dsp->cold_boots++;
+		mt6785_adsp_log_init(dsp);
+		dev_info(&rproc->dev, "HiFi3 is ready\n");
+	}
+	dsp->suspended = false;
+	dsp->failed = false;
+
 	WRITE_ONCE(dsp->running, true);
-	dev_info(&rproc->dev, "HiFi3 is ready\n");
 	return 0;
 
 halt:
 	mt6785_adsp_halt(dsp);
 	if (native_voip)
 		mt6785_adsp_restore(dsp);
+	/* The next attempt starts from the saved images. */
+	dsp->suspended = false;
 disable_clocks:
 	mt6785_adsp_disable_clocks(dsp);
 	return ret;
@@ -515,45 +649,64 @@ static int mt6785_adsp_stop(struct rproc *rproc)
 {
 	struct mt6785_adsp *dsp = rproc->priv;
 
+	/* The remoteproc core does not know that the client let it sleep. */
+	if (!READ_ONCE(dsp->running))
+		return 0;
+
+	/* No semaphore access once the clocks are off. */
+	scoped_guard(spinlock_irqsave, &dsp->sem_lock)
+		WRITE_ONCE(dsp->running, false);
+
+	if (!native_voip && !dsp->suspended)
+		mt6785_adsp_save_crash(dsp);
+
 	mt6785_adsp_halt(dsp);
 	if (native_voip)
 		mt6785_adsp_restore(dsp);
 	mt6785_adsp_disable_clocks(dsp);
-	WRITE_ONCE(dsp->running, false);
 	return 0;
 }
 
-static int mt6785_adsp_detach(struct rproc *rproc)
+/* Put the firmware to sleep; it continues from there at the next start. */
+static int mt6785_adsp_sleep(struct mt6785_adsp *dsp)
 {
-	struct mt6785_adsp *dsp = rproc->priv;
 	void __iomem *status = dsp->dtcm + MT6785_ADSP_DTCM_BYTES -
 			       MT6785_ADSP_STATUS_END_OFFSET;
 	u32 state, idle = MT6785_ADSP_SLEEP_WFI | MT6785_ADSP_SLEEP_AXI_IDLE;
 	int ret;
 
+	reinit_completion(&dsp->suspend_done);
+	ret = mt6785_adsp_send(dsp, MT6785_ADSP_IPI_SUSPEND, MT6785_ADSP_CORE_ID);
+	if (ret)
+		return ret;
+
+	if (!wait_for_completion_timeout(&dsp->suspend_done,
+					 msecs_to_jiffies(MT6785_ADSP_SUSPEND_TIMEOUT_MS)))
+		return -ETIMEDOUT;
+	if (READ_ONCE(dsp->wdt_fired))
+		return -EIO;
+
+	return readl_poll_timeout(dsp->cfg + MT6785_ADSP_SLEEP_STATUS, state,
+				  (state & idle) == idle &&
+				  readl(status) == MT6785_ADSP_STATUS_SUSPENDED,
+				  100, MT6785_ADSP_SPM_TIMEOUT_US);
+}
+
+static int mt6785_adsp_detach(struct rproc *rproc)
+{
+	struct mt6785_adsp *dsp = rproc->priv;
+	int ret;
+
 	if (native_voip)
 		return mt6785_adsp_stop(rproc);
 
-	if (!READ_ONCE(dsp->wdt_fired)) {
-		reinit_completion(&dsp->suspend_done);
-		ret = mt6785_adsp_send(dsp, MT6785_ADSP_IPI_SUSPEND, MT6785_ADSP_CORE_ID);
+	/* Without its cooperation the core is stopped and starts from the saved images. */
+	if (!READ_ONCE(dsp->wdt_fired) && !dsp->failed) {
+		ret = mt6785_adsp_sleep(dsp);
 		if (ret)
-			return ret;
-
-		if (!wait_for_completion_timeout(&dsp->suspend_done,
-						msecs_to_jiffies(MT6785_ADSP_SUSPEND_TIMEOUT_MS)))
-			return -ETIMEDOUT;
-	}
-
-	if (!READ_ONCE(dsp->wdt_fired)) {
-		ret = readl_poll_timeout(dsp->cfg + MT6785_ADSP_SLEEP_STATUS, state,
-					 (state & idle) == idle &&
-					 readl(status) == MT6785_ADSP_STATUS_SUSPENDED,
-					 100, MT6785_ADSP_SPM_TIMEOUT_US);
-		if (ret)
-			return ret;
-
-		dsp->suspended = true;
+			dev_err(&rproc->dev, "HiFi3 does not go to sleep: %d\n", ret);
+		else
+			dsp->suspended = true;
 	}
 
 	return mt6785_adsp_stop(rproc);
@@ -575,9 +728,9 @@ struct mt6785_adsp *mt6785_adsp_get(struct device_node *np)
 		return ERR_PTR(-EPROBE_DEFER);
 
 	dsp = platform_get_drvdata(pdev);
-	if (!dsp || !native_voip) {
+	if (!dsp) {
 		put_device(&pdev->dev);
-		return ERR_PTR(dsp ? -EOPNOTSUPP : -EPROBE_DEFER);
+		return ERR_PTR(-EPROBE_DEFER);
 	}
 
 	return dsp;
@@ -590,10 +743,164 @@ void mt6785_adsp_put(struct mt6785_adsp *dsp)
 }
 EXPORT_SYMBOL_GPL(mt6785_adsp_put);
 
+/*
+ * Power of the core for its client. The remoteproc core only sees the first
+ * start: it would log each sleep of the firmware between two sounds.
+ */
+static int mt6785_adsp_power_on(struct mt6785_adsp *dsp)
+{
+	if (dsp->rproc->state == RPROC_DETACHED)
+		return rproc_boot(dsp->rproc);
+	return mt6785_adsp_attach(dsp->rproc);
+}
+
+static void mt6785_adsp_power_off(struct mt6785_adsp *dsp)
+{
+	if (READ_ONCE(dsp->running))
+		mt6785_adsp_detach(dsp->rproc);
+}
+
+/*
+ * Messages of the audio tasks go to one client. The callbacks run in interrupt
+ * context and stay registered until the client passes NULL.
+ */
+int mt6785_adsp_set_client(struct mt6785_adsp *dsp, const struct mt6785_adsp_client_ops *ops,
+			   void *priv)
+{
+	if (native_voip)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&dsp->power_lock);
+	if (dsp->users || (ops && dsp->client))
+		return -EBUSY;
+
+	/* The interrupts are only enabled while the core runs. */
+	cancel_delayed_work(&dsp->idle_work);
+	mt6785_adsp_power_off(dsp);
+	dsp->client_priv = priv;
+	dsp->client = ops;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_set_client);
+
+/*
+ * Start or wake the core for the audio tasks. @boots changes when the core
+ * started from its images and knows nothing about earlier messages. Call from
+ * a context without pending signals, such as a workqueue.
+ */
+int mt6785_adsp_request(struct mt6785_adsp *dsp, u32 *boots)
+{
+	int ret;
+
+	guard(mutex)(&dsp->power_lock);
+	/* A core that died without users is still there until the idle time is over. */
+	if (!dsp->users && READ_ONCE(dsp->wdt_fired))
+		mt6785_adsp_power_off(dsp);
+	if (!READ_ONCE(dsp->running)) {
+		ret = mt6785_adsp_power_on(dsp);
+		if (ret)
+			return ret;
+	}
+	dsp->users++;
+	*boots = dsp->cold_boots;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_request);
+
+/* @failed: the core did not behave, stop it now and start it from its images next time. */
+void mt6785_adsp_release(struct mt6785_adsp *dsp, bool failed)
+{
+	guard(mutex)(&dsp->power_lock);
+	if (WARN_ON(!dsp->users))
+		return;
+
+	dsp->failed |= failed;
+	if (--dsp->users)
+		return;
+
+	/* Stop a failed core here: the caller may start it again at once. */
+	if (dsp->failed)
+		mt6785_adsp_power_off(dsp);
+	else
+		mod_delayed_work(system_wq, &dsp->idle_work,
+				 msecs_to_jiffies(MT6785_ADSP_IDLE_MS));
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_release);
+
+static void mt6785_adsp_idle_work(struct work_struct *work)
+{
+	struct mt6785_adsp *dsp = container_of(work, struct mt6785_adsp, idle_work.work);
+
+	guard(mutex)(&dsp->power_lock);
+	if (!dsp->users)
+		mt6785_adsp_power_off(dsp);
+}
+
+/* Send a message to the audio tasks. May sleep. */
+int mt6785_adsp_audio_message(struct mt6785_adsp *dsp, const void *msg, size_t len)
+{
+	if (!READ_ONCE(dsp->running) || READ_ONCE(dsp->wdt_fired))
+		return -EIO;
+
+	return mt6785_adsp_send_buf(dsp, MT6785_ADSP_IPI_AUDIO, msg, len);
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_audio_message);
+
+/* Shared memory for messages and audio buffers, write-combined for the host. */
+void *mt6785_adsp_shared_memory(struct mt6785_adsp *dsp, dma_addr_t *addr, size_t *size)
+{
+	*addr = dsp->shared->base;
+	*size = mt6785_adsp_tail(dsp);
+	return dsp->dram;
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_shared_memory);
+
+/*
+ * The firmware switches audio memory interfaces and their interrupts itself.
+ * It guards its accesses to the enable registers with a hardware semaphore,
+ * which the host has to take for a read-modify-write of these registers as
+ * long as the core runs. Each side toggles its request bit by writing one and
+ * owns the semaphore when the bit reads back as one.
+ */
+void mt6785_adsp_lock_registers(struct mt6785_adsp *dsp, unsigned long *flags)
+	__acquires(&dsp->sem_lock)
+{
+	void __iomem *sem = dsp->cfg + MT6785_ADSP_SEMAPHORE;
+	unsigned int us;
+
+	spin_lock_irqsave(&dsp->sem_lock, *flags);
+	dsp->sem_held = false;
+	if (!dsp->running || native_voip)
+		return;
+
+	for (us = 0; us < MT6785_ADSP_SEM_TIMEOUT_US; us++) {
+		writel(MT6785_ADSP_SEM_AFE_HOST, sem);
+		if (readl(sem) & MT6785_ADSP_SEM_AFE_HOST) {
+			dsp->sem_held = true;
+			return;
+		}
+		udelay(1);
+	}
+	/* The core died with the semaphore: nobody else writes the registers. */
+	dsp->sem_timeouts++;
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_lock_registers);
+
+void mt6785_adsp_unlock_registers(struct mt6785_adsp *dsp, unsigned long flags)
+	__releases(&dsp->sem_lock)
+{
+	if (dsp->sem_held)
+		writel(MT6785_ADSP_SEM_AFE_HOST, dsp->cfg + MT6785_ADSP_SEMAPHORE);
+	spin_unlock_irqrestore(&dsp->sem_lock, flags);
+}
+EXPORT_SYMBOL_GPL(mt6785_adsp_unlock_registers);
+
 int mt6785_adsp_voice_open(struct mt6785_adsp *dsp)
 {
 	int ret;
 
+	if (!native_voip)
+		return -EOPNOTSUPP;
 	if (atomic_cmpxchg(&dsp->voice_open, 0, 1))
 		return -EBUSY;
 
@@ -755,6 +1062,78 @@ static const struct file_operations mt6785_adsp_memory_fops = {
 	.llseek = default_llseek,
 };
 
+static void mt6785_adsp_shutdown(void *data)
+{
+	struct mt6785_adsp *dsp = data;
+
+	if (!native_voip)
+		mt6785_adsp_power_off(dsp);
+}
+
+/* The last text the firmware logged, oldest first; needs firmware_log_enable. */
+static int mt6785_adsp_log_show(struct seq_file *m, void *unused)
+{
+	struct mt6785_adsp *dsp = m->private;
+	void *log = dsp->dram + mt6785_adsp_tail(dsp);
+	__le32 *read_pos = log + MT6785_ADSP_LOG_READ_POS;
+	u32 size = MT6785_ADSP_LOG_BYTES - MT6785_ADSP_LOG_TEXT;
+	u32 pos = le32_to_cpup(log + MT6785_ADSP_LOG_WRITE_POS);
+	const char *text = log + MT6785_ADSP_LOG_TEXT;
+	u32 i;
+
+	if (pos >= size)
+		return -EIO;
+	for (i = 0; i < size; i++) {
+		char c = text[(pos + i) % size];
+
+		if (c)
+			seq_putc(m, c);
+	}
+	/* The firmware stops to write when nobody reads. */
+	*read_pos = cpu_to_le32(pos);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt6785_adsp_log);
+
+static int mt6785_adsp_log_enable_get(void *data, u64 *val)
+{
+	struct mt6785_adsp *dsp = data;
+
+	*val = dsp->log_enable;
+	return 0;
+}
+
+static int mt6785_adsp_log_enable_set(void *data, u64 val)
+{
+	struct mt6785_adsp *dsp = data;
+
+	guard(mutex)(&dsp->power_lock);
+	dsp->log_enable = val;
+	/* A sleeping core gets the setting with its next cold start. */
+	if (!READ_ONCE(dsp->running))
+		return 0;
+	return mt6785_adsp_send(dsp, MT6785_ADSP_IPI_LOG_ENABLE, dsp->log_enable);
+}
+DEFINE_DEBUGFS_ATTRIBUTE(mt6785_adsp_log_enable_fops, mt6785_adsp_log_enable_get,
+			 mt6785_adsp_log_enable_set, "%llu\n");
+
+static int mt6785_adsp_state_show(struct seq_file *m, void *unused)
+{
+	struct mt6785_adsp *dsp = m->private;
+	struct mt6785_adsp_crash *crash = &dsp->crash;
+
+	seq_printf(m, "running: %d\nusers: %u\nboots: %u\nsemaphore timeouts: %u\ncrashes: %u\n",
+		   dsp->running, dsp->users, dsp->cold_boots, dsp->sem_timeouts, dsp->crashes);
+	if (dsp->crashes)
+		seq_printf(m, "last crash: pc %#x cause %#x address %#x task %*pE: %*pE\n",
+			   le32_to_cpu(crash->pc), le32_to_cpu(crash->cause),
+			   le32_to_cpu(crash->address),
+			   (int)strnlen(crash->task, sizeof(crash->task)), crash->task,
+			   (int)strnlen(crash->text, sizeof(crash->text)), crash->text);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mt6785_adsp_state);
+
 static int mt6785_adsp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -812,11 +1191,11 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 	 * The bootloader's firmware DRAM takes no writes from the host; the
 	 * native firmware is loaded into the shared memory instead.
 	 */
-	if (native_voip) {
-		dsp->dram = devm_memremap(dev, shared->base, shared->size, MEMREMAP_WC);
-		if (IS_ERR(dsp->dram))
-			return PTR_ERR(dsp->dram);
-	}
+	if (shared->size <= MT6785_ADSP_TAIL_BYTES)
+		return dev_err_probe(dev, -EINVAL, "HiFi3 shared memory too small\n");
+	dsp->dram = devm_memremap(dev, shared->base, shared->size, MEMREMAP_WC);
+	if (IS_ERR(dsp->dram))
+		return PTR_ERR(dsp->dram);
 
 	dsp->infra = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,infracfg");
 	if (IS_ERR(dsp->infra))
@@ -847,6 +1226,9 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 
 	init_completion(&dsp->boot_done);
 	init_completion(&dsp->suspend_done);
+	mutex_init(&dsp->power_lock);
+	mutex_init(&dsp->tx_lock);
+	spin_lock_init(&dsp->sem_lock);
 	dsp->ipc_irq = platform_get_irq_byname(pdev, "ipc");
 	if (dsp->ipc_irq < 0)
 		return dsp->ipc_irq;
@@ -867,18 +1249,32 @@ static int mt6785_adsp_probe(struct platform_device *pdev)
 
 	rproc->state = RPROC_DETACHED;
 	rproc->auto_boot = false;
-	rproc->sysfs_read_only = native_voip;
+	rproc->sysfs_read_only = true;
 	dsp->rproc = rproc;
 	atomic_set(&dsp->voice_open, 0);
 	ret = devm_rproc_add(dev, rproc);
 	if (ret)
 		return ret;
 
+	ret = devm_add_action_or_reset(dev, mt6785_adsp_shutdown, dsp);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(dev, &dsp->idle_work, mt6785_adsp_idle_work);
+	if (ret)
+		return ret;
+
 	if (native_voip) {
 		debugfs_create_file("voice", 0400, rproc->dbg_dir, dsp, &mt6785_voice_stats_fops);
-		debugfs_create_file_size("memory", 0400, rproc->dbg_dir, dsp,
-					 &mt6785_adsp_memory_fops, shared->size);
+	} else {
+		debugfs_create_file("core", 0400, rproc->dbg_dir, dsp, &mt6785_adsp_state_fops);
+		debugfs_create_file("firmware_log", 0400, rproc->dbg_dir, dsp,
+				    &mt6785_adsp_log_fops);
+		debugfs_create_file_unsafe("firmware_log_enable", 0600, rproc->dbg_dir, dsp,
+					   &mt6785_adsp_log_enable_fops);
 	}
+	debugfs_create_file_size("memory", 0400, rproc->dbg_dir, dsp, &mt6785_adsp_memory_fops,
+				 shared->size);
 
 	platform_set_drvdata(pdev, dsp);
 	return 0;
@@ -888,7 +1284,20 @@ static int mt6785_adsp_suspend(struct device *dev)
 {
 	struct mt6785_adsp *dsp = dev_get_drvdata(dev);
 
-	return READ_ONCE(dsp->running) ? -EBUSY : 0;
+	if (native_voip)
+		return READ_ONCE(dsp->running) ? -EBUSY : 0;
+
+	guard(mutex)(&dsp->power_lock);
+	if (!READ_ONCE(dsp->running))
+		return 0;
+
+	/* The audio registers lose their power in system sleep: the tasks must not run. */
+	if (dsp->users)
+		return -EBUSY;
+
+	cancel_delayed_work(&dsp->idle_work);
+	mt6785_adsp_power_off(dsp);
+	return 0;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(mt6785_adsp_pm, mt6785_adsp_suspend, NULL);

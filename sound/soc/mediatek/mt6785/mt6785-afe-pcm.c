@@ -29,6 +29,9 @@
 #include "mt6785-afe-mtcmos.h"
 #include "mt6785-interconnection.h"
 
+/* The HiFi3 clears its interrupt after 3 to 100 us */
+#define MT6785_DSP_CLEAR_US	200
+
 static const struct snd_pcm_hardware mt6785_afe_hardware = {
 	.info = (SNDRV_PCM_INFO_MMAP |
 		 SNDRV_PCM_INFO_INTERLEAVED |
@@ -109,7 +112,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_spk_dl_ops,
 	},
 	{
 		.name = "DL12",
@@ -121,7 +124,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "DL2",
@@ -133,7 +136,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "DL3",
@@ -145,7 +148,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "DL4",
@@ -157,7 +160,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "DL5",
@@ -169,7 +172,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "DL6",
@@ -181,7 +184,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "DL7",
@@ -193,7 +196,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "DL8",
@@ -205,7 +208,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL1",
@@ -217,7 +220,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL2",
@@ -229,7 +232,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL3",
@@ -241,7 +244,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL4",
@@ -253,7 +256,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL5",
@@ -278,7 +281,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_spk_ul_ops,
 	},
 	{
 		.name = "UL7",
@@ -290,7 +293,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL8",
@@ -302,7 +305,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL_MONO_1",
@@ -314,7 +317,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL_MONO_2",
@@ -326,7 +329,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "UL_MONO_3",
@@ -338,7 +341,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_DAI_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 	{
 		.name = "HDMI",
@@ -350,7 +353,7 @@ static struct snd_soc_dai_driver mt6785_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt6785_afe_fe_ops,
 	},
 };
 
@@ -1211,6 +1214,7 @@ static const struct mtk_base_memif_data memif_data[MT6785_MEMIF_NUM] = {
 	},
 };
 
+/* The common code must not clear an interrupt itself, see mt6785_afe_clear_irqs(). */
 static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 	[MT6785_IRQ_0] = {
 		.id = MT6785_IRQ_0,
@@ -1222,7 +1226,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ0_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ0_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ0_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_1] = {
@@ -1235,7 +1239,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ1_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ1_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ1_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_2] = {
@@ -1248,7 +1252,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ2_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ2_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ2_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_3] = {
@@ -1261,7 +1265,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ3_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ3_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ3_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_4] = {
@@ -1274,7 +1278,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ4_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ4_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ4_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_5] = {
@@ -1287,7 +1291,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ5_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ5_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ5_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_6] = {
@@ -1300,7 +1304,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ6_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ6_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ6_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_7] = {
@@ -1313,7 +1317,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ7_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ7_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ7_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_8] = {
@@ -1326,7 +1330,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ8_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ8_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ8_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_9] = {
@@ -1339,7 +1343,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ9_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ9_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ9_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_10] = {
@@ -1352,7 +1356,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ10_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ10_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ10_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_11] = {
@@ -1365,7 +1369,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ11_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ11_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ11_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_12] = {
@@ -1378,7 +1382,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ12_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ12_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ12_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_13] = {
@@ -1391,7 +1395,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ13_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ13_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ13_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_14] = {
@@ -1404,7 +1408,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ14_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ14_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ14_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_15] = {
@@ -1417,7 +1421,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ15_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ15_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ15_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_16] = {
@@ -1430,7 +1434,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ16_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ16_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ16_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_17] = {
@@ -1443,7 +1447,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ17_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ17_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ17_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_18] = {
@@ -1456,7 +1460,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ18_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ18_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ18_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_19] = {
@@ -1469,7 +1473,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ19_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ19_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ19_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_20] = {
@@ -1482,7 +1486,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ20_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ20_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ20_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_21] = {
@@ -1495,7 +1499,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ21_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ21_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ21_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_22] = {
@@ -1508,7 +1512,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ22_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ22_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ22_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_23] = {
@@ -1521,7 +1525,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ23_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ23_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ23_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_24] = {
@@ -1534,7 +1538,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ24_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ24_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ24_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_25] = {
@@ -1547,7 +1551,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ25_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ25_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ25_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_26] = {
@@ -1560,7 +1564,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = IRQ26_MCU_MODE_MASK,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ26_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ26_MCU_CLR_SFT,
 	},
 	[MT6785_IRQ_31] = {
@@ -1573,7 +1577,7 @@ static const struct mtk_base_irq_data irq_data[MT6785_IRQ_NUM] = {
 		.irq_fs_maskbit = -1,
 		.irq_en_reg = AFE_IRQ_MCU_CON0,
 		.irq_en_shift = IRQ31_MCU_ON_SFT,
-		.irq_clr_reg = AFE_IRQ_MCU_CLR,
+		.irq_clr_reg = -1,
 		.irq_clr_shift = IRQ31_MCU_CLR_SFT,
 	},
 };
@@ -1614,6 +1618,10 @@ static bool mt6785_is_volatile_reg(struct device *dev, unsigned int reg)
 	case AUDIO_TOP_CON0:	/* reg bit controlled by CCF */
 	case AUDIO_TOP_CON1:	/* reg bit controlled by CCF */
 	case AUDIO_TOP_CON3:
+	case AFE_DAC_CON0:	/* the HiFi3 switches its interfaces ... */
+	case AFE_IRQ_MCU_CON0:	/* ... and interrupts itself */
+	case AFE_IRQ_MCU_EN:
+	case AFE_IRQ_MCU_DSP_EN:
 	case AFE_DL1_CUR_MSB:
 	case AFE_DL1_CUR:
 	case AFE_DL1_END:
@@ -1875,6 +1883,42 @@ static void mt6785_afe_regmap_release(void *data)
 	regmap_reinit_cache(regmap, &mt6785_afe_regmap_config_released);
 }
 
+/*
+ * The HiFi3 clears its interrupts in the same register, and a write of the host
+ * right after that of the HiFi3 undoes it. The HiFi3 then handles the interrupt
+ * twice; its firmware takes the second one for an underflow and restarts all
+ * its streams. Write only while none of its interrupts is pending: a new one
+ * takes the core longer than the write.
+ */
+void mt6785_afe_clear_irqs(struct mtk_base_afe *afe, unsigned int irqs)
+{
+	unsigned int status = 0, dsp_en = 0, us;
+	unsigned long flags;
+
+	if (!irqs)
+		return;
+
+	local_irq_save(flags);
+	if (!regmap_read(afe->regmap, AFE_IRQ_MCU_DSP_EN, &dsp_en) && dsp_en) {
+		for (us = 0; us < MT6785_DSP_CLEAR_US; us++) {
+			if (regmap_read(afe->regmap, AFE_IRQ_MCU_STATUS, &status) ||
+			    !(status & dsp_en & AFE_IRQ_STATUS_BITS))
+				break;
+			udelay(1);
+		}
+	}
+	regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, irqs);
+	local_irq_restore(flags);
+}
+
+/* The interrupt of a front end, after mtk_afe_fe_trigger() disabled it */
+void mt6785_afe_clear_memif_irq(struct mtk_base_afe *afe, int id)
+{
+	const struct mtk_base_irq_data *irq = afe->irqs[afe->memif[id].irq_usage].irq_data;
+
+	mt6785_afe_clear_irqs(afe, BIT(irq->irq_clr_shift));
+}
+
 static irqreturn_t mt6785_afe_irq_handler(int irq_id, void *dev)
 {
 	struct mtk_base_afe *afe = dev;
@@ -1920,10 +1964,7 @@ static irqreturn_t mt6785_afe_irq_handler(int irq_id, void *dev)
 	}
 
 err_irq:
-	/* clear irq */
-	regmap_write(afe->regmap,
-		     AFE_IRQ_MCU_CLR,
-		     status_mcu);
+	mt6785_afe_clear_irqs(afe, status_mcu);
 
 	return IRQ_HANDLED;
 }
@@ -2065,6 +2106,7 @@ static const dai_register_cb dai_register_cbs[] = {
 	mt6785_dai_pcm_register,
 	mt6785_dai_hostless_register,
 	mt6785_dai_memif_register,
+	mt6785_afe_spk_register,
 };
 
 static snd_pcm_uframes_t mt6785_afe_pcm_pointer(struct snd_soc_component *component,
@@ -2279,7 +2321,20 @@ static const struct of_device_id mt6785_afe_pcm_dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6785_afe_pcm_dt_match);
 
+static int mt6785_afe_prepare(struct device *dev)
+{
+	mt6785_afe_spk_sleep(dev_get_drvdata(dev), true);
+	return 0;
+}
+
+static void mt6785_afe_complete(struct device *dev)
+{
+	mt6785_afe_spk_sleep(dev_get_drvdata(dev), false);
+}
+
 static const struct dev_pm_ops mt6785_afe_pm_ops = {
+	.prepare = pm_sleep_ptr(mt6785_afe_prepare),
+	.complete = pm_sleep_ptr(mt6785_afe_complete),
 	RUNTIME_PM_OPS(mt6785_afe_runtime_suspend,
 		       mt6785_afe_runtime_resume, NULL)
 };

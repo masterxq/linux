@@ -116,12 +116,25 @@ enum {
 struct clk;
 
 struct mt6785_afe_dsp;
+struct mt6785_afe_spk;
+
+void mt6785_afe_clear_irqs(struct mtk_base_afe *afe, unsigned int irqs);
+void mt6785_afe_clear_memif_irq(struct mtk_base_afe *afe, int id);
 
 extern const struct snd_soc_dai_ops mt6785_afe_dsp_ul_ops;
 int mt6785_afe_dsp_init(struct mtk_base_afe *afe);
 bool mt6785_afe_dsp_memif(int id);
 void mt6785_afe_dsp_period(struct mtk_base_afe *afe, struct mtk_base_afe_memif *memif);
 snd_pcm_uframes_t mt6785_afe_dsp_pointer(struct mtk_base_afe *afe);
+
+/* front ends; their enable registers are shared with the HiFi3 */
+extern const struct snd_soc_dai_ops mt6785_afe_fe_ops;
+extern const struct snd_soc_dai_ops mt6785_afe_spk_dl_ops;
+extern const struct snd_soc_dai_ops mt6785_afe_spk_ul_ops;
+int mt6785_afe_spk_register(struct mtk_base_afe *afe);
+int mt6785_afe_spk_init_link(struct snd_soc_pcm_runtime *rtd);
+void mt6785_afe_spk_exit_link(struct snd_soc_pcm_runtime *rtd);
+void mt6785_afe_spk_sleep(struct mtk_base_afe *afe, bool asleep);
 
 struct mt6785_afe_private {
 	struct clk **clk;
@@ -156,6 +169,9 @@ struct mt6785_afe_private {
 
 	/* capture processed by the HiFi3 */
 	struct mt6785_afe_dsp *dsp;
+
+	/* speaker path through the HiFi3 */
+	struct mt6785_afe_spk *spk;
 };
 
 int mt6785_dai_adda_register(struct mtk_base_afe *afe);
@@ -163,6 +179,7 @@ int mt6785_dai_i2s_register(struct mtk_base_afe *afe);
 int mt6785_dai_pcm_register(struct mtk_base_afe *afe);
 int mt6785_dai_hostless_register(struct mtk_base_afe *afe);
 
+void mt6785_dai_i2s_setup_sense(struct mtk_base_afe *afe);
 int mt6785_dai_i2s_set_share(struct mtk_base_afe *afe, const char *main_i2s_name,
 			     const char *secondary_i2s_name);
 
