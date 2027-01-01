@@ -214,6 +214,12 @@ static void q6voice_put_cal(struct q6voice_path_runtime *rt)
 	rt->cal_fw = NULL;
 }
 
+/* The vocproc runs topologies that are not built into the DSP */
+static bool q6voice_is_custom(const struct q6voice_path_runtime *rt)
+{
+	return rt->cal_fw && rt->cal.tx_topo;
+}
+
 /* The topologies of the phone are not built into the DSP, it has to get them */
 static int q6voice_register_topologies(struct q6voice_path *p)
 {
@@ -304,6 +310,8 @@ static bool q6voice_cal_enables(const struct q6voice_cal *cal, u32 module_id)
  * give up on the others. No answer at all is.
  *
  * With @restart, leave out the switch of the echo canceller.
+ *
+ * Return: the number of refused parameters, or an error if none was accepted.
  */
 static int q6voice_send_cal(struct q6voice_path *p, struct q6voice_session *cvp,
 			    bool restart)
@@ -330,7 +338,7 @@ static int q6voice_send_cal(struct q6voice_path *p, struct q6voice_session *cvp,
 	dev_dbg(p->v->dev, "path %d: DSP took %u of %u parameters\n",
 		p->type, accepted, rt->cal.num_params);
 
-	return accepted ? 0 : -EIO;
+	return accepted ? rt->cal.num_params - accepted : -EIO;
 }
 
 static int q6voice_port_format(struct q6voice_path *p, int port,
@@ -398,7 +406,8 @@ q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics,
 	if (custom) {
 		cfg.tx_topo = p->runtime->cal.tx_topo;
 		cfg.rx_topo = p->runtime->cal.rx_topo;
-		ec_module = p->runtime->cal.ec_module;
+		/* These modules need the calibration again, but no restart */
+		ec_module = 0;
 
 		ret = q6voice_register_topologies(p);
 		if (ret) {
@@ -431,12 +440,14 @@ q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics,
 			goto release;
 	}
 
-	ret = q6voice_send_cal(p, cvp, false);
-	if (ret)
-		goto release;
+	/* A custom topology gets its calibration once it runs */
+	if (!custom) {
+		ret = q6voice_send_cal(p, cvp, false);
+		if (ret < 0)
+			goto release;
+	}
 
 	if (ec_module && !q6voice_cal_enables(&p->runtime->cal, ec_module)) {
-		/* Off, or with a switch of its own that is not known here */
 		dev_info(dev, "path %d: the calibration does not switch on the echo canceller %#x, it is not restarted after the answer\n",
 			 p->type, ec_module);
 		ec_module = 0;
@@ -470,6 +481,11 @@ static void q6voice_ec_schedule_restart(struct q6voice_path *p)
 {
 	struct q6voice_path_runtime *rt = p->runtime;
 	unsigned long due, earliest;
+
+	if (q6voice_is_custom(rt)) {
+		q6voice_ec_queue(p, Q6VOICE_EC_CALIBRATE, jiffies);
+		return;
+	}
 
 	if (!rt->cal_fw || !rt->ec_module) {
 		dev_dbg(p->v->dev, "path %d: no echo canceller to restart\n",
@@ -506,6 +522,9 @@ static int q6voice_ec_switch(struct q6voice_path *p, bool on)
 /*
  * Restart the echo canceller. It starts with values of its own, so it gets
  * its calibration afterwards; sent before, that would keep it passed through.
+ *
+ * A custom topology only gets its calibration again: the sample rate of an
+ * outgoing call may be set after the path started, with new modules then.
  */
 static void q6voice_ec_work(struct work_struct *work)
 {
@@ -540,9 +559,15 @@ static void q6voice_ec_work(struct work_struct *work)
 		rt->ec_step = Q6VOICE_EC_IDLE;
 		ret = q6voice_send_cal(p, rt->sessions[Q6VOICE_SERVICE_CVP],
 				       true);
-		if (ret)
-			dev_warn(p->v->dev, "path %d: calibration after the restart of the echo canceller failed: %d\n",
+		if (ret < 0)
+			dev_warn(p->v->dev, "path %d: calibration after the answer failed: %d\n",
 				 p->type, ret);
+		else if (q6voice_is_custom(rt) && ret)
+			dev_warn(p->v->dev, "path %d: the DSP refused %d of %u parameters\n",
+				 p->type, ret, rt->cal.num_params);
+		else if (q6voice_is_custom(rt))
+			dev_info(p->v->dev, "path %d: calibrated again after the answer\n",
+				 p->type);
 		else
 			dev_info(p->v->dev, "path %d: echo canceller restarted\n",
 				 p->type);
@@ -593,15 +618,30 @@ static int q6voice_path_run(struct q6voice_path *p, struct q6voice_session *cvp)
 		goto detach;
 	}
 
+	/*
+	 * The start sets the sample rate of the call. The DSP creates the
+	 * modules again for it, and they accept only values that fit the rate.
+	 */
+	if (q6voice_is_custom(rt)) {
+		ret = q6voice_send_cal(p, cvp, false);
+		if (ret < 0) {
+			dev_err(dev, "path %d: calibration failed: %d\n",
+				p->type, ret);
+			goto stop;
+		}
+	}
+
 	rt->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	rt->active = true;
 	rt->started_at = jiffies;
 
-	if (q6voice_get_call_active(p->v))
+	if (!q6voice_is_custom(rt) && q6voice_get_call_active(p->v))
 		q6voice_ec_schedule_restart(p);
 
 	return 0;
 
+stop:
+	q6mvm_start(mvm, false);
 detach:
 	q6mvm_attach(mvm, cvp, false);
 disable:

@@ -17,8 +17,7 @@
  * A file for topologies that are not built into the DSP starts with a header
  * that names them, before the first block:
  *
- *	magic "Q6VTOP01", topology of the uplink, topology of the downlink,
- *	module ID of the echo canceller or 0
+ *	magic "Q6VTOP01", topology of the uplink, topology of the downlink
  */
 
 #include <linux/align.h>
@@ -38,8 +37,7 @@
 /* Offsets in the header that names the topologies */
 #define TOPO_HDR_TX_TOPO	8
 #define TOPO_HDR_RX_TOPO	12
-#define TOPO_HDR_EC_MODULE	16
-#define TOPO_HDR_SIZE		20
+#define TOPO_HDR_SIZE		16
 
 /* Offsets in the header of a block */
 #define CAL_HDR_VERSION		8
@@ -115,7 +113,6 @@ int q6voice_cal_init(struct q6voice_cal *cal, const void *data, size_t size)
 	    !memcmp(data, Q6VOICE_TOPO_MAGIC, TOPO_HDR_TX_TOPO)) {
 		cal->tx_topo = get_unaligned_le32(data + TOPO_HDR_TX_TOPO);
 		cal->rx_topo = get_unaligned_le32(data + TOPO_HDR_RX_TOPO);
-		cal->ec_module = get_unaligned_le32(data + TOPO_HDR_EC_MODULE);
 		if (!cal->tx_topo || !cal->rx_topo)
 			return -EINVAL;
 
