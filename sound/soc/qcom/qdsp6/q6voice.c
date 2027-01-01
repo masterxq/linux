@@ -11,6 +11,7 @@
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include "q6afe.h"
+#include "q6core.h"
 #include "q6cvp.h"
 #include "q6cvs.h"
 #include "q6mvm.h"
@@ -200,7 +201,32 @@ static void q6voice_put_cal(struct q6voice_path_runtime *rt)
 	rt->cal_fw = NULL;
 }
 
-static int q6voice_load_cal(struct q6voice_path *p, unsigned int num_mics)
+/* The topologies of the phone are not built into the DSP, it has to get them */
+static int q6voice_register_topologies(struct q6voice_path *p)
+{
+	struct device *dev = p->v->dev;
+	const struct firmware *fw;
+	int ret;
+
+	char *name __free(kfree) =
+		kasprintf(GFP_KERNEL, "%s/topologies.bin", p->v->cal_path);
+	if (!name)
+		return -ENOMEM;
+
+	ret = request_firmware_direct(&fw, name, dev);
+	if (!ret) {
+		ret = q6core_register_topologies(fw->data, fw->size);
+		release_firmware(fw);
+	}
+	if (ret)
+		dev_warn(dev, "path %d: the DSP did not get the topologies of %s: %d\n",
+			 p->type, name, ret);
+
+	return ret;
+}
+
+static int q6voice_load_cal(struct q6voice_path *p, unsigned int num_mics,
+			    bool custom)
 {
 	struct q6voice_path_runtime *rt = p->runtime;
 	const unsigned int *settings = rt->tuning.settings;
@@ -209,7 +235,8 @@ static int q6voice_load_cal(struct q6voice_path *p, unsigned int num_mics)
 	int ret;
 
 	char *name __free(kfree) =
-		kasprintf(GFP_KERNEL, "%s/%s-%umic-%s.bin", p->v->cal_path,
+		kasprintf(GFP_KERNEL, "%s/%s%s-%umic-%s.bin", p->v->cal_path,
+			  custom ? "custom-" : "",
 			  q6voice_output_names[settings[Q6VOICE_OUTPUT]],
 			  num_mics,
 			  q6voice_band_names[settings[Q6VOICE_BAND]]);
@@ -218,6 +245,10 @@ static int q6voice_load_cal(struct q6voice_path *p, unsigned int num_mics)
 
 	/* Never wait for userspace here, the call is starting */
 	ret = request_firmware_direct(&fw, name, dev);
+	if (ret == -ENOENT && custom) {
+		dev_dbg(dev, "path %d: no %s\n", p->type, name);
+		return ret;
+	}
 	if (ret) {
 		dev_warn(dev, "path %d: calibration %s not loaded: %d\n",
 			 p->type, name, ret);
@@ -225,6 +256,8 @@ static int q6voice_load_cal(struct q6voice_path *p, unsigned int num_mics)
 	}
 
 	ret = q6voice_cal_init(&rt->cal, fw->data, fw->size);
+	if (!ret && custom != !!rt->cal.tx_topo)
+		ret = -EINVAL;
 	if (ret) {
 		dev_warn(dev, "path %d: calibration %s (%zu bytes) is invalid\n",
 			 p->type, name, fw->size);
@@ -325,7 +358,8 @@ static void q6voice_init_format(struct q6cvp_format *fmt, unsigned int rate,
  * these topologies gets no reference signal.
  */
 static struct q6voice_session *
-q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics)
+q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics,
+			 bool custom)
 {
 	struct q6cvp_config cfg = {
 		.tx_port = q6afe_get_port_id(p->tx_port),
@@ -341,9 +375,23 @@ q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics)
 	u32 ec_module;
 	int ret;
 
-	ret = q6voice_load_cal(p, num_mics);
+	ret = q6voice_load_cal(p, num_mics, custom);
 	if (ret)
 		return ERR_PTR(ret);
+
+	ec_module = num_mics == 2 ? VOICE_MODULE_DM_FLUENCE
+				  : VOICE_MODULE_SM_ECNS_V2;
+	if (custom) {
+		cfg.tx_topo = p->runtime->cal.tx_topo;
+		cfg.rx_topo = p->runtime->cal.rx_topo;
+		ec_module = p->runtime->cal.ec_module;
+
+		ret = q6voice_register_topologies(p);
+		if (ret) {
+			cvp = ERR_PTR(ret);
+			goto put_cal;
+		}
+	}
 
 	q6voice_port_format(p, p->tx_port, &rate, &channels);
 	q6voice_init_format(&cfg.tx, rate, num_mics);
@@ -373,9 +421,8 @@ q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics)
 	if (ret)
 		goto release;
 
-	ec_module = num_mics == 2 ? VOICE_MODULE_DM_FLUENCE
-				  : VOICE_MODULE_SM_ECNS_V2;
-	p->runtime->ec_module = q6voice_cal_enables(&p->runtime->cal, ec_module) ?
+	p->runtime->ec_module = ec_module &&
+				q6voice_cal_enables(&p->runtime->cal, ec_module) ?
 				ec_module : 0;
 
 	return cvp;
@@ -548,10 +595,10 @@ static int q6voice_path_start_tuned(struct q6voice_path *p)
 {
 	struct q6voice_path_runtime *rt = p->runtime;
 	const unsigned int *settings = rt->tuning.settings;
-	unsigned int num_mics = 1, rate, channels;
+	unsigned int num_mics = 1, rate, channels, attempt;
 	struct device *dev = p->v->dev;
 	struct q6voice_session *cvp;
-	int ret;
+	int ret = -ENOENT;
 
 	if (settings[Q6VOICE_MICROPHONES] == Q6VOICE_MICROPHONES_TWO) {
 		if (q6voice_port_format(p, p->tx_port, &rate, &channels) ||
@@ -562,8 +609,12 @@ static int q6voice_path_start_tuned(struct q6voice_path *p)
 				 p->type, p->tx_port, channels);
 	}
 
-	do {
-		cvp = q6voice_create_tuned_cvp(p, num_mics);
+	/* For each number of microphones first as the phone was made for */
+	for (attempt = 0; attempt < 2 * num_mics; attempt++) {
+		unsigned int mics = num_mics - attempt / 2;
+		bool custom = !(attempt % 2);
+
+		cvp = q6voice_create_tuned_cvp(p, mics, custom);
 		if (IS_ERR(cvp)) {
 			ret = PTR_ERR(cvp);
 			continue;
@@ -571,15 +622,16 @@ static int q6voice_path_start_tuned(struct q6voice_path *p)
 
 		ret = q6voice_path_run(p, cvp);
 		if (!ret) {
-			dev_info(dev, "path %d: calibrated for %s, %u microphone(s), %s\n",
+			dev_info(dev, "path %d: calibrated for %s, %u microphone(s), %s%s\n",
 				 p->type,
 				 q6voice_output_names[settings[Q6VOICE_OUTPUT]],
-				 num_mics,
-				 q6voice_band_names[settings[Q6VOICE_BAND]]);
+				 mics,
+				 q6voice_band_names[settings[Q6VOICE_BAND]],
+				 custom ? ", custom topology" : "");
 			return 0;
 		}
 		q6voice_put_cal(rt);
-	} while (--num_mics);
+	}
 
 	dev_warn(dev, "path %d: running without calibration\n", p->type);
 

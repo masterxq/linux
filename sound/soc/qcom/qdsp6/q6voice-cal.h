@@ -9,11 +9,17 @@
  * @data: contents of the calibration file
  * @size: size of @data in bytes
  * @num_params: number of parameters in the file
+ * @tx_topo: topology of the uplink the parameters are for, 0 if not named
+ * @rx_topo: topology of the downlink, 0 if not named
+ * @ec_module: module ID of the echo canceller, 0 if not named
  */
 struct q6voice_cal {
 	const u8 *data;
 	size_t size;
 	unsigned int num_params;
+	u32 tx_topo;
+	u32 rx_topo;
+	u32 ec_module;
 };
 
 struct q6voice_cal_param {

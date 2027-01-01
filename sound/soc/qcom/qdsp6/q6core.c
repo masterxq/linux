@@ -79,6 +79,9 @@ struct q6core {
 	bool get_state_supported;
 	bool get_version_supported;
 	bool is_version_requested;
+	/* result of the last registration of topologies and whether one is done */
+	u32 topologies_status;
+	bool topologies_registered;
 };
 
 static struct q6core *g_core;
@@ -97,6 +100,10 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 		case AVCS_GET_VERSIONS:
 			if (result->status == ADSP_EUNSUPPORTED)
 				core->get_version_supported = false;
+			core->resp_received = true;
+			break;
+		case AVCS_CMD_REGISTER_TOPOLOGIES:
+			core->topologies_status = result->status;
 			core->resp_received = true;
 			break;
 		case AVCS_CMD_GET_FWK_VERSION:
@@ -252,7 +259,7 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
 	return false;
 }
 
-static int q6core_register_topologies(struct device *dev, u32 size, const void *data)
+static int __q6core_register_topologies(struct device *dev, u32 size, const void *data)
 {
 	struct q6core *core = dev_get_drvdata(dev);
 	struct apr_device *adev = core->adev;
@@ -279,10 +286,58 @@ static int q6core_register_topologies(struct device *dev, u32 size, const void *
 
 	memcpy(dest, data, size);
 
-	ret = apr_send_pkt(adev, pkt);
+	/* Can be larger than a buffer of the other side, wait for a fitting one */
+	ret = apr_send_pkt_wait(adev, pkt);
 	kfree(p);
 	return ret;
 }
+
+/**
+ * q6core_register_topologies() - Tell the DSP about topologies of its modules
+ * @data: the topologies in the format of the DSP
+ * @size: size of @data in bytes
+ *
+ * The DSP keeps them until it restarts, calls after the first successful one
+ * do nothing until then. Must not be called from atomic context.
+ *
+ * Return: 0 if the DSP knows the topologies, a negative error code otherwise.
+ */
+int q6core_register_topologies(const void *data, size_t size)
+{
+	int ret;
+
+	if (!g_core)
+		return -ENODEV;
+	if (!size || !IS_ALIGNED(size, 4) ||
+	    size > U16_MAX - APR_HDR_SIZE - sizeof(struct avcs_cmd_register_topologies))
+		return -EINVAL;
+
+	mutex_lock(&g_core->lock);
+	if (g_core->topologies_registered) {
+		ret = 0;
+		goto out;
+	}
+
+	g_core->resp_received = false;
+	ret = __q6core_register_topologies(&g_core->adev->dev, size, data);
+	if (ret < 0)
+		goto out;
+
+	ret = wait_event_timeout(g_core->wait, g_core->resp_received,
+				 msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
+	if (!ret) {
+		ret = -ETIMEDOUT;
+		goto out;
+	}
+
+	g_core->resp_received = false;
+	g_core->topologies_registered = !g_core->topologies_status;
+	ret = g_core->topologies_registered ? 0 : -EIO;
+out:
+	mutex_unlock(&g_core->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6core_register_topologies);
 
 /**
  * q6core_get_svc_api_info() - Get version number of a service.
@@ -461,7 +516,7 @@ static int q6core_load_and_register_topologies(struct device *dev)
 	}
 
 	size = *(const u32 *) (fw->data + topo_off);
-	ret = q6core_register_topologies(dev, size, fw->data + topo_off + 4);
+	ret = __q6core_register_topologies(dev, size, fw->data + topo_off + 4);
 	if (ret < 0)
 		goto release_fw;
 
