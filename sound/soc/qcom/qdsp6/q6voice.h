@@ -44,21 +44,22 @@ enum q6voice_band {
 struct q6voice;
 
 /**
- * typedef q6voice_port_format_fn - get the format an AFE port runs with
- * @priv: pointer given to q6voice_set_port_format_fn()
- * @port: AFE port (DAI ID of q6afe)
- * @rate: set to the sample rate
- * @channels: set to the number of channels
- *
- * Return: 0 on success, a negative error code otherwise.
+ * struct q6voice_port_ops - what the voice paths need to know of the AFE ports
+ * @get_format: get the format an AFE port (DAI ID of q6afe) runs with, return 0
+ *	or a negative error code; called whenever a calibrated path starts
+ * @start: start the ports of a path whose front end runs if they do not run,
+ *	return whether they run then; called without locks
  */
-typedef int (*q6voice_port_format_fn)(void *priv, int port, unsigned int *rate,
-				      unsigned int *channels);
+struct q6voice_port_ops {
+	int (*get_format)(void *priv, int port, unsigned int *rate,
+			  unsigned int *channels);
+	bool (*start)(void *priv, enum q6voice_path_type path);
+};
 
 struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3,
 			       const char *cal_path);
-void q6voice_set_port_format_fn(struct q6voice *v, q6voice_port_format_fn fn,
-				void *priv);
+void q6voice_set_port_ops(struct q6voice *v, const struct q6voice_port_ops *ops,
+			  void *priv);
 int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture);
 int q6voice_stop(struct q6voice *v, enum q6voice_path_type path, bool capture);
 
@@ -66,7 +67,8 @@ int q6voice_get_port(struct q6voice *v, enum q6voice_path_type path,
 		     bool capture);
 bool q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
 		      bool capture, int index);
-int q6voice_resume(struct q6voice *v, enum q6voice_path_type path);
+int q6voice_resume(struct q6voice *v, enum q6voice_path_type path,
+		   bool ports_run);
 
 u32 q6voice_get_topology(struct q6voice *v, enum q6voice_path_type path,
 			 bool capture);

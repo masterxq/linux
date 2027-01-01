@@ -17,6 +17,7 @@
 
 #define ADSP_STATE_READY_TIMEOUT_MS    3000
 #define Q6_READY_TIMEOUT_MS 100
+#define Q6_TOPOLOGIES_TIMEOUT_MS 300
 #define AVCS_CMD_ADSP_EVENT_GET_STATE		0x0001290C
 #define AVCS_CMDRSP_ADSP_EVENT_GET_STATE	0x0001290D
 #define AVCS_GET_VERSIONS       0x00012905
@@ -70,7 +71,8 @@ struct q6core {
 	struct apr_device *adev;
 	wait_queue_head_t wait;
 	uint32_t avcs_state;
-	struct mutex lock;
+	/* opcode of the command that waits for its reply */
+	u32 pending;
 	bool resp_received;
 	uint32_t num_services;
 	struct avcs_cmdrsp_get_fwk_version *fwk_version;
@@ -79,9 +81,21 @@ struct q6core {
 	bool get_state_supported;
 	bool get_version_supported;
 	bool is_version_requested;
+	/* result of the last registration of topologies and whether one is done */
+	u32 topologies_status;
+	bool topologies_registered;
 };
 
+/* Protects g_core, one command at a time */
+static DEFINE_MUTEX(q6core_lock);
 static struct q6core *g_core;
+
+/* The reply to a command that is no longer waited for must not end another */
+static void q6core_reply(struct q6core *core, u32 opcode)
+{
+	if (core->pending == opcode)
+		core->resp_received = true;
+}
 
 static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
 {
@@ -97,17 +111,27 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 		case AVCS_GET_VERSIONS:
 			if (result->status == ADSP_EUNSUPPORTED)
 				core->get_version_supported = false;
-			core->resp_received = true;
+			q6core_reply(core, result->opcode);
+			break;
+		case AVCS_CMD_REGISTER_TOPOLOGIES:
+			/*
+			 * The DSP has the topologies also when the answer is
+			 * late or when it got them before this driver started.
+			 */
+			core->topologies_status = result->status;
+			if (!result->status || result->status == ADSP_EALREADY)
+				core->topologies_registered = true;
+			q6core_reply(core, result->opcode);
 			break;
 		case AVCS_CMD_GET_FWK_VERSION:
 			if (result->status == ADSP_EUNSUPPORTED)
 				core->fwk_version_supported = false;
-			core->resp_received = true;
+			q6core_reply(core, result->opcode);
 			break;
 		case AVCS_CMD_ADSP_EVENT_GET_STATE:
 			if (result->status == ADSP_EUNSUPPORTED)
 				core->get_state_supported = false;
-			core->resp_received = true;
+			q6core_reply(core, result->opcode);
 			break;
 		}
 		break;
@@ -125,7 +149,7 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 			return -ENOMEM;
 
 		core->fwk_version_supported = true;
-		core->resp_received = true;
+		q6core_reply(core, AVCS_CMD_GET_FWK_VERSION);
 
 		break;
 	}
@@ -142,7 +166,7 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 			return -ENOMEM;
 
 		core->get_version_supported = true;
-		core->resp_received = true;
+		q6core_reply(core, AVCS_GET_VERSIONS);
 
 		break;
 	}
@@ -150,7 +174,7 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 		core->get_state_supported = true;
 		core->avcs_state = result->opcode;
 
-		core->resp_received = true;
+		q6core_reply(core, AVCS_CMD_ADSP_EVENT_GET_STATE);
 		break;
 	default:
 		dev_err(&adev->dev, "Message id from adsp core svc: 0x%x\n",
@@ -164,9 +188,30 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
 	return 0;
 }
 
+/* Send a command and wait for the reply, q6core_lock is held */
+static int q6core_send_cmd(struct q6core *core, struct apr_pkt *pkt,
+			   unsigned int timeout_ms)
+{
+	int rc;
+
+	core->resp_received = false;
+	core->pending = pkt->hdr.opcode;
+
+	rc = apr_send_pkt(core->adev, pkt);
+	if (rc == -EBUSY || rc == -EAGAIN)
+		rc = apr_send_pkt_wait(core->adev, pkt);
+	if (rc < 0)
+		goto out;
+
+	rc = wait_event_timeout(core->wait, core->resp_received,
+				msecs_to_jiffies(timeout_ms)) ? 0 : -ETIMEDOUT;
+out:
+	core->pending = 0;
+	return rc;
+}
+
 static int q6core_get_fwk_versions(struct q6core *core)
 {
-	struct apr_device *adev = core->adev;
 	struct apr_pkt pkt;
 	int rc;
 
@@ -175,53 +220,27 @@ static int q6core_get_fwk_versions(struct q6core *core)
 	pkt.hdr.pkt_size = APR_HDR_SIZE;
 	pkt.hdr.opcode = AVCS_CMD_GET_FWK_VERSION;
 
-	rc = apr_send_pkt(adev, &pkt);
-	if (rc < 0)
+	rc = q6core_send_cmd(core, &pkt, Q6_READY_TIMEOUT_MS);
+	if (rc)
 		return rc;
 
-	rc = wait_event_timeout(core->wait, (core->resp_received),
-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
-	if (rc > 0 && core->resp_received) {
-		core->resp_received = false;
-
-		if (!core->fwk_version_supported)
-			return -ENOTSUPP;
-		else
-			return 0;
-	}
-
-
-	return rc;
+	return core->fwk_version_supported ? 0 : -ENOTSUPP;
 }
 
 static int q6core_get_svc_versions(struct q6core *core)
 {
-	struct apr_device *adev = core->adev;
 	struct apr_pkt pkt;
-	int rc;
 
 	pkt.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
 				      APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
 	pkt.hdr.pkt_size = APR_HDR_SIZE;
 	pkt.hdr.opcode = AVCS_GET_VERSIONS;
 
-	rc = apr_send_pkt(adev, &pkt);
-	if (rc < 0)
-		return rc;
-
-	rc = wait_event_timeout(core->wait, (core->resp_received),
-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
-	if (rc > 0 && core->resp_received) {
-		core->resp_received = false;
-		return 0;
-	}
-
-	return rc;
+	return q6core_send_cmd(core, &pkt, Q6_READY_TIMEOUT_MS);
 }
 
 static bool __q6core_is_adsp_ready(struct q6core *core)
 {
-	struct apr_device *adev = core->adev;
 	struct apr_pkt pkt;
 	int rc;
 
@@ -232,18 +251,11 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
 	pkt.hdr.pkt_size = APR_HDR_SIZE;
 	pkt.hdr.opcode = AVCS_CMD_ADSP_EVENT_GET_STATE;
 
-	rc = apr_send_pkt(adev, &pkt);
-	if (rc < 0)
+	rc = q6core_send_cmd(core, &pkt, Q6_READY_TIMEOUT_MS);
+	if (rc && rc != -ETIMEDOUT)
 		return false;
-
-	rc = wait_event_timeout(core->wait, (core->resp_received),
-				msecs_to_jiffies(Q6_READY_TIMEOUT_MS));
-	if (rc > 0 && core->resp_received) {
-		core->resp_received = false;
-
-		if (core->avcs_state)
-			return true;
-	}
+	if (!rc && core->avcs_state)
+		return true;
 
 	/* assume that the adsp is up if we not support this command */
 	if (!core->get_state_supported)
@@ -252,10 +264,8 @@ static bool __q6core_is_adsp_ready(struct q6core *core)
 	return false;
 }
 
-static int q6core_register_topologies(struct device *dev, u32 size, const void *data)
+static int __q6core_register_topologies(struct q6core *core, u32 size, const void *data)
 {
-	struct q6core *core = dev_get_drvdata(dev);
-	struct apr_device *adev = core->adev;
 	struct avcs_cmd_register_topologies *cmd;
 	struct apr_pkt *pkt;
 	void *p, *dest;
@@ -279,10 +289,45 @@ static int q6core_register_topologies(struct device *dev, u32 size, const void *
 
 	memcpy(dest, data, size);
 
-	ret = apr_send_pkt(adev, pkt);
+	ret = q6core_send_cmd(core, pkt, Q6_TOPOLOGIES_TIMEOUT_MS);
 	kfree(p);
+	if (!ret && !core->topologies_registered) {
+		dev_err(&core->adev->dev, "DSP refused the topologies: %#x\n",
+			core->topologies_status);
+		ret = -EIO;
+	}
+
 	return ret;
 }
+
+/**
+ * q6core_register_topologies() - Tell the DSP about topologies of its modules
+ * @data: the topologies in the format of the DSP
+ * @size: size of @data in bytes
+ *
+ * The DSP keeps them until it restarts, calls after the first successful one
+ * do nothing until then. Must not be called from atomic context.
+ *
+ * Return: 0 if the DSP knows the topologies, a negative error code otherwise.
+ */
+int q6core_register_topologies(const void *data, size_t size)
+{
+	int ret = 0;
+
+	if (!size || !IS_ALIGNED(size, 4) ||
+	    size > U16_MAX - APR_HDR_SIZE - sizeof(struct avcs_cmd_register_topologies))
+		return -EINVAL;
+
+	mutex_lock(&q6core_lock);
+	if (!g_core)
+		ret = -ENODEV;
+	else if (!g_core->topologies_registered)
+		ret = __q6core_register_topologies(g_core, size, data);
+	mutex_unlock(&q6core_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6core_register_topologies);
 
 /**
  * q6core_get_svc_api_info() - Get version number of a service.
@@ -297,10 +342,15 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 	int i;
 	int ret = -ENOTSUPP;
 
-	if (!g_core || !ainfo)
+	if (!ainfo)
 		return 0;
 
-	mutex_lock(&g_core->lock);
+	mutex_lock(&q6core_lock);
+	if (!g_core) {
+		mutex_unlock(&q6core_lock);
+		return 0;
+	}
+
 	if (!g_core->is_version_requested) {
 		if (q6core_get_fwk_versions(g_core) == -ENOTSUPP)
 			q6core_get_svc_versions(g_core);
@@ -335,7 +385,7 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 		}
 	}
 
-	mutex_unlock(&g_core->lock);
+	mutex_unlock(&q6core_lock);
 
 	return ret;
 }
@@ -351,10 +401,12 @@ bool q6core_is_adsp_ready(void)
 	unsigned long  timeout;
 	bool ret = false;
 
-	if (!g_core)
+	mutex_lock(&q6core_lock);
+	if (!g_core) {
+		mutex_unlock(&q6core_lock);
 		return false;
+	}
 
-	mutex_lock(&g_core->lock);
 	timeout = jiffies + msecs_to_jiffies(ADSP_STATE_READY_TIMEOUT_MS);
 	for (;;) {
 		if (__q6core_is_adsp_ready(g_core)) {
@@ -368,7 +420,7 @@ bool q6core_is_adsp_ready(void)
 		}
 	}
 
-	mutex_unlock(&g_core->lock);
+	mutex_unlock(&q6core_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6core_is_adsp_ready);
@@ -461,41 +513,54 @@ static int q6core_load_and_register_topologies(struct device *dev)
 	}
 
 	size = *(const u32 *) (fw->data + topo_off);
-	ret = q6core_register_topologies(dev, size, fw->data + topo_off + 4);
-	if (ret < 0)
-		goto release_fw;
+	ret = q6core_register_topologies(fw->data + topo_off + 4, size);
+	if (ret)
+		dev_err(dev, "failed to register topologies: %d\n", ret);
 
 release_fw:
 	release_firmware(fw);
 	return 0;
 }
 
-static int q6core_probe(struct apr_device *adev)
-{
-	g_core = kzalloc_obj(*g_core);
-	if (!g_core)
-		return -ENOMEM;
-
-	dev_set_drvdata(&adev->dev, g_core);
-
-	mutex_init(&g_core->lock);
-	g_core->adev = adev;
-	init_waitqueue_head(&g_core->wait);
-
-	return q6core_load_and_register_topologies(&adev->dev);
-}
-
 static void q6core_exit(struct apr_device *adev)
 {
 	struct q6core *core = dev_get_drvdata(&adev->dev);
+
+	/* Waits for a command on its way */
+	mutex_lock(&q6core_lock);
+	g_core = NULL;
+	mutex_unlock(&q6core_lock);
 
 	if (core->fwk_version_supported)
 		kfree(core->fwk_version);
 	if (core->get_version_supported)
 		kfree(core->svc_version);
 
-	g_core = NULL;
 	kfree(core);
+}
+
+static int q6core_probe(struct apr_device *adev)
+{
+	struct q6core *core;
+	int ret;
+
+	core = kzalloc_obj(*core);
+	if (!core)
+		return -ENOMEM;
+
+	core->adev = adev;
+	init_waitqueue_head(&core->wait);
+	dev_set_drvdata(&adev->dev, core);
+
+	mutex_lock(&q6core_lock);
+	g_core = core;
+	mutex_unlock(&q6core_lock);
+
+	ret = q6core_load_and_register_topologies(&adev->dev);
+	if (ret)
+		q6core_exit(adev);
+
+	return ret;
 }
 
 #ifdef CONFIG_OF

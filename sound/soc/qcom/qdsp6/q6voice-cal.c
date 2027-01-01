@@ -13,6 +13,11 @@
  *			padding to a multiple of 4
  *
  * The devices and rates only document where the values come from.
+ *
+ * A file for topologies that are not built into the DSP starts with a header
+ * that names them, before the first block:
+ *
+ *	magic "Q6VTOP01", topology of the uplink, topology of the downlink
  */
 
 #include <linux/align.h>
@@ -26,6 +31,13 @@
 
 #define Q6VOICE_CAL_MAGIC	"Q6VCAL01"
 #define Q6VOICE_CAL_VERSION	1
+
+#define Q6VOICE_TOPO_MAGIC	"Q6VTOP01"
+
+/* Offsets in the header that names the topologies */
+#define TOPO_HDR_TX_TOPO	8
+#define TOPO_HDR_RX_TOPO	12
+#define TOPO_HDR_SIZE		16
 
 /* Offsets in the header of a block */
 #define CAL_HDR_VERSION		8
@@ -94,6 +106,19 @@ int q6voice_cal_init(struct q6voice_cal *cal, const void *data, size_t size)
 {
 	unsigned int num_params = 0;
 	size_t pos = 0;
+
+	memset(cal, 0, sizeof(*cal));
+
+	if (size >= TOPO_HDR_SIZE &&
+	    !memcmp(data, Q6VOICE_TOPO_MAGIC, TOPO_HDR_TX_TOPO)) {
+		cal->tx_topo = get_unaligned_le32(data + TOPO_HDR_TX_TOPO);
+		cal->rx_topo = get_unaligned_le32(data + TOPO_HDR_RX_TOPO);
+		if (!cal->tx_topo || !cal->rx_topo)
+			return -EINVAL;
+
+		data += TOPO_HDR_SIZE;
+		size -= TOPO_HDR_SIZE;
+	}
 
 	if (!size)
 		return -EINVAL;
