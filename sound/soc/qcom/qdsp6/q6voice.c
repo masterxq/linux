@@ -69,7 +69,10 @@ struct q6voice_path_runtime {
 	unsigned int started;
 	/* the vocproc is attached to the ports and the voice session runs */
 	bool active;
-	/* the path did not start again within the call, and the retries so far */
+	/*
+	 * the path did not start again within the call or did so without one
+	 * of its ports, and the retries so far
+	 */
 	bool restart_failed;
 	unsigned int retries;
 	/* what the running vocproc was asked for, and its calibration if any */
@@ -102,8 +105,8 @@ struct q6voice {
 	bool cvd_v2_3;
 	/* Directory of the calibration files, NULL if there are none */
 	const char *cal_path;
-	q6voice_port_format_fn port_format;
-	void *port_format_priv;
+	const struct q6voice_port_ops *port_ops;
+	void *port_priv;
 	/* Protects the settings, taken inside the lock of a path */
 	struct mutex settings_lock;
 	struct q6voice_tuning tuning;
@@ -339,8 +342,9 @@ static int q6voice_port_format(struct q6voice_path *p, int port,
 	*rate = 48000;
 	*channels = 2;
 
-	if (v->port_format)
-		ret = v->port_format(v->port_format_priv, port, rate, channels);
+	if (v->port_ops)
+		ret = v->port_ops->get_format(v->port_priv, port, rate,
+					      channels);
 	if (ret)
 		dev_dbg(v->dev, "path %d: format of port %d unknown: %d\n",
 			p->type, port, ret);
@@ -711,11 +715,15 @@ static int q6voice_path_update(struct q6voice_path *p)
 /*
  * Start the path again within a call. On failure this is tried again some
  * times, and after the last retry whenever something changes for the path.
+ *
+ * When only a port does not run, the other direction may still have sound. Keep
+ * it until the port runs, the vocproc is created again then.
  */
-static int q6voice_path_restart(struct q6voice_path *p)
+static int q6voice_path_restart(struct q6voice_path *p, bool ports_run)
 {
 	struct q6voice_path_runtime *rt = p->runtime;
 	struct device *dev = p->v->dev;
+	const char *reason;
 	unsigned int delay;
 	int ret;
 
@@ -723,7 +731,7 @@ static int q6voice_path_restart(struct q6voice_path *p)
 		return 0;
 
 	ret = q6voice_path_update(p);
-	if (!ret) {
+	if (!ret && (ports_run || !rt->active)) {
 		if (rt->restart_failed && rt->active)
 			dev_info(dev, "path %d: started again\n", p->type);
 		rt->restart_failed = false;
@@ -732,21 +740,25 @@ static int q6voice_path_restart(struct q6voice_path *p)
 	}
 
 	/* The next call would get a new session, maybe this call needs one too */
-	if (rt->retries && rt->sessions[Q6VOICE_SERVICE_MVM]) {
+	if (!rt->active && rt->retries && rt->sessions[Q6VOICE_SERVICE_MVM]) {
 		q6voice_session_release(rt->sessions[Q6VOICE_SERVICE_MVM]);
 		rt->sessions[Q6VOICE_SERVICE_MVM] = NULL;
 	}
 
+	reason = rt->active ? "a port does not run"
+			    : "failed to start again, the call has no sound";
+	if (ret)
+		dev_err(dev, "path %d: start failed: %d\n", p->type, ret);
+
 	rt->restart_failed = true;
 	if (rt->retries == Q6VOICE_MAX_RETRIES) {
-		dev_err(dev, "path %d: failed to start again: %d, the call has no sound\n",
-			p->type, ret);
+		dev_err(dev, "path %d: %s, gave up\n", p->type, reason);
 		return ret;
 	}
 
 	delay = Q6VOICE_RETRY_DELAY_MS << rt->retries++;
-	dev_warn(dev, "path %d: failed to start again: %d, next try in %u ms\n",
-		 p->type, ret, delay);
+	dev_warn(dev, "path %d: %s, next try in %u ms\n", p->type, reason,
+		 delay);
 	mod_delayed_work(system_dfl_long_wq, &p->retune_work,
 			 msecs_to_jiffies(delay));
 
@@ -878,23 +890,43 @@ static void q6voice_retune_work(struct work_struct *work)
 					      struct q6voice_path, retune_work);
 	struct q6voice_path_runtime *rt;
 	struct q6voice_tuning tuning;
+	bool retry, ports_run = true;
+	struct q6voice *v = p->v;
+	int tx_port, rx_port;
+
+	mutex_lock(&p->lock);
+	retry = p->runtime && p->runtime->restart_failed;
+	tx_port = p->tx_port;
+	rx_port = p->rx_port;
+	mutex_unlock(&p->lock);
+
+	/* Opening the front end takes the lock of the path inside that of DPCM */
+	if (retry && v->port_ops)
+		ports_run = v->port_ops->start(v->port_priv, p->type);
 
 	mutex_lock(&p->lock);
 	rt = p->runtime;
 	if (!rt || !(rt->active || rt->restart_failed))
 		goto out;
 
+	/* Something else started it meanwhile, a new failure has its own retry */
+	if (rt->restart_failed != retry || p->tx_port != tx_port ||
+	    p->rx_port != rx_port)
+		goto out;
+
 	q6voice_get_tuning(p->v, &tuning);
 	if (memcmp(&tuning, &rt->tuning, sizeof(tuning))) {
 		dev_dbg(p->v->dev, "path %d: new settings\n", p->type);
 		rt->retries = 0;
-	} else if (rt->active) {
+	} else if (rt->active && (!retry || !ports_run)) {
+		if (retry)
+			q6voice_path_restart(p, false);
 		goto out;
 	}
 
 	if (rt->active)
 		q6voice_path_stop(p);
-	q6voice_path_restart(p);
+	q6voice_path_restart(p, ports_run);
 out:
 	mutex_unlock(&p->lock);
 }
@@ -971,18 +1003,27 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3,
 EXPORT_SYMBOL_GPL(q6voice_create);
 
 /**
- * q6voice_set_port_format_fn() - Set the source of the port formats
+ * q6voice_set_port_ops() - Set the functions that deal with the AFE ports
  * @v: q6voice instance
- * @fn: function called whenever a calibrated path starts
- * @priv: passed to @fn
+ * @ops: the functions, or NULL to have none when this returns
+ * @priv: passed to the functions
+ *
+ * Call it only while no path is started.
  */
-void q6voice_set_port_format_fn(struct q6voice *v, q6voice_port_format_fn fn,
-				void *priv)
+void q6voice_set_port_ops(struct q6voice *v, const struct q6voice_port_ops *ops,
+			  void *priv)
 {
-	v->port_format_priv = priv;
-	v->port_format = fn;
+	enum q6voice_path_type path;
+
+	if (!ops) {
+		for (path = 0; path < Q6VOICE_PATH_COUNT; ++path)
+			cancel_delayed_work_sync(&v->paths[path].retune_work);
+	}
+
+	v->port_priv = priv;
+	v->port_ops = ops;
 }
-EXPORT_SYMBOL_GPL(q6voice_set_port_format_fn);
+EXPORT_SYMBOL_GPL(q6voice_set_port_ops);
 
 int q6voice_get_port(struct q6voice *v, enum q6voice_path_type path,
 		     bool capture)
@@ -1041,6 +1082,7 @@ EXPORT_SYMBOL_GPL(q6voice_set_port);
  * q6voice_resume() - Start a voice path stopped for a port change
  * @v: q6voice instance
  * @path: voice path
+ * @ports_run: false if DPCM failed to start the back end of a port
  *
  * Starts the voice session if the front end is open in both directions and
  * both ports are set, after their back ends started. If that fails, it is tried
@@ -1049,13 +1091,14 @@ EXPORT_SYMBOL_GPL(q6voice_set_port);
  * Return: 0 on success or if there is nothing to start, a negative error code
  * otherwise.
  */
-int q6voice_resume(struct q6voice *v, enum q6voice_path_type path)
+int q6voice_resume(struct q6voice *v, enum q6voice_path_type path,
+		   bool ports_run)
 {
 	struct q6voice_path *p = &v->paths[path];
 	int ret;
 
 	mutex_lock(&p->lock);
-	ret = q6voice_path_restart(p);
+	ret = q6voice_path_restart(p, ports_run);
 	mutex_unlock(&p->lock);
 
 	return ret;

@@ -216,6 +216,59 @@ out:
 }
 
 /*
+ * Whether the back ends of the ports of a voice path run like its front end.
+ * DPCM only logs when it fails to start one behind a running front end.
+ */
+static bool q6voice_dai_ports_run(struct snd_soc_component *component,
+				  enum q6voice_path_type path)
+{
+	struct q6voice *v = snd_soc_component_get_drvdata(component);
+	struct snd_soc_card *card = component->card;
+	struct snd_soc_pcm_runtime *fe;
+	struct snd_soc_dpcm *dpcm;
+	bool all_run = true;
+	int stream;
+
+	snd_soc_dpcm_mutex_lock(card);
+	for_each_card_rtds(card, fe) {
+		struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(fe, 0);
+
+		if (!fe->dai_link->dynamic || cpu_dai->component != component ||
+		    q6voice_get_path(cpu_dai->driver->id) != path)
+			continue;
+
+		for_each_pcm_streams(stream) {
+			enum snd_soc_dpcm_state state = fe->dpcm[stream].state;
+			int port = q6voice_get_port(v, path, stream ==
+						    SNDRV_PCM_STREAM_CAPTURE);
+			bool runs = false;
+
+			if (!port || (state != SND_SOC_DPCM_STATE_PREPARE &&
+				      state != SND_SOC_DPCM_STATE_START))
+				continue;
+
+			for_each_dpcm_be(fe, stream, dpcm) {
+				struct snd_soc_pcm_runtime *be = dpcm->be;
+
+				if (snd_soc_rtd_to_cpu(be, 0)->id == port &&
+				    (be->dpcm[stream].state == state ||
+				     be->dpcm[stream].state == SND_SOC_DPCM_STATE_START))
+					runs = true;
+			}
+
+			if (!runs) {
+				dev_dbg(component->dev, "path %d: port %d does not run\n",
+					path, port);
+				all_run = false;
+			}
+		}
+	}
+	snd_soc_dpcm_mutex_unlock(card);
+
+	return all_run;
+}
+
+/*
  * The mixer switches of a voice path select its port, one per direction:
  * switching a port on switches the previous one off. A running path is
  * stopped before its old port goes away (DPCM stops the back end when the
@@ -256,7 +309,7 @@ static int q6voice_put_mixer(struct snd_kcontrol *kcontrol,
 	}
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val, NULL);
 
-	q6voice_resume(v, path);
+	q6voice_resume(v, path, q6voice_dai_ports_run(c, path));
 
 	return 1;
 }
@@ -2044,22 +2097,48 @@ static int q6voice_dai_port_format(void *priv, int port, unsigned int *rate,
 	return -ENODEV;
 }
 
+/* DPCM tries again to start the missing back ends with each update */
+static bool q6voice_dai_start_ports(void *priv, enum q6voice_path_type path)
+{
+	struct snd_soc_component *component = priv;
+
+	if (q6voice_dai_ports_run(component, path))
+		return true;
+
+	snd_soc_dpcm_runtime_update(component->card);
+
+	return q6voice_dai_ports_run(component, path);
+}
+
+static const struct q6voice_port_ops q6voice_dai_port_ops = {
+	.get_format = q6voice_dai_port_format,
+	.start = q6voice_dai_start_ports,
+};
+
 static int q6voice_dai_component_probe(struct snd_soc_component *component)
 {
 	struct q6voice *v = snd_soc_component_get_drvdata(component);
 
+	q6voice_set_port_ops(v, &q6voice_dai_port_ops, component);
+
 	if (!q6voice_has_calibration(v))
 		return 0;
-
-	q6voice_set_port_format_fn(v, q6voice_dai_port_format, component);
 
 	return snd_soc_add_component_controls(component, q6voice_tuning_controls,
 					      ARRAY_SIZE(q6voice_tuning_controls));
 }
 
+static void q6voice_dai_component_remove(struct snd_soc_component *component)
+{
+	struct q6voice *v = snd_soc_component_get_drvdata(component);
+
+	q6voice_set_port_ops(v, NULL, NULL);
+}
+
 static const struct snd_soc_component_driver q6voice_dai_component = {
 	.name = DRV_NAME,
 	.probe = q6voice_dai_component_probe,
+	.remove = q6voice_dai_component_remove,
 	.open = q6voice_dai_open,
 
 	.controls = q6voice_kcontrols,
