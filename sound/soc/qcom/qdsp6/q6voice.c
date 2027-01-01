@@ -435,9 +435,13 @@ q6voice_create_tuned_cvp(struct q6voice_path *p, unsigned int num_mics,
 	if (ret)
 		goto release;
 
-	p->runtime->ec_module = ec_module &&
-				q6voice_cal_enables(&p->runtime->cal, ec_module) ?
-				ec_module : 0;
+	if (ec_module && !q6voice_cal_enables(&p->runtime->cal, ec_module)) {
+		/* Off, or with a switch of its own that is not known here */
+		dev_info(dev, "path %d: the calibration does not switch on the echo canceller %#x, it is not restarted after the answer\n",
+			 p->type, ec_module);
+		ec_module = 0;
+	}
+	p->runtime->ec_module = ec_module;
 
 	return cvp;
 
