@@ -273,6 +273,9 @@ struct nci_dev {
 	/* Card emulation by the host */
 	bool			ce_running;
 	bool			ce_fixed_id;
+	bool			ce_sdd_requested;
+	bool			ce_restore_sdd;
+	u8			ce_saved_sdd;
 	bool			ce_rx_drop;	/* rest of a dropped command */
 	bool			routing_requested;
 	bool			routing_offhost; /* a route not to the host */
