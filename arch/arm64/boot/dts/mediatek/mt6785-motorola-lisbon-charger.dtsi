@@ -2,7 +2,8 @@
 /*
  * Motorola Moto G60s (lisbon): MT6360 charger (I2C5), battery and battery NTC.
  *
- *  - MT6360 on I2C5: PMU 0x34, PMIC 0x1a, LDO 0x64, TCPC 0x4e; IRQB on GPIO16/EINT16, falling edge.
+ *  - MT6360 on I2C5: PMU 0x34, PMIC 0x1a, LDO 0x64, TCPC 0x4e; IRQB on GPIO16/EINT16, active low
+ *    (level: the line stays low until every unmasked event is cleared, an edge can get lost).
  *  - I2C5 pins GPIO28/29 function 1 with pull-up, 400 kHz.
  *  - Charge voltage 4.45 V, termination current 250 mA (MT6360 step 50 mA).
  *  - Charge current by battery temperature: no charging below 0 degC, 2.4 A from 0 to 10 degC, 3 A
@@ -168,7 +169,7 @@
 	mt6360: pmic@34 {
 		compatible = "mediatek,mt6360";
 		reg = <0x34>;
-		interrupts-extended = <&pio 16 IRQ_TYPE_EDGE_FALLING>;
+		interrupts-extended = <&pio 16 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "IRQB";
 		interrupt-controller;
 		#interrupt-cells = <1>;
