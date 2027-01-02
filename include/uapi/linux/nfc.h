@@ -324,6 +324,12 @@ struct sockaddr_nfc_llcp {
 
 /* SOL_NFC option for NFC_SOCKPROTO_CE, before bind */
 #define NFC_CE_NFCID1		1
+#define NFC_CE_NFCA_PARAMS	2
+
+struct nfc_ce_nfca_params {
+	__u8 bit_frame_sdd;
+	__u8 sel_info;
+};
 
 /* socket option names */
 #define NFC_LLCP_RW		0

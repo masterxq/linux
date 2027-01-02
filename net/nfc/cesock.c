@@ -22,6 +22,7 @@ struct nfc_cesock {
 	struct nfc_dev *dev;
 
 	/* Immutable while bound */
+	struct nfc_ce_nfca_params nfca;
 	u8 nfcid1_len;
 	u8 nfcid1[NFC_NFCID1_MAXSIZE];
 
@@ -244,6 +245,43 @@ u8 nfc_ce_get_nfcid1(struct nfc_dev *dev, const u8 **id)
 }
 EXPORT_SYMBOL_GPL(nfc_ce_get_nfcid1);
 
+struct nfc_ce_nfca_params nfc_ce_get_nfca_params(struct nfc_dev *dev)
+{
+	device_lock_assert(&dev->dev);
+
+	if (!dev->ce_sk)
+		return (struct nfc_ce_nfca_params){};
+
+	return nfc_cesock(dev->ce_sk)->nfca;
+}
+EXPORT_SYMBOL_GPL(nfc_ce_get_nfca_params);
+
+static int cesock_set_nfca(struct sock *sk, sockptr_t optval, unsigned int len)
+{
+	struct nfc_ce_nfca_params params = {};
+	int rc = 0;
+
+	if (len) {
+		if (len != sizeof(params))
+			return -EINVAL;
+		if (copy_from_sockptr(&params, optval, len))
+			return -EFAULT;
+
+		/* Only the two mixed ISO-DEP profiles, never native frames. */
+		if (!((params.bit_frame_sdd == 0x04 && params.sel_info == 0x28) ||
+		      (params.bit_frame_sdd == 0x02 && params.sel_info == 0x38)))
+			return -EINVAL;
+	}
+
+	lock_sock(sk);
+	if (nfc_cesock(sk)->dev)
+		rc = -EBUSY;
+	else
+		nfc_cesock(sk)->nfca = params;
+	release_sock(sk);
+	return rc;
+}
+
 static int cesock_setsockopt(struct socket *sock, int level, int optname,
 			     sockptr_t optval, unsigned int optlen)
 {
@@ -252,7 +290,11 @@ static int cesock_setsockopt(struct socket *sock, int level, int optname,
 	u8 id[NFC_NFCID1_MAXSIZE];
 	int rc = 0;
 
-	if (level != SOL_NFC || optname != NFC_CE_NFCID1)
+	if (level != SOL_NFC)
+		return -ENOPROTOOPT;
+	if (optname == NFC_CE_NFCA_PARAMS)
+		return cesock_set_nfca(sk, optval, optlen);
+	if (optname != NFC_CE_NFCID1)
 		return -ENOPROTOOPT;
 
 	if (optlen && optlen != 4 && optlen != 7 && optlen != 10)

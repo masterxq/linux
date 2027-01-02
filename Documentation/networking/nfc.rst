@@ -148,6 +148,13 @@ In a seven-byte identifier the fourth byte cannot be 88. Changing the
 identifier after bind fails with EBUSY. The controller can reject a request
 at bind time. A fixed identifier permits tracking across activations.
 
+Before binding, NFC_CE_NFCA_PARAMS at SOL_NFC accepts struct nfc_ce_nfca_params
+with one of two mixed NFC-A selection profiles. The bit_frame_sdd and sel_info
+pairs are 0x04/0x28 and 0x02/0x38. Zero option length cancels the request.
+The controller handles UID size and cascade bits. Transport remains ISO-DEP.
+This option provides no Classic authentication or sector access. Controllers
+can reject these parameters at bind time. Changes after bind fail with EBUSY.
+
 The device listens for readers from 'bind' until the socket is closed. It has to
 be powered, can have only one such socket, and neither polls nor accepts
 START_POLL meanwhile. 'bind' fails with EBUSY if the device is in use or if the

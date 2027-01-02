@@ -615,6 +615,7 @@ static int nci_close_device(struct nci_dev *ndev)
 					   -ENODEV);
 
 	/* The reset ended the card emulation, too */
+	ndev->ce_restore_sdd = false;
 	ndev->ce_running = false;
 
 	/* Clear flags except NCI_UNREG */
@@ -1273,6 +1274,26 @@ static void nci_ce_discover_req(struct nci_dev *ndev, const void *opt)
 		     1 + sizeof(struct disc_config), &cmd);
 }
 
+static void nci_ce_get_sdd_req(struct nci_dev *ndev, const void *opt)
+{
+	const u8 cmd[] = { 1, NCI_LA_BIT_FRAME_SDD };
+
+	nci_send_cmd(ndev, NCI_OP_CORE_GET_CONFIG_CMD, sizeof(cmd), cmd);
+}
+
+static int nci_ce_restore_sdd(struct nci_dev *ndev)
+{
+	int rc;
+
+	if (!ndev->ce_restore_sdd)
+		return 0;
+
+	rc = nci_ce_set_config(ndev, NCI_LA_BIT_FRAME_SDD, ndev->ce_saved_sdd);
+	if (!rc)
+		ndev->ce_restore_sdd = false;
+	return rc;
+}
+
 /* Back to the state after the reset, an error leaves it to the next one */
 static void nci_ce_restore(struct nci_dev *ndev, bool routing_changed)
 {
@@ -1284,11 +1305,15 @@ static void nci_ce_restore(struct nci_dev *ndev, bool routing_changed)
 
 	if (nci_ce_set_config(ndev, NCI_LA_SEL_INFO, 0))
 		pr_err("failed to reset the listen parameters\n");
+
+	if (nci_ce_restore_sdd(ndev))
+		pr_err("failed to restore NFC-A bit frame SDD\n");
 }
 
 static int nci_ce_start(struct nfc_dev *nfc_dev)
 {
 	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
+	struct nfc_ce_nfca_params params;
 	bool routing_changed = false;
 	const u8 *id = NULL;
 	u8 len;
@@ -1307,10 +1332,29 @@ static int nci_ce_start(struct nfc_dev *nfc_dev)
 
 	ndev->routing_offhost = false;
 
-	rc = nci_ce_set_config(ndev, NCI_LA_SEL_INFO,
-			       NCI_LA_SEL_INFO_ISO_DEP_MASK);
+	rc = nci_ce_restore_sdd(ndev);
 	if (rc)
 		return rc;
+
+	params = nfc_ce_get_nfca_params(nfc_dev);
+	if (params.bit_frame_sdd) {
+		rc = nci_request(ndev, nci_ce_get_sdd_req, NULL,
+				 msecs_to_jiffies(NCI_SET_CONFIG_TIMEOUT));
+		if (rc)
+			return rc;
+
+		/* A timeout can mean the new value was applied. */
+		ndev->ce_restore_sdd = true;
+		rc = nci_ce_set_config(ndev, NCI_LA_BIT_FRAME_SDD,
+				       params.bit_frame_sdd);
+		if (rc)
+			goto restore;
+	}
+
+	rc = nci_ce_set_config(ndev, NCI_LA_SEL_INFO,
+			       params.sel_info ?: NCI_LA_SEL_INFO_ISO_DEP_MASK);
+	if (rc)
+		goto restore;
 
 	len = nfc_ce_get_nfcid1(nfc_dev, &id);
 	if (len || ndev->ce_fixed_id) {

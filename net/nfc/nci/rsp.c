@@ -441,6 +441,17 @@ void nci_rsp_packet(struct nci_dev *ndev, struct sk_buff *skb)
 		nci_core_init_rsp_packet(ndev, skb);
 		break;
 
+	case NCI_OP_CORE_GET_CONFIG_RSP:
+		/* The only request is for one single-byte listen parameter. */
+		if (skb->len != 5 || skb->data[0] || skb->data[1] != 1 ||
+		    skb->data[2] != NCI_LA_BIT_FRAME_SDD || skb->data[3] != 1) {
+			nci_req_complete(ndev, NCI_STATUS_FAILED);
+			break;
+		}
+		ndev->ce_saved_sdd = skb->data[4];
+		nci_req_complete(ndev, NCI_STATUS_OK);
+		break;
+
 	case NCI_OP_CORE_SET_CONFIG_RSP:
 		nci_core_set_config_rsp_packet(ndev, skb);
 		break;
