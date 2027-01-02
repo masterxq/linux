@@ -442,7 +442,11 @@ void nci_rsp_packet(struct nci_dev *ndev, struct sk_buff *skb)
 		break;
 
 	case NCI_OP_CORE_GET_CONFIG_RSP:
-		/* The only request is for one single-byte listen parameter. */
+		/* Drivers handle the responses to their own requests */
+		if (!ndev->ce_sdd_requested)
+			break;
+
+		ndev->ce_sdd_requested = false;
 		if (skb->len != 5 || skb->data[0] || skb->data[1] != 1 ||
 		    skb->data[2] != NCI_LA_BIT_FRAME_SDD || skb->data[3] != 1) {
 			nci_req_complete(ndev, NCI_STATUS_FAILED);

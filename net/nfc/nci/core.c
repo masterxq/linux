@@ -1278,6 +1278,7 @@ static void nci_ce_get_sdd_req(struct nci_dev *ndev, const void *opt)
 {
 	const u8 cmd[] = { 1, NCI_LA_BIT_FRAME_SDD };
 
+	ndev->ce_sdd_requested = true;
 	nci_send_cmd(ndev, NCI_OP_CORE_GET_CONFIG_CMD, sizeof(cmd), cmd);
 }
 
@@ -1340,6 +1341,7 @@ static int nci_ce_start(struct nfc_dev *nfc_dev)
 	if (params.bit_frame_sdd) {
 		rc = nci_request(ndev, nci_ce_get_sdd_req, NULL,
 				 msecs_to_jiffies(NCI_SET_CONFIG_TIMEOUT));
+		ndev->ce_sdd_requested = false;
 		if (rc)
 			return rc;
 
