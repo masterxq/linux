@@ -2119,19 +2119,70 @@ EXPORT_SYMBOL_GPL(lisbon_scp_hub_get_latency);
 
 /* ---- start and system suspend ---- */
 
+/*
+ * Bring the reference of this driver (h->booted) in line with the state of the SCP. The
+ * recovery after a crash does not touch the reference count, so the two differ when
+ *
+ *  - a recovery failed: the SCP is detached, but still counted as in use, and rproc_boot()
+ *    would only count one more. Give our reference back. With no reference left somebody
+ *    detached the SCP on purpose;
+ *  - a recovery attached an SCP whose start had failed: nobody holds a reference. Take it,
+ *    rproc_boot() is not made for that state.
+ *
+ * Crashed means that a recovery is on its way.
+ *
+ * Return: true if rproc_boot() has to start the SCP
+ */
+static bool lsh_update_ref(struct lsh *h)
+{
+	struct rproc *rproc = h->rproc;
+	bool up, start;
+
+	mutex_lock(&rproc->lock);
+	up = rproc->state == RPROC_ATTACHED || rproc->state == RPROC_CRASHED;
+	if (h->booted && rproc->state == RPROC_DETACHED && atomic_read(&rproc->power) > 0) {
+		atomic_dec(&rproc->power);
+		h->booted = false;
+	} else if (!h->booted && up && !atomic_read(&rproc->power)) {
+		atomic_inc(&rproc->power);
+		h->booted = true;
+	}
+	start = !h->booted && !up;
+	mutex_unlock(&rproc->lock);
+
+	return start;
+}
+
+/* Return: 1 if the SCP was started, 0 if there was nothing to do, or a negative error */
+static int lsh_start(struct lsh *h)
+{
+	int ret;
+
+	if (!lsh_update_ref(h))
+		return 0;
+
+	ret = rproc_boot(h->rproc);
+	if (ret)
+		return ret;
+	h->booted = true;
+	/* only counted: somebody else still holds a reference from before a failed recovery */
+	if (h->rproc->state == RPROC_DETACHED)
+		return -EBUSY;
+
+	return 1;
+}
+
 /* attach takes up to 2 s (READY of the firmware): not in probe */
 static void lsh_boot_work(struct work_struct *work)
 {
 	struct lsh *h = container_of(work, struct lsh, boot_work);
 	int ret;
 
-	ret = rproc_boot(h->rproc);
-	h->boot_err = ret;
-	if (ret) {
+	ret = lsh_start(h);
+	h->boot_err = min(ret, 0);
+	h->pm_restart = ret < 0;
+	if (ret < 0)
 		dev_err(h->scp->dev, "SCP start failed: %d\n", ret);
-		return;
-	}
-	h->booted = true;
 }
 
 /*
@@ -2143,42 +2194,44 @@ static void lsh_boot_work(struct work_struct *work)
 static void lsh_resume_work(struct work_struct *work)
 {
 	struct lsh *h = container_of(work, struct lsh, resume_work);
-	int ret = 0;
+	struct rproc *rproc = h->rproc;
+	bool kept = h->pm_kept;
+	unsigned int gen;
+	int ret;
 
-	if (h->pm_kept) {
-		h->pm_kept = false;
-		if (h->rproc->state == RPROC_ATTACHED) {
-			if (!READ_ONCE(h->hub_ready))
-				return;
-			ret = lsh_send_timestamp(h);
-			if (!ret) {
-				schedule_delayed_work(&h->sync_work,
-						      msecs_to_jiffies(LSH_SYNC_PERIOD_MS));
-				schedule_work(&h->stream_work);
-				return;
-			}
+	h->pm_kept = false;
+	/*
+	 * The recovery workqueue is frozen during the suspend: the recovery after a watchdog
+	 * timeout in that time starts together with this work.
+	 */
+	flush_work(&rproc->crash_handler);
+
+	ret = lsh_start(h);
+	gen = READ_ONCE(h->gen);
+	/* after a start or a recovery the hub setup does the rest */
+	if (!ret && kept && rproc->state == RPROC_ATTACHED && READ_ONCE(h->hub_ready)) {
+		ret = lsh_send_timestamp(h);
+		if (!ret) {
+			schedule_delayed_work(&h->sync_work, msecs_to_jiffies(LSH_SYNC_PERIOD_MS));
+			schedule_work(&h->stream_work);
+		} else if (READ_ONCE(h->gen) == gen && rproc->state == RPROC_ATTACHED) {
 			dev_err(h->scp->dev, "SCP does not answer after suspend (%d), restarting it\n",
 				ret);
-			ret = rproc_detach(h->rproc);
-			if (ret) {
-				dev_err(h->scp->dev, "SCP detach failed: %d\n", ret);
-				h->pm_err = ret;
-				return;
-			}
-			h->booted = false;
+			/* not rproc_detach(), which could race with a recovery by the watchdog */
+			rproc_report_crash(rproc, RPROC_FATAL_ERROR);
+		}
+		if (ret) {
+			flush_work(&rproc->crash_handler);
+			ret = lsh_start(h);
 		}
 	}
 
-	if (h->rproc->state != RPROC_ATTACHED)
-		ret = rproc_boot(h->rproc);
-	h->pm_err = ret;
-	h->pm_restart = ret != 0;
-	if (ret) {
+	h->pm_err = min(ret, 0);
+	h->pm_restart = ret < 0;
+	if (ret < 0)
 		dev_err(h->scp->dev, "SCP restart after suspend failed: %d\n", ret);
-		return;
-	}
-	h->booted = true;
-	dev_info(h->scp->dev, "SCP attached again after suspend\n");
+	else if (ret)
+		dev_info(h->scp->dev, "SCP attached again after suspend\n");
 }
 
 /*
@@ -2218,6 +2271,7 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 		 */
 		flush_work(&h->boot_work);
 		flush_work(&h->resume_work);
+		flush_work(&h->rproc->crash_handler);
 		h->pm_armed = false;
 		if (h->rproc->state != RPROC_ATTACHED)
 			return NOTIFY_DONE;
@@ -2254,7 +2308,9 @@ static int lsh_pm_notify(struct notifier_block *nb, unsigned long event, void *u
 		WRITE_ONCE(h->pm_asleep, false);
 		WRITE_ONCE(h->pm_sensors_off, false);
 		h->pm_armed = false;
-		if (h->pm_kept || h->pm_detached || h->pm_restart) {
+		/* booted, but not attached: a crash recovery failed or is on its way */
+		if (h->pm_kept || h->pm_detached || h->pm_restart ||
+		    (h->booted && h->rproc->state != RPROC_ATTACHED)) {
 			h->pm_detached = false;
 			schedule_work(&h->resume_work);
 		}
@@ -3006,6 +3062,8 @@ static void lsh_remove(struct platform_device *pdev)
 	unregister_pm_notifier(&h->pm_nb);
 	device_init_wakeup(&pdev->dev, false);
 	cancel_work_sync(&h->resume_work);
+	flush_work(&h->rproc->crash_handler);
+	lsh_update_ref(h);
 	/* detach, not stop: a stopped SCP would need a firmware file for the next start */
 	if (h->booted && h->rproc->state == RPROC_ATTACHED)
 		rproc_detach(h->rproc);
