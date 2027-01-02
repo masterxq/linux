@@ -1142,6 +1142,69 @@ static int ce_expect(int fd, const __u8 *pkt, int len)
 	{ { 0x20, 0x02, 0x07, 0x01, 0x33, 0x04, a, b, c, d }, \
 	  { { 0x40, 0x02, 0x02, status, 0x00 } } }
 
+#define CE_GET_SDD(x)	{ { 0x20, 0x03, 0x02, 0x01, 0x30 },		\
+			  { { 0x40, 0x03, 0x05, 0, 1, 0x30, 1, x } } }
+#define CE_SET_SDD(x)	{ { 0x20, 0x02, 0x04, 0x01, 0x30, 0x01, x },	\
+			  { { 0x40, 0x02, 0x02, 0, 0 } } }
+
+TEST_F(NCI, ce_nfca_params)
+{
+	const struct nfc_ce_nfca_params profiles[] = { { 4, 0x28 }, { 2, 0x38 } };
+	const struct nci_step stop[] = {
+		ce_stop_steps[0], CE_ROUTE_NONE, CE_ID(8, 0, 0, 0, 0),
+		CE_SEL_INFO(0), CE_SET_SDD(1),
+	};
+	const __u8 id[] = { 2, 1, 2, 3 };
+	int sock;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(profiles); i++) {
+		const struct nfc_ce_nfca_params *p = &profiles[i];
+		const struct nci_step start[] = {
+			CE_GET_SDD(1), CE_SET_SDD(p->bit_frame_sdd),
+			CE_SEL_INFO(p->sel_info), CE_ID(2, 1, 2, 3, 0),
+			CE_FWI, ce_start_steps[2], CE_ROUTE_HOST, CE_DISCOVER,
+		};
+
+		sock = ce_socket();
+		ASSERT_GE(sock, 0);
+		ASSERT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCID1, id, sizeof(id)), 0);
+		ASSERT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCA_PARAMS, p, sizeof(*p)), 0);
+		ASSERT_EQ(CE_BIND(sock, self, start), 0);
+		EXPECT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCA_PARAMS, NULL, 0), -1);
+		EXPECT_EQ(errno, EBUSY);
+		EXPECT_EQ(CE_CLOSE(sock, self, stop), 0);
+	}
+	sock = ce_socket();
+	ASSERT_GE(sock, 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_steps), 0);
+}
+
+TEST_F(NCI, ce_nfca_params_rejected)
+{
+	const struct nci_step rejected[] = {
+		CE_GET_SDD(4), CE_SET_SDD(2),
+		{ { 0x20, 0x02, 0x04, 0x01, 0x32, 0x01, 0x38 },
+		  { { 0x40, 0x02, 0x02, 0x01, 0 } } },
+		CE_SEL_INFO(0), CE_SET_SDD(4),
+	};
+	struct nfc_ce_nfca_params p = { 2, 0x18 };
+	int sock = ce_socket();
+
+	ASSERT_GE(sock, 0);
+	EXPECT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCA_PARAMS, &p, 1), -1);
+	EXPECT_EQ(errno, EINVAL);
+	EXPECT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCA_PARAMS, &p, sizeof(p)), -1);
+	EXPECT_EQ(errno, EINVAL);
+	p.sel_info = 0x38;
+	ASSERT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCA_PARAMS, &p, sizeof(p)), 0);
+	EXPECT_EQ(CE_BIND(sock, self, rejected), -EBUSY);
+	ASSERT_EQ(setsockopt(sock, SOL_NFC, NFC_CE_NFCA_PARAMS, NULL, 0), 0);
+	ASSERT_EQ(CE_BIND(sock, self, ce_start_steps), 0);
+	EXPECT_EQ(CE_CLOSE(sock, self, ce_stop_steps), 0);
+}
+
 TEST_F(NCI, ce_nfcid1)
 {
 	const struct nci_step start[] = {
